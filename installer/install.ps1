@@ -206,7 +206,7 @@ $InstallSourceMode = if ($HasPrebuiltExe -and $HasPrebuiltVendor) { "Release ZIP
 
 Write-Host ""
 Write-Host "====================================================================" -ForegroundColor Cyan
-Write-Host "   AntiLimity v0.1.0 (ACE v8.0 + QuotaGuard v8.0) — Installer       " -ForegroundColor Cyan
+Write-Host "   AntiLimity v0.1.0 — Installer                                    " -ForegroundColor Cyan
 Write-Host "====================================================================" -ForegroundColor Cyan
 Write-Host "Target config : $ConfigDir"
 Write-Host "Package mode  : $InstallSourceMode"
@@ -265,7 +265,7 @@ if ([string]::IsNullOrWhiteSpace($Profile)) {
         $Profile = "clean"
     } else {
         Write-Host ""
-        Write-Host "Select AGENTS.md profile (ACE v8.0 + QuotaGuard v8.0 engine is identical in both):" -ForegroundColor White
+        Write-Host "Select AGENTS.md profile (ACE + QuotaGuard engine is identical in both):" -ForegroundColor White
         Write-Host "  [1] Clean Engine (Recommended — pure optimization & semantic tools, zero persona)" -ForegroundColor Green
         Write-Host "      Preserves your existing AGENTS.md instructions and adds only the compact AntiLimity block."
         Write-Host "  [2] Full Engineering Profile (adds Root-Cause First & Ground-Truth engineering rules, no persona)" -ForegroundColor Yellow
@@ -571,7 +571,7 @@ if (Test-Path -LiteralPath $mcpPath -PathType Leaf) {
 $mcpServers["ace"] = $aceServerEntry
 $mcpRoot["mcpServers"] = $mcpServers
 Write-Utf8NoBom $mcpPath (($mcpRoot | ConvertTo-Json -Depth 16) + "`n")
-Write-Ok "mcp_config.json updated (ACE v8.0: 6 eager + 2 lazy media/branch, existing MCP servers preserved)"
+Write-Ok "mcp_config.json updated (ACE: 6 eager + 2 lazy media/branch, existing MCP servers preserved)"
 
 # Probe native C++20 binary using isolated temp state.db (never pollutes user state.db)
 $RunnerPath = Join-Path $ScriptsDir "quota_guard_runner.py"
@@ -803,7 +803,7 @@ if ($stRes.ExitCode -ne 0 -or ($stRes.Stdout -notmatch "SELFTEST_ANTILIMITY_ALL_
     Show-Popup "AntiLimity v0.1.0 — Self-Test Error" "Files were copied, but the live self-test failed:`n$stMsg`n`nYou can roll back cleanly via uninstall.bat." "Error"
     exit 1
 }
-Write-Ok "Self-test passed 100% (0 BOM, isolated hooks, live MCP v8.0 [6 eager = 3,319 B], ACE-VM)!"
+Write-Ok "Self-test passed 100% (0 BOM, isolated hooks, live MCP [6 eager = 3,319 B], ACE-VM)!"
 
 # --- 9. Optional Antigravity Restart ---
 Write-Info "[8/8] Checking running Antigravity instance..."
@@ -840,13 +840,13 @@ if (-not $NoRestart -and -not $NonInteractive) {
     }
 }
 
-$engineLabel = if ($UseNativeFast) { "Native C++20 v8.0 (~14-30 ms, 3 OS DLLs) + Python -S -B" } else { "Python -S -B (portable fallback)" }
+$engineLabel = if ($UseNativeFast) { "Native C++20 (~14-30 ms, 3 OS DLLs) + Python -S -B" } else { "Python -S -B (portable fallback)" }
 $ffLabel     = if ($FfmpegExe) { "ACTIVE (ffmpeg found)" } else { "Optional (install via: winget install Gyan.FFmpeg)" }
 $modeLabel   = if ($Profile -eq "engineer") { "[2] Full Engineering Profile (Root-Cause First & Ground-Truth rules, no persona)" } else { "[1] Clean Engine (pure optimization & semantic tools, zero persona)" }
 $rsNote      = if ($Restarted) { "Antigravity has been restarted — AntiLimity v0.1.0 is active!" } else { "Restart Antigravity (or run MCP Refresh) to activate AntiLimity v0.1.0." }
 
 $summary = @"
-AntiLimity v0.1.0 (ACE v8.0 + QuotaGuard v8.0) installed successfully!
+AntiLimity v0.1.0 installed successfully!
 
   Profile     : $modeLabel
   MCP Server  : ON (6 eager = 3,319 B + 2 lazy media/branch)

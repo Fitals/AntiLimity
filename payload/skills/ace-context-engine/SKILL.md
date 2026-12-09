@@ -1,17 +1,17 @@
 ---
 name: ace-context-engine
 description: >-
-  AntiLimity v0.1.0 (ACE v8.0 + QuotaGuard v8.0) playbook for batch contract/symbol reads
+  AntiLimity v0.1.0 (ACE + QuotaGuard) playbook for batch contract/symbol reads
   (mcp_ace_read root/items/contract), batch multi-query grep (mcp_ace_grep root/queries),
   semantic AST graph & manifest/ext_type/verify/bundle (mcp_ace_graph), atomic patch_verify &
   inline-symbol diagnose (mcp_ace_exec), self-healing sandboxed Python VM (mcp_ace_vm),
-  PCSC v2 handoffs + predictive pre-cliff telemetry, Branch-and-Merge isolation (ace_branch_runner.py),
+  PCSC handoffs + predictive pre-cliff telemetry, Branch-and-Merge isolation (ace_branch_runner.py),
   and universal write_file + send_message co-batching with full reasoning capability preserved.
 ---
 
-# AntiLimity v0.1.0 — ACE v8.0 + QuotaGuard v8.0 Playbook
+# AntiLimity v0.1.0 — ACE & QuotaGuard Playbook
 
-## 0. The Four APEX Laws (Full Reasoning Depth, Zero Quality Compromise)
+## 0. Four Core Operating Laws (Full Reasoning Depth, Zero Quality Compromise)
 - **Law 1 — Batch & Declarative First, VM Escape Hatch Second**: Use `mcp_ace_read(root=..., items=[...], mode="contract"|"symbol"|"lines")`, `mcp_ace_grep(root=..., queries=[...])`, and `mcp_ace_graph(action="bundle"|"manifest"|"ext_type"|"dossier"|"impact"|"verify")` for 90%+ of exploration in 1–2 turns instead of dozens of single-file calls. Escalate to `mcp_ace_vm` ONLY for stateful multi-hop AST filtering, cross-file invariants, or complex multi-hunk branch patches.
 - **Law 2 — Hard `<=9,600 B` Inline Cap + Zero Spill Spirals**: Every ACE tool budgets inline output strictly under `9,600` UTF-8 bytes so the host never silently middle-truncates responses or floods the KV cache. When large command logs spill to `@h:xx` or `run_id`, inspect exact slices (`stdout#<n> | ...`) on demand.
 - **Law 3 — Anti-Satisficing Verification**: Context savings exist strictly to eliminate *waste* (repeated repo paths, noisy build dumps, redundant re-reads), NEVER to skip reading an edge case, checking dynamic callers, or running real tests. Full `512k` context and full `read_file` ALWAYS remain 100% unlocked whenever genuinely needed.
@@ -45,11 +45,11 @@ description: >-
 - Stay inline in Root for 1–3 file edits when Root `<90k`. Launch an isolated branch via `run_workflow(ScriptPath="<USERPROFILE>\\.gemini\\config\\scripts\\ace_branch_runner.py", Args={"mode": "implement|investigate|compete", "repo_root": "...", "goal": "...", "verify_cmd": "...", "target_files": [...]})` for heavy compile/debug loops, Root `>=140k`, or parallel tracks.
 - Git repos use detached `git worktree`; non-Git repos use zero-bloat CoW staging with 3-way merge & 6-gate `merge_branch` audit.
 
-## 5. Persistent Memory, PCSC v2 Handoffs & QuotaGuard v8.0 Telemetry
+## 5. Persistent Memory, PCSC Handoffs & QuotaGuard Telemetry
 - **Repo & Tree Memory (`mcp_ace_memory`)**: Store symbol-anchored repo invariants (`scope="repo"`, `files=["rel/path.py::SymbolName"]`) and share verified subagent findings via tree memory (`action="brief"` / `action="put"`).
 - **Universal Co-Batching (`write_file` + `send_message`)**: When delivering a final report artifact as a subagent, emit `write_file` and `send_message` in the SAME final turn (avoiding a wasted extra closing turn at peak context).
-- **PCSC v2 Handoff (`action="pack_handoff"`)**: Promotes ALL seen files (`lines`/`symbol`/`contract`/`read_file`) to exact enclosing-symbol `[Lstart-Lend]` + `body_sha1` cards, writes the full capsule atomically to `<artifacts_dir>/ACE_HANDOFF_<id>.md`, and returns a strict `<=9,400 B` inline summary + pointer.
-- **Velocity-Aware Predictive Pre-Cliff & Detached Async Edit Diagnostics (QuotaGuard v8.0)**:
+- **PCSC Handoff (`action="pack_handoff"`)**: Promotes ALL seen files (`lines`/`symbol`/`contract`/`read_file`) to exact enclosing-symbol `[Lstart-Lend]` + `body_sha1` cards, writes the full capsule atomically to `<artifacts_dir>/ACE_HANDOFF_<id>.md`, and returns a strict `<=9,400 B` inline summary + pointer.
+- **Velocity-Aware Predictive Pre-Cliff & Detached Async Edit Diagnostics (QuotaGuard)**:
   - Native C++20 `quota_guard_fast.exe` handles hot `PreToolUse`, `PreInvocation` (`transcript_full.jsonl` 1 MiB tail + rolling velocity predictive L1/L2 advisories, `512k` unlocked, post-`CHECKPOINT` compaction reset), and detached async `PostToolUse(edit_file)` syntax checking (surfacing ONLY non-empty syntax errors via `PreInvocation.injectSteps`, `0` tokens when clean).
   - Out-of-band zero-token recovery: `python <USERPROFILE>\.gemini\config\scripts\ace_pcsc.py extract <cid> --repo <path>`.
 - **Lazy Multimodal Sheets (`mcp_ace_media`)**: Use `video_sheet` (`>8 MB` videos), `folder_sheet` (screenshot folders), and `crop` (fine detail) on demand.

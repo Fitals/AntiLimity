@@ -1,6 +1,6 @@
 ---
 name: Bug Report
-about: Report a reproducible bug in AntiLimity (ACE v8.0 / QuotaGuard v8.0 / Installer)
+about: Report a reproducible bug in AntiLimity (ACE / QuotaGuard / Installer)
 title: "[Bug]: "
 labels: bug
 ---

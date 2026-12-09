@@ -6,12 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [0.1.0] - 2026-12-09
 
-Initial public release of **AntiLimity** (`ACE v8.0` + `QuotaGuard v8.0`): local semantic MCP engine and native C++20 hook dispatcher for Google Antigravity, reducing weighted quota consumption by `2.2x–3.9x` on multi-module codebases without model downgrades, reasoning limits, or IDE binary patching.
+Initial public release of **AntiLimity** (`ACE` + `QuotaGuard`): local semantic MCP engine and native C++20 hook dispatcher for Google Antigravity, reducing weighted quota consumption by `2.5x–3.9x` on multi-module codebases without model downgrades, reasoning limits, or IDE binary patching.
 
 ### Added
 
-- **Consolidated ACE v8.0 MCP Server (`payload/scripts/ace_mcp.py` v8.0.0):**
-  - 6 eager tools (`read`, `grep`, `graph`, `exec`, `memory`, `vm`) in an exact **`3,319 B`** compact wire schema (`-167 B` vs prior generation) plus 2 lazy tools (`branch`, `media`, `0 B` Turn-0 overhead).
+- **Consolidated ACE MCP Server (`payload/scripts/ace_mcp.py`):**
+  - 6 eager tools (`read`, `grep`, `graph`, `exec`, `memory`, `vm`) in a compact **`3,319 B`** wire schema plus 2 lazy tools (`branch`, `media`, `0 B` Turn-0 overhead).
   - Hard global transport invariant `MAX_MCP_UTF8_BYTES = 9,600` preventing Antigravity's `10,240 B` silent middle-truncation across all tools and exception handlers.
   - Adaptive `<= 9,200 B` per-item/per-query/per-spec budgeting across `read(items)`, `grep(queries)`, and `graph(bundle)` (`0` `@h:xx` spill spirals during batched exploration).
 - **Tree-sitter Typed Contract Cards & Comment-Aware Search (`ace_contracts.py`, `ace_fts.py`):**
@@ -34,11 +34,11 @@ Initial public release of **AntiLimity** (`ACE v8.0` + `QuotaGuard v8.0`): local
 - **Self-Healing Sandboxed Python VM (`ace_vm.py`):**
   - Win32 Job-Object + PEP 578 `sys.addaudithook` guest worker emitting the full `G/S/P/C/H` API Card on AST policy rejections.
   - Backward-compatible `G.mixins()` `SymSet` plus host-broker `G.mixin_audit()`, `G.files()`, `G.contracts()`, `G.includes()`, and `G.count()`.
-- **Proof-Carrying State Capsules (`PCSC v2`, `ace_pcsc.py`) & `BufferedAceStatePool` (`ace_common.py`):**
+- **Proof-Carrying State Capsules (`PCSC`, `ace_pcsc.py`) & `BufferedAceStatePool` (`ace_common.py`):**
   - Promotes 100% of `seen_files` (`lines`/`symbol`/`contract`/`read_file`/`outline`) to exact `[Lstart-Lend]` + `body_sha1` anchors, removes duplicate JSON from Markdown, writes the full capsule atomically to disk, and enforces a strict `<= 9,400 B` inline MCP summary.
   - Zero-LLM-token out-of-band conversation recovery (`ace_pcsc.py extract <cid>`).
   - Persistent single-writer SQLite WAL pool with retry-safe `ROLLBACK` batch retention and per-thread-local `PRAGMA data_version` read caching.
-- **QuotaGuard v8.0 Native C++20 Dispatcher (`payload/scripts/src/quota_guard_fast.cpp`, `quota_guard_fast.exe`, `quota_guard.py`):**
+- **QuotaGuard Native C++20 Dispatcher (`payload/scripts/src/quota_guard_fast.cpp`, `quota_guard_fast.exe`, `quota_guard.py`):**
   - Static-CRT `/MT` x64 dispatcher (`p50 ~14.1 ms` `PreToolUse`, `~14.8 ms` `PreInvocation`, `~30.0 ms` `PostToolUse`).
   - Velocity-aware predictive pre-cliff telemetry reading `transcript_full.jsonl` (`1 MiB` tail), persisting rolling velocity deltas in SQLite, enforcing Guardrail #2 post-`CHECKPOINT` compaction resets, and emitting strictly non-blocking L1/L2 advisories (`512k` unlocked).
   - Detached async `PostToolUse(edit_file)` syntax validation piggybacking only real syntax errors into `PreInvocation.injectSteps` (`0` tokens when clean).

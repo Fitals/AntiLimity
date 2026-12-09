@@ -1,9 +1,9 @@
-# AntiLimity Architecture (`v0.1.0` — ACE v8.0 + QuotaGuard v8.0)
+# AntiLimity Architecture (`v0.1.0`)
 
 AntiLimity (`v0.1.0`) is a 100% local context engine and hook runtime for Antigravity IDE composed of two tightly coordinated subsystems:
 
-1. **ACE v8.0 (Antigravity Context Engine)** — a consolidated stdio MCP server (`ace_mcp.py` v8.0.0) backed by Tree-sitter contract extraction, an incremental AST semantic graph, a pure-Python stdlib `JVMS §4` bytecode oracle, a zero-false-positive deterministic report verifier, atomic patch-and-verify execution, Copy-on-Write (CoW) / Git-worktree branch isolation, a hardened sandboxed Python VM, and Proof-Carrying State Capsules (`PCSC v2`).
-2. **QuotaGuard v8.0** — a portable static-CRT native C++20 hook dispatcher (`quota_guard_fast.exe`) paired with a fail-closed Python slow-path (`quota_guard.py`) that enforces loop breaking, branch path-jails, velocity-aware predictive pre-cliff telemetry, and detached asynchronous edit syntax diagnostics.
+1. **ACE (Antigravity Context Engine)** — a consolidated stdio MCP server (`ace_mcp.py`) backed by Tree-sitter contract extraction, an incremental AST semantic graph, a pure-Python stdlib `JVMS §4` bytecode oracle, a zero-false-positive deterministic report verifier, atomic patch-and-verify execution, Copy-on-Write (CoW) / Git-worktree branch isolation, a hardened sandboxed Python VM, and Proof-Carrying State Capsules (`PCSC`).
+2. **QuotaGuard** — a portable static-CRT native C++20 hook dispatcher (`quota_guard_fast.exe`) paired with a fail-closed Python slow-path (`quota_guard.py`) that enforces loop breaking, branch path-jails, velocity-aware predictive pre-cliff telemetry, and detached asynchronous edit syntax diagnostics.
 
 **Non-Negotiable Quality Invariant:** AntiLimity operates exclusively through Antigravity's official `~/.gemini/config/` hooks and MCP server protocol — zero IDE binary patching, zero external network calls, zero token-diet prompts, zero Chain-of-Thought throttling, zero context truncation, and zero silent model downgrades. Full reasoning depth and the full `512k` context window remain permanently unlocked.
 
@@ -15,7 +15,7 @@ AntiLimity (`v0.1.0`) is a 100% local context engine and hook runtime for Antigr
 flowchart LR
     Host["Antigravity IDE Host\n(Official Hooks + MCP Stdio JSON-RPC)"]
 
-    subgraph Hooks["QuotaGuard v8.0 Hook Layer (~14-30 ms C++20)"]
+    subgraph Hooks["QuotaGuard Hook Layer (~14-30 ms C++20)"]
         QGCPP["quota_guard_fast.exe\n(C++20 Static-CRT /MT)\nPreToolUse / PreInvocation / PostToolUse"]
         QGPY["quota_guard.py\n(Fail-Closed Python Slow-Path)\nBranch Path-Jail + Complex Policy"]
         QSTATE["state.db (SQLite WAL)\nconv_state / tool_history /\ntext_reads / pending_edit_diags"]
@@ -23,7 +23,7 @@ flowchart LR
         ASYNC["Detached Syntax Worker\n(py_compile / javac / cl / node)\n-> PreInvocation.injectSteps"]
     end
 
-    subgraph MCP["ACE v8.0 MCP Server (ace_mcp.py v8.0.0)"]
+    subgraph MCP["ACE MCP Server (ace_mcp.py)"]
         EAGER["6 Eager Tools = 3,319 B Wire Schema\nread | grep | graph | exec | memory | vm\nHard Cap: MAX_MCP_UTF8_BYTES = 9,600"]
         LAZY["2 Lazy Tools (0 B Turn-0 Overhead)\nbranch | media"]
     end
@@ -122,9 +122,9 @@ Contract cards, declarative graph bundles, and `PCSC v2` handoff capsules elimin
 
 ---
 
-## 3. Consolidated MCP Protocol (`ace_mcp.py` v8.0.0)
+## 3. Consolidated MCP Protocol (`ace_mcp.py`)
 
-`ace_mcp.py` (`serverInfo: {"name": "ace", "version": "8.0.0"}`) partitions all capabilities into **6 eager tools** (loaded at Turn 0) and **2 lazy tools** (`0 B` Turn-0 overhead):
+`ace_mcp.py` partitions all capabilities into **6 eager tools** (loaded at Turn 0) and **2 lazy tools** (`0 B` Turn-0 overhead):
 
 | Tool | Load Tier | Wire Schema Size | Primary Capabilities |
 | :--- | :---: | :---: | :--- |
@@ -143,7 +143,7 @@ Contract cards, declarative graph bundles, and `PCSC v2` handoff capsules elimin
 Antigravity enforces a `10,240 B` ceiling on individual MCP tool outputs, silently middle-truncating anything larger. AntiLimity enforces two layered invariants:
 
 1. **Strict Global Ceiling (`MAX_MCP_UTF8_BYTES = 9,600`):** Enforced across **every** MCP tool return path (including `memory`, `vm`, and the outer exception handler). Measured worst-case stress payload across all tools is `9,500 B <= 9,600 B` (`0` silent host truncations).
-2. **Adaptive `<= 9,200 B` Inline Batch Budgeting (`0` `@h:xx` Spill Spirals):** Prior versions frequently spilled `11–23 KB` compound responses into `@h:xx` Virtual Context Handles, triggering 6–9 sequential paging turns. In v8.0, `read(items)`, `grep(queries)`, and `graph(bundle)` dynamically partition their `min(max_bytes, 9,200)` UTF-8 budget across small and large items (granting small items full fidelity and proportionally capping oversized items with explicit continuation ranges). Exploration batches therefore return **`0` `@h:xx` spills**, while `@h:xx` handles stored in `ace_state.db` remain available for lossless paging of genuinely huge build logs or stdout captures.
+2. **Adaptive `<= 9,200 B` Inline Batch Budgeting (`0` `@h:xx` Spill Spirals):** Naive compound responses frequently spill `11–23 KB` into `@h:xx` handles, triggering 6–9 sequential paging turns. `read(items)`, `grep(queries)`, and `graph(bundle)` dynamically partition their `min(max_bytes, 9,200)` UTF-8 budget across small and large items (granting small items full fidelity and proportionally capping oversized items with explicit continuation ranges). Exploration batches therefore return **`0` `@h:xx` spills**, while `@h:xx` handles stored in `ace_state.db` remain available for lossless paging of genuinely huge build logs or stdout captures.
 
 ---
 
@@ -213,13 +213,13 @@ External library classes (JDK standard library, Vulkan/LWJGL bindings, JOML math
 
 ---
 
-## 5. QuotaGuard v8.0 Native C++20 Telemetry & Async Hook Engine
+## 5. QuotaGuard Native C++20 Telemetry & Async Hook Engine
 
 `quota_guard_fast.exe` (`payload/scripts/src/quota_guard_fast.cpp`) replaces Python startup overhead on hot Antigravity hook events (`p50 ~14.1 ms` `PreToolUse`, `p50 ~14.8 ms` `PreInvocation`, `p50 ~30.0 ms` `PostToolUse` vs `~157.6 ms` Python — a `> 5x` speedup) while delegating complex or edge-case decisions fail-closed to `quota_guard.py`.
 
 ### 5.1 Velocity-Aware Predictive Pre-Cliff Telemetry (`PreInvocation`)
 
-Prior reactive monitors read Antigravity's truncated `transcript.jsonl` (`-39.5%` missing tool payload bytes) and lagged by one full turn behind `prompt_tokens`, causing sessions to cross the `200k` 2x cliff blind. QuotaGuard v8.0 fixes this structurally:
+Naive reactive monitors read Antigravity's truncated `transcript.jsonl` (`-39.5%` missing tool payload bytes) and lag by one full turn behind `prompt_tokens`, causing sessions to cross the `200k` 2x cliff blind. QuotaGuard solves this structurally:
 
 1. **Full Transcript `1 MiB` Tail Read:** Reads `transcript_full.jsonl` via a fast `1 MiB` (`1,048,576 B`) tail read (falling back to `transcript.jsonl` only if absent).
 2. **Rolling Velocity Persistence:** Persists `(last_pr_step, last_pt, delta_1, delta_2, delta_3, cliff_alert_level, cliff_alert_cp)` inside SQLite `conv_state`.

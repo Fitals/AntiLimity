@@ -30,7 +30,7 @@ from pathlib import Path
 ROOT_INSTALL_BAT = (
     "@echo off\r\n"
     "chcp 65001 >nul\r\n"
-    "title AntiLimity v{ver} (ACE v8.0 + QuotaGuard v8.0) - Installer\r\n"
+    "title AntiLimity v{ver} - Installer\r\n"
     "powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"%~dp0installer\\install.ps1\" %*\r\n"
     "set \"RC=%ERRORLEVEL%\"\r\n"
     "echo.\r\n"
@@ -44,7 +44,7 @@ ROOT_INSTALL_BAT = (
 ROOT_UNINSTALL_BAT = (
     "@echo off\r\n"
     "chcp 65001 >nul\r\n"
-    "title AntiLimity v{ver} (ACE v8.0 + QuotaGuard v8.0) - Uninstaller\r\n"
+    "title AntiLimity v{ver} - Uninstaller\r\n"
     "powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"%~dp0installer\\uninstall.ps1\" %*\r\n"
     "set \"RC=%ERRORLEVEL%\"\r\n"
     "echo.\r\n"

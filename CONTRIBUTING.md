@@ -20,15 +20,15 @@ AntiLimity/
 │   └── check_quota_audit.bat      # Local read-only quota telemetry launcher
 ├── payload/
 │   ├── config/
-│   │   └── quota_guard_config.json # Default QuotaGuard v8.0 runtime configuration
+│   │   └── quota_guard_config.json # Default QuotaGuard runtime configuration
 │   ├── profiles/
 │   │   ├── AGENTS_clean.md        # Clean Engine profile template
 │   │   └── AGENTS_engineer.md     # Engineer Profile template
 │   ├── rules/ skills/ workflows/  # Antigravity rules, playbooks, and branch workflows
 │   └── scripts/
 │       ├── README_BINARIES.md     # Source-only Git policy & local prebuilt artifact instructions
-│       ├── ace_*.py               # ACE v8.0 MCP server, contracts, graph, oracle, verifier, VM, PCSC
-│       ├── quota_guard*.py        # QuotaGuard v8.0 policy engine & Python runner
+│       ├── ace_*.py               # ACE MCP server, contracts, graph, oracle, verifier, VM, PCSC
+│       ├── quota_guard*.py        # QuotaGuard policy engine & Python runner
 │       └── src/
 │           ├── quota_guard_fast.cpp
 │           └── build_fast.bat     # Portable MSVC C++20 static-CRT build script
@@ -110,7 +110,7 @@ python -B tests\test_core_and_security.py --exe build\prebuilt\quota_guard_fast.
 *(Omit `--exe` to run the Python-only subset when MSVC Build Tools are unavailable.)*
 
 Verifies:
-- Fresh-process `ace_mcp.py` v8.0.0 stdio JSON-RPC handshake, exact eager tool wire schema (`<= 3,326 B`, target `3,319 B`), and hard `MAX_MCP_UTF8_BYTES = 9,600` cap with zero `@h:xx` exploration spills.
+- Fresh-process `ace_mcp.py` stdio JSON-RPC handshake, exact eager tool wire schema (`<= 3,326 B`, target `3,319 B`), and hard `MAX_MCP_UTF8_BYTES = 9,600` cap with zero `@h:xx` exploration spills.
 - `57/57` `patch_verify` adversarial red-team parity between `quota_guard.py` and `ace_vm.py` (allowlist, `PATH` hijack, `javac @argfile`, NTFS junctions, SHA-256 rollback, BOM/CRLF preservation).
 - `ace_vm` Win32 Job-Object + PEP 578 isolation, CoW `.ace_tombstones.json` case/trailing-dot enforcement across `G.*` & `S.*`, and `1.5 s` hard-killed ReDoS worker isolation.
 - C++20 <-> Python canonical UTF-8 SHA-256 parity, fail-closed `DELEGATE_PY:*` matrix, predictive pre-cliff Guardrail #2 compaction reset, and stale-worker `mutated_at_ns` protection.

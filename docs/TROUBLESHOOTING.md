@@ -10,19 +10,19 @@ After running `installer\install.bat` (or `installer\install.ps1`):
 
 1. **Restart Antigravity IDE once.**
    - **Hooks (`quota_guard_fast.exe` / `hooks.json`)** take effect immediately on the next agent turn.
-   - **The MCP server (`ace_mcp.py` v8.0.0)** is spawned once per Antigravity IDE session and caches imported modules in `sys.modules`. A single IDE restart ensures Antigravity loads `ace_mcp.py` v8.0.0 with all 6 eager + 2 lazy tools (`3,319 B` wire schema).
+   - **The MCP server (`ace_mcp.py`)** is spawned once per Antigravity IDE session and caches imported modules in `sys.modules`. A single IDE restart ensures Antigravity loads `ace_mcp.py` with all 6 eager + 2 lazy tools (`3,319 B` wire schema).
 2. **Verify the native C++20 dispatcher self-check:**
    ```bat
    "%USERPROFILE%\.gemini\config\scripts\quota_guard_fast.exe" self_check
    ```
-   Expected result: exit code `0` and JSON output reporting `"version":"8.0"`.
-3. **Verify `ace_mcp.py` v8.0.0 startup without mutating caches:**
+   Expected result: exit code `0` and JSON output reporting `"status":"ok"` (internal protocol `"version":"8.0"`).
+3. **Verify `ace_mcp.py` startup without mutating caches:**
    ```powershell
    $init = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"check","version":"1.0"}}}'
    $init | python -u -B "$env:USERPROFILE\.gemini\config\scripts\ace_mcp.py"
    ```
-   Expected result: JSON-RPC response containing `"serverInfo":{"name":"ace","version":"8.0.0"}`.
-4. **Verify config version:** Open `%USERPROFILE%\.gemini\config\quota_guard_config.json` and confirm `"version": "8.0"`.
+   Expected result: JSON-RPC response containing `"serverInfo":{"name":"ace",...}`.
+4. **Verify config:** Open `%USERPROFILE%\.gemini\config\quota_guard_config.json` and confirm `"product": "AntiLimity"` and `"release": "0.1.0"`.
 
 ---
 

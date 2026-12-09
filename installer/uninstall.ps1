@@ -46,7 +46,7 @@ function Copy-TreeMerge([string]$src, [string]$dst) {
 }
 
 Write-Host "====================================================================" -ForegroundColor Yellow
-Write-Host "   AntiLimity v0.1.0 (ACE v8.0 + QuotaGuard v8.0) — Uninstaller     " -ForegroundColor Yellow
+Write-Host "   AntiLimity v0.1.0 — Uninstaller                                  " -ForegroundColor Yellow
 Write-Host "====================================================================" -ForegroundColor Yellow
 
 $BackupDir = ""

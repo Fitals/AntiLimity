@@ -51,7 +51,7 @@
       },
       "model": {
         "type": "string",
-        "description": "Optional model override (omit to inherit full Neon XHigh)."
+        "description": "Optional model override (omit to inherit the full primary model)."
       },
       "max_tokens": {
         "type": "integer",

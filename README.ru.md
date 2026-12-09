@@ -1,105 +1,103 @@
-# AntiLimity
+<div align="center">
+  <img src="docs/assets/banner.png" alt="AntiLimity — Локальный семантический MCP-движок и C++20 хуки для Antigravity" width="100%">
+  <br>
+  <br>
 
-Локальный семантический MCP-сервер (`ACE`) и нативный C++20 диспетчер хуков (`QuotaGuard`) для Google Antigravity.
+  [![Release: v0.1.0](https://img.shields.io/badge/release-v0.1.0-0969da.svg)](https://github.com/Fitals/AntiLimity/releases/latest)
+  [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+  [![Platform: Windows x64](https://img.shields.io/badge/platform-Windows%20x64-lightgrey.svg)](docs/TROUBLESHOOTING.md)
+  [![Stack: C++20 | Python 3.10+](https://img.shields.io/badge/stack-C%2B%2B20%20%7C%20Python%203.10%2B-informational.svg)](docs/ARCHITECTURE.md)
 
-[![Release: v0.1.0](https://img.shields.io/badge/release-v0.1.0-0969da.svg)](https://github.com/Fitals/AntiLimity/releases/latest)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Platform: Windows x64](https://img.shields.io/badge/platform-Windows%20x64-lightgrey.svg)](docs/TROUBLESHOOTING.md)
-[![Stack: C++20 | Python 3.10+](https://img.shields.io/badge/stack-C%2B%2B20%20%7C%20Python%203.10%2B-informational.svg)](docs/ARCHITECTURE.md)
+  <p>
+    <a href="README.md">English</a> · <strong>Русский</strong>
+  </p>
 
-[English](README.md) | **Русский**
-
-[Назначение](#назначение) · [Замеры](#замеры) · [Архитектура](#архитектура) · [Установка](#установка) · [Безопасность](#безопасность-и-приватность) · [Структура](#структура-репозитория) · [Сборка и тесты](#сборка-и-тестирование-из-исходников) · [Документация](#документация)
+  <p>
+    <a href="#живое-сравнение">Демо</a> ·
+    <a href="#замеры">Замеры</a> ·
+    <a href="#архитектура">Архитектура</a> ·
+    <a href="#быстрая-установка">Установка</a> ·
+    <a href="#безопасность">Безопасность</a> ·
+    <a href="#документация">Документация</a>
+  </p>
+</div>
 
 ---
 
-## Назначение
+## Живое сравнение
 
-В многофайловых сессиях основная часть токен-квоты уходит на повторное перечитывание исходников от шага к шагу, квадратичный рост KV-кеша и выход за порог `200 000` токенов, где стоимость входа, кеша и вывода удваивается.
+<div align="center">
+  <img src="docs/assets/demo.gif" alt="Живое сравнение: Default Antigravity против AntiLimity v0.1.0" width="100%">
+</div>
 
-AntiLimity устраняет избыточные чтения и переходы через 200k-порог через официальные интерфейсы Google Antigravity (MCP по `stdio` и lifecycle-хуки):
+<br>
 
-- **Без ослабления модели и урезания рассуждений:** сохраняет полную модель и разблокированное окно `512k` на анализе, редактировании, отладке и ревью.
-- **Строго локальная работа:** без облачных прокси, без внешней телеметрии и без патчинга бинарников или авторизации IDE.
-- **Структурный анализ вместо циклов чтения:** заменяет десятки последовательных чтений пакетными Tree-sitter контрактами, SQLite FTS5 триграммным поиском, AST-графами вызовов и связей, атомарным `patch_verify`, Copy-on-Write ветками и нативными C++20 хуками.
+- **Полная мощность модели:** никакого переключения на слабые модели и урезания рассуждений; окно `512k` полностью разблокировано.
+- **Строго локальная работа:** работает через официальные MCP (`stdio`) и Hooks Antigravity — без облачных прокси, без внешней телеметрии и без патчинга IDE.
+- **Экономия по первопричине:** заменяет циклы перечитывания файлов пакетными Tree-sitter контрактами, SQLite FTS5 триграммным поиском, AST-графами, атомарным `patch_verify` и нативными C++20 хуками (`~14–30 мс`).
 
 ---
 
 ## Замеры
 
-Данные ниже получены в живых нативных MCP-прогонах на полной модели на открытом 614-файловом репозитории (Java / Forge Mixin / Vulkan / GLSL) без подсказок под задачу, с независимой слепой проверкой качества по исходникам. Полные сырые счётчики и разбор по задачам приведены в [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+<div align="center">
+  <img src="docs/assets/benchmarks.svg" alt="Сравнение замеров AntiLimity v0.1.0 и Default Antigravity" width="100%">
+</div>
 
-### Сводный Live Benchmark (Task A + Task B)
+<details>
+<summary><strong>Полная таблица сырых счётчиков, длинные сессии (PCSC) и формулы W1 / W2</strong></summary>
 
-| Конфигурация | Вызовы | Клифы `>200k` | Чтение KV-кеша (`cr`) | `W1` | `W2` | Время | Слепая оценка (макс. `90.0`) |
+<br>
+
+| Конфигурация (сумма Task A + Task B) | Вызовы | Клифы `>200k` | Чтение KV-кеша (`cr`) | `W1` | `W2` | Время | Слепая оценка (макс. `90.0`) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
 | Дефолтный Antigravity | `40` | `15` | `6 775 826` | `2 620 096` | `4 436 223` | `883с` (`14м 43с`) | `84.00 / 90.0` (`1` серьёзная галл.) |
 | Базовый профиль с тем же префиксом | `40` | `12` | `5 758 377` | `2 212 797` | `3 701 044` | `840с` (`14м 00с`) | `84.85 / 90.0` (`0` галл.) |
 | **AntiLimity `v0.1.0`** | **`18`** | **`0`** | **`1 213 437`** | **`876 618`** | **`1 151 317`** | **`682с` (`11м 22с`)** | **`84.30 / 90.0` (`0` галл.)** |
 
-### Измеренный эффект (`AntiLimity v0.1.0`)
-
-- **Против дефолтного Antigravity:** `-66.5% W1` (`2.99x`), `-74.0% W2` (`3.85x`), `-82.1%` чтения KV-кеша (`5.58x`), `15 -> 0` клифов `>200k`, `-22.8%` времени (`-201с`), ноль галлюцинаций.
+- **Против дефолтного Antigravity:** `-66.5% W1` (`2.99x`), `-74.0% W2` (`3.85x`), `-82.1%` KV-кеша (`5.58x`), `15 -> 0` клифов, `-22.8%` времени (`-201с`), `0` галлюцинаций.
 - **Против базового профиля с тем же префиксом:** `-60.4% W1` (`2.52x`), `-68.9% W2` (`3.21x`), `-78.9%` KV-кеша (`4.75x`), `12 -> 0` клифов, `-18.8%` времени (`-158с`).
-- **Длинный многоэтапный аудит (Task D, PCSC handoff):** `12 -> 0` клифов `>200k`, `-37.7% W1` (`1.61x`), `-45.5% W2` (`1.84x`) суммарно на оба этапа; найдено `13` багов в Фазе 3 против `1` в непрерывном контрольном прогоне.
+- **Длинный многоэтапный аудит (Task D, PCSC handoff):** `12 -> 0` клифов, `-37.7% W1` (`1.61x`), `-45.5% W2` (`1.84x`), `13` найденных багов в Фазе 3 против `1` в контроле.
 
-> Поскольку серверная формула списания квоты закрыта, `W1` и `W2` считаются явно по точным локальным счётчикам SQLite (идентично `payload/scripts/agy_quota_audit.py`):
-> `W1 = mult * (1.0*in + 0.10*cr + 5.0*out)` и `W2 = mult * (1.0*in + 0.25*cr + 6.0*out)`, где `mult = 2.0` при `prompt_tokens > 200 000` (`10x`/`12x` на вывод выше `200k`) и `1.0` иначе.
+Формулы идентичны `payload/scripts/agy_quota_audit.py`:
+`W1 = mult * (1.0*in + 0.10*cr + 5.0*out)` · `W2 = mult * (1.0*in + 0.25*cr + 6.0*out)`, где `mult = 2.0` выше `200 000` токенов (`10x`/`12x` на вывод) и `1.0` иначе. Подробности: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+
+</details>
 
 ---
 
 ## Архитектура
 
-```mermaid
-flowchart LR
-    IDE["Google Antigravity IDE"]
-    QG["QuotaGuard Hook Dispatcher (C++20 / ~14-30 ms)"]
-    MCP["ACE MCP Server (6 Eager Tools = 3,316 B)"]
-    SQL[("Local SQLite WAL State & FTS5 Index")]
-    ENG["Semantic Subsystems (Contracts, AST Graph, JVM Bytecode, CoW Branches, Sandboxed VM)"]
+<div align="center">
+  <img src="docs/assets/architecture.svg" alt="Локальная архитектура AntiLimity v0.1.0" width="100%">
+</div>
 
-    IDE -->|"PreToolUse / PreInvocation / PostToolUse"| QG
-    IDE -->|"stdio JSON-RPC"| MCP
-    QG -->|"Telemetry, Cliff Advisories, Async Syntax Check"| SQL
-    MCP --> ENG
-    ENG --> SQL
-```
+<br>
 
-### Компоненты
-
-| Слой | Интерфейс | Назначение |
-| :--- | :--- | :--- |
-| **Eager MCP (`3 316 Б`)** | `mcp_ace_read` | Пакетное чтение `contract`, `symbol`, `outline`, `lines` и `diff` (`root + items`) с хлебными крошками enclosing-символов, метками `[CLAMPED]` и очисткой комментариев в GLSL-контрактах. |
-| | `mcp_ace_grep` | Поиск без устаревания на SQLite FTS5 (триграммы и regex) с мульти-запросами и классификацией `[comment]`. |
-| | `mcp_ace_graph` | Tree-sitter AST граф вызовов/связей (`dossier`, `impact`, `bundle`), кросс-экосистемный `manifest`, детерминированный `verify` отчётов и разбор байткода `.jar`/`.jmod` (`ext_type`) без `javap`. |
-| | `mcp_ace_exec` | Выполнение команд с нарезкой `stdout#N`, `diagnose` со встраиванием падающего AST-символа и атомарный `patch_verify` (правка, проверка по белому списку, откат по SHA-256 при ошибке или таймауте). |
-| | `mcp_ace_vm` | Песочница Python VM (`Win32 Job Object` + PEP 578 audit hook, без `import`/`os`/`dir`, изоляция ReDoS) для многошаговых запросов по графу и безопасных патчей. |
-| | `mcp_ace_memory` | Постоянная память репозитория и капсулы Proof-Carrying State (`pack_handoff` / `verify`) для передачи контекста до 200k-клифа (`<= 9 400 Б` inline + запись на диск). |
-| **Lazy MCP (`0 Б` Turn-0)** | `branch`, `media` | Copy-on-Write теневые ветки (`create`/`diff`/`merge`/`revert`, `0` мусора `.pyc`) и экономная инспекция локальных медиафайлов. |
-| **Нативный движок хуков** | `quota_guard_fast.exe` | Статический C++20 (`/MT`) диспетчер Windows x64 (`~14–30 мс` end-to-end, в `>5x` быстрее запуска Python `~158 мс`), предиктивная телеметрия порога `200k` и асинхронная проверка синтаксиса после `edit_file`. |
-
-Подробное описание архитектуры: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+| Интерфейс | Уровень | Назначение |
+| :--- | :---: | :--- |
+| `mcp_ace_read` | Eager | Пакетное чтение `contract`, `symbol`, `outline`, `lines` и `diff` (`root + items`) с крошками enclosing-символов и метками `[CLAMPED]`. |
+| `mcp_ace_grep` | Eager | Поиск без устаревания на SQLite FTS5 (триграммы + regex) с мульти-запросами и тегом `[comment]`. |
+| `mcp_ace_graph` | Eager | Tree-sitter граф вызовов/связей (`dossier`, `impact`, `bundle`), `manifest`, `verify` отчётов и разбор `.jar`/`.jmod` (`ext_type`) без `javap`. |
+| `mcp_ace_exec` | Eager | Выполнение команд с нарезкой `stdout#N`, `diagnose` со встраиванием символа и атомарный `patch_verify` (автооткат по SHA-256). |
+| `mcp_ace_vm` | Eager | Песочница Python VM (`Win32 Job Object` + PEP 578, изоляция ReDoS) для сложных AST-запросов и безопасных патчей. |
+| `mcp_ace_memory` | Eager | Память репозитория и капсулы Proof-Carrying State (`pack_handoff` / `verify`, `<= 9 400 Б` inline). |
+| `branch` · `media` | Lazy (`0 Б`) | Copy-on-Write теневые ветки (`0` мусора `.pyc`) и экономные контакт-листы локальных видео/скриншотов. |
+| `quota_guard_fast.exe` | Native C++20 | Статический `/MT` диспетчер хуков (`~14–30 мс`), предиктивная телеметрия порога `200k` и асинхронная проверка синтаксиса после `edit_file`. |
 
 ---
 
-## Установка
+## Быстрая установка
 
-**Требования:** Windows 10/11 x64, Google Antigravity IDE, Python `3.10+` (`3.12` рекомендуется для встроенных офлайн-грамматик Tree-sitter).
+**Требования:** Windows 10/11 x64 · Google Antigravity IDE · Python `3.10+` (`3.12` рекомендуется для встроенных грамматик Tree-sitter).
 
-### Вариант 1: Готовый релизный архив (рекомендуется)
+### Готовый релизный архив (в 1 клик)
 
-1. Скачайте `AntiLimity-v0.1.0-win64.zip` и `SHA256SUMS.txt` со страницы [GitHub Releases](https://github.com/Fitals/AntiLimity/releases/latest).
-2. Проверьте контрольную сумму в PowerShell:
-   ```powershell
-   Get-FileHash .\AntiLimity-v0.1.0-win64.zip -Algorithm SHA256
-   ```
-3. Распакуйте архив в любую папку (пробелы и кириллица в путях поддерживаются).
-4. Запустите `install.bat` внутри распакованной папки `AntiLimity-v0.1.0-win64` и выберите профиль:
-   - `[1] Clean Engine` — ставит MCP-сервер ACE, хуки QuotaGuard и минимальный плейбук инструментов без навязывания стиля общения.
-   - `[2] Full Engineering Profile` — дополнительно подключает инженерные правила root-cause отладки и чеклисты ревью (`rules/` и `skills/`).
-5. Полностью перезапустите Antigravity IDE, чтобы подгрузились MCP-сервер `ace` (`3 316 Б` eager-схемы) и хуки QuotaGuard.
+1. Скачайте **`AntiLimity-v0.1.0-win64.zip`** и **`SHA256SUMS.txt`** со страницы [GitHub Releases](https://github.com/Fitals/AntiLimity/releases/latest).
+2. Распакуйте в любую папку (кириллица и пробелы поддерживаются) и запустите **`install.bat`**.
+3. Выберите `[1] Clean Engine` (только движок) или `[2] Full Engineering Profile` (движок + инженерные правила), затем **перезапустите Antigravity IDE**.
 
-### Вариант 2: Установка из исходников (`git clone`)
+### Из исходников (`git clone`)
 
 ```powershell
 git clone https://github.com/Fitals/AntiLimity.git
@@ -107,61 +105,54 @@ cd AntiLimity
 .\installer\install.bat
 ```
 
-При установке напрямую из клона без предсобранных артефактов:
-- При наличии MSVC Build Tools (`cl.exe`) установщик сам скомпилирует `quota_guard_fast.exe` из [payload/scripts/src/quota_guard_fast.cpp](payload/scripts/src/quota_guard_fast.cpp).
-- Без MSVC (или с флагом `-NoCompile`) установщик автоматически переключится на чистые Python-хуки (`python -S -B`) и встроенный AST-аутлайнер.
+Если установлен MSVC — `quota_guard_fast.exe` скомпилируется автоматически; без MSVC установщик переключится на чистый Python (`python -S -B`) и встроенный AST-аутлайнер.
 
-### Тихая установка через CLI
+<details>
+<summary><strong>Тихая установка CLI, проверка SHA-256, аудит квоты и полный откат</strong></summary>
 
 ```powershell
+# Проверка целостности архива
+Get-FileHash .\AntiLimity-v0.1.0-win64.zip -Algorithm SHA256
+
+# Неинтерактивная установка (clean | engineer)
 powershell -NoProfile -ExecutionPolicy Bypass -File .\installer\install.ps1 -Profile clean -NonInteractive -NoRestart
-powershell -NoProfile -ExecutionPolicy Bypass -File .\installer\install.ps1 -Profile engineer -NonInteractive -NoRestart
+
+# Просмотр телеметрии экономии
+.\installer\check_quota_audit.bat
+
+# Полный откат (восстанавливает %USERPROFILE%\.gemini\_config_backup_<timestamp>_before_antilimity)
+.\installer\uninstall.bat
 ```
 
-### Аудит квоты и откат
-
-- **Просмотр телеметрии:** запустите `check_quota_audit.bat` (или `installer\check_quota_audit.bat`).
-- **Удаление и откат:** запустите `uninstall.bat` (или `installer\uninstall.bat`). При каждой установке создаётся бэкап `%USERPROFILE%\.gemini\_config_backup_<timestamp>_before_antilimity`, из которого конфигурация чисто восстанавливается.
+</details>
 
 ---
 
-## Безопасность и приватность
+## Безопасность
 
-- **Чистый исходный код в Git:** в репозитории нет скомпилированных `.exe`, `.pyd`, `.dll` или бинарных пакетов. Релизные архивы собираются воспроизводимо через `scripts/build_release.py` и [.github/workflows/ci.yml](.github/workflows/ci.yml) из исходников с `SHA256SUMS.txt`.
-- **Минимальный импорт ОС:** `quota_guard_fast.exe` собран со статическим CRT (`/MT`) и импортирует ровно три системные DLL Windows (`winsqlite3.dll`, `bcrypt.dll`, `KERNEL32.dll`) — без сетевых библиотек (`wininet`, `winhttp`, `ws2_32`).
-- **Многослойная изоляция:** `ace_vm` использует белые списки AST, Win32 Job Objects, PEP 578 audit hooks, защиту от обхода через junction и таймауты ReDoS; `patch_verify` ограничивает команды строгим белым списком (`57/57` атак заблокированы с паритетом C++/Python) и откатывает правки по SHA-256.
-- **Только локальное хранение:** базы SQLite, индексы FTS5 и логи не покидают `%USERPROFILE%\.gemini\`.
+- **100% чистый код в Git:** без `.exe`, `.pyd` и `.dll` в истории; релизные архивы собираются воспроизводимо с `SHA256SUMS.txt`.
+- **Поверхность из 3 системных DLL:** `quota_guard_fast.exe` (`/MT`) импортирует только `winsqlite3.dll`, `bcrypt.dll` и `KERNEL32.dll` — без сетевых библиотек.
+- **Изоляция песочниц:** `ace_vm` использует белые списки AST, Win32 Job Objects, PEP 578 и таймауты ReDoS; `patch_verify` блокирует `57/57` атак с паритетом C++/Python.
+- **Только локальное хранение:** базы SQLite WAL, индексы FTS5 и логи не покидают `%USERPROFILE%\.gemini\`.
 
-Модель угроз и проверка PE32+ импортов: [docs/SECURITY_AND_PRIVACY.md](docs/SECURITY_AND_PRIVACY.md) и [payload/scripts/README_BINARIES.md](payload/scripts/README_BINARIES.md).
-
----
-
-## Структура репозитория
+<details>
+<summary><strong>Структура репозитория и сборка/тесты из исходников</strong></summary>
 
 ```text
 AntiLimity/
 ├── .github/workflows/ci.yml      # Сборка MSVC, упаковка Tree-sitter, тесты, сборка релиза
-├── docs/                         # Архитектура, бенчмарки, модель безопасности, траблшутинг
+├── docs/                         # Архитектура, бенчмарки, безопасность, траблшутинг, графика
 ├── installer/                    # Установщик, деинсталлятор, локальный аудитор квоты
-├── payload/
-│   ├── config/                   # Конфигурация QuotaGuard по умолчанию
-│   ├── profiles/                 # Шаблоны AGENTS.md (Clean Engine и Full Engineering)
-│   ├── rules/ & skills/          # Опциональные инженерные правила и плейбук ACE
-│   ├── scripts/                  # MCP-сервер ACE, семантические модули, QuotaGuard C++20/Python
-│   └── workflows/ace_branch/     # Воркфлоу CoW-веток
+├── payload/                      # MCP-сервер ACE, QuotaGuard C++20/Python, профили, правила, скиллы
 ├── scripts/                      # Сборщик релизного архива и сканер гигиены репозитория
 └── tests/                        # Тесты ядра/безопасности (7 наборов) и E2E установщика (6 сценариев)
 ```
-
----
-
-## Сборка и тестирование из исходников
 
 ```powershell
 # 1. Статическая проверка гигиены, кодировок, синтаксиса и утечек
 python -B scripts/check_repo_hygiene.py
 
-# 2. Тесты ядра MCP, песочниц безопасности, PCSC и QuotaGuard (7 наборов)
+# 2. Тесты ядра MCP, песочниц безопасности, PCSC и QuotaGuard
 python -B tests/test_core_and_security.py
 
 # 3. Подготовка gitignored build/prebuilt/ (C++20 бинарник MSVC + офлайн-колёса Tree-sitter для Python 3.12)
@@ -173,27 +164,15 @@ python -B -m pip install --only-binary=:all: --no-compile --target build/prebuil
   tree-sitter-javascript==0.25.0 tree-sitter-json==0.24.8 tree-sitter-kotlin==1.1.0 `
   tree-sitter-lua==0.5.0 tree-sitter-python==0.25.0 tree-sitter-rust==0.24.2 tree-sitter-typescript==0.23.2
 
-# 4. Воспроизводимая сборка Windows x64 Release ZIP + SHA256SUMS.txt (в gitignored dist/)
+# 4. Сборка Release ZIP + SHA256SUMS.txt и E2E-тесты установщика (6 сценариев)
 python -B scripts/build_release.py --prebuilt-dir build/prebuilt
-
-# 5. Сквозные E2E-тесты установщика и отката на путях с кириллицей и пробелами (6 сценариев)
 python -B tests/test_installer_e2e.py --zip dist/AntiLimity-v0.1.0-win64.zip
 ```
 
-Отдельная проверка импортов PE32+ описана в [payload/scripts/README_BINARIES.md](payload/scripts/README_BINARIES.md).
+</details>
 
 ---
 
 ## Документация
 
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — топология системы, четыре эмпирических закона квоты, протокол MCP, семантические подсистемы и архитектура C++20-хуков
-- [docs/BENCHMARKS.md](docs/BENCHMARKS.md) — сырые счётчики токенов, формулы `W1`/`W2`, результаты слепых судей (Task A–D) и границы измерений
-- [docs/SECURITY_AND_PRIVACY.md](docs/SECURITY_AND_PRIVACY.md) — модель угроз, инварианты песочниц и проверка бинарных артефактов
-- [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) — чеклист первого запуска, совместимость Python, Windows SmartScreen, пути с кириллицей и откат
-- [CHANGELOG.md](CHANGELOG.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
-
----
-
-## Лицензия
-
-Лицензия MIT — см. [LICENSE](LICENSE). Лицензии встроенного рантайма Tree-sitter и грамматик языков приведены в [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+[Архитектура](docs/ARCHITECTURE.md) · [Бенчмарки](docs/BENCHMARKS.md) · [Безопасность](docs/SECURITY_AND_PRIVACY.md) · [Решение проблем](docs/TROUBLESHOOTING.md) · [Проверка бинарников](payload/scripts/README_BINARIES.md) · [История изменений](CHANGELOG.md) · [Участие в разработке](CONTRIBUTING.md) · [Сторонние лицензии](THIRD_PARTY_NOTICES.md) · [Лицензия MIT](LICENSE)

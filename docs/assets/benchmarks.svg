@@ -1,0 +1,137 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 440" width="960" height="440" role="img" aria-label="AntiLimity v0.1.0 vs Default Antigravity Benchmarks">
+  <defs>
+    <linearGradient id="agGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#2979FF"/>
+      <stop offset="38%" stop-color="#34A853"/>
+      <stop offset="72%" stop-color="#FBBC05"/>
+      <stop offset="100%" stop-color="#EA4335"/>
+    </linearGradient>
+    <linearGradient id="agBlueGreen" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#2979FF"/>
+      <stop offset="100%" stop-color="#34A853"/>
+    </linearGradient>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0D1117"/>
+      <stop offset="100%" stop-color="#111722"/>
+    </linearGradient>
+    <linearGradient id="topLine" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#2979FF" stop-opacity="0.9"/>
+      <stop offset="33%" stop-color="#34A853" stop-opacity="0.9"/>
+      <stop offset="66%" stop-color="#FBBC05" stop-opacity="0.9"/>
+      <stop offset="100%" stop-color="#EA4335" stop-opacity="0.9"/>
+    </linearGradient>
+  </defs>
+
+  <style>
+    .font { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+    .mono { font-family: "Cascadia Code", "JetBrains Mono", Consolas, "SFMono-Regular", Menlo, monospace; }
+    .title { font-size: 16px; font-weight: 700; fill: #F0F6FC; }
+    .sub { font-size: 11.5px; fill: #8B949E; }
+    .cat { font-size: 12.5px; font-weight: 600; fill: #E6EDF3; }
+    .lbl { font-size: 11px; fill: #8B949E; }
+    .lbl-hi { font-size: 11.5px; font-weight: 600; fill: #F0F6FC; }
+    .val { font-size: 11px; fill: #8B949E; }
+    .val-hi { font-size: 11.5px; font-weight: 700; fill: #58A6FF; }
+    .delta { font-size: 11px; font-weight: 700; fill: #3FB950; }
+    .pill-lbl { font-size: 10px; fill: #8B949E; letter-spacing: 0.4px; }
+    .pill-val { font-size: 14px; font-weight: 700; fill: #F0F6FC; }
+    .pill-acc { font-size: 11px; font-weight: 600; fill: #3FB950; }
+  </style>
+
+  <!-- Card Shell -->
+  <rect x="0.5" y="0.5" width="959" height="439" rx="14" fill="url(#bgGrad)" stroke="#21262D"/>
+  <rect x="1" y="1" width="958" height="3" rx="1.5" fill="url(#topLine)"/>
+
+  <!-- Header -->
+  <text x="28" y="34" class="font title">Live Native Benchmark — Combined Multi-File Audit (Task A + Task B)</text>
+  <text x="28" y="52" class="font sub">614-file Java / Forge Mixin / Vulkan / GLSL codebase · 100% full unmodified model · zero task coaching</text>
+
+  <!-- Legend -->
+  <g transform="translate(565, 22)">
+    <rect x="0" y="2" width="10" height="10" rx="2.5" fill="#30363D"/>
+    <text x="15" y="11" class="font lbl">Default Antigravity</text>
+    <rect x="130" y="2" width="10" height="10" rx="2.5" fill="#484F58"/>
+    <text x="145" y="11" class="font lbl">Matched-Prefix</text>
+    <rect x="242" y="2" width="10" height="10" rx="2.5" fill="url(#agGrad)"/>
+    <text x="257" y="11" class="font lbl-hi">AntiLimity v0.1.0</text>
+  </g>
+
+  <line x1="28" y1="68" x2="932" y2="68" stroke="#21262D"/>
+
+  <!-- Section 1: Weighted Quota W1 -->
+  <g transform="translate(28, 86)">
+    <text x="0" y="12" class="font cat">Weighted Quota (W1)</text>
+    <text x="165" y="12" class="mono delta">-66.5% vs Default (2.99x cheaper)</text>
+
+    <text x="0" y="35" class="font lbl">Default Antigravity</text>
+    <rect x="145" y="24" width="600" height="14" rx="4" fill="#262C36"/>
+    <text x="756" y="35" class="mono val">2,620,096</text>
+
+    <text x="0" y="56" class="font lbl">Matched-Prefix</text>
+    <rect x="145" y="45" width="507" height="14" rx="4" fill="#3B434E"/>
+    <text x="663" y="56" class="mono val">2,212,797</text>
+
+    <text x="0" y="78" class="font lbl-hi">AntiLimity v0.1.0</text>
+    <rect x="145" y="66" width="201" height="16" rx="4" fill="url(#agGrad)"/>
+    <text x="357" y="78" class="mono val-hi">876,618</text>
+  </g>
+
+  <!-- Section 2: Weighted Quota W2 -->
+  <g transform="translate(28, 182)">
+    <text x="0" y="12" class="font cat">Weighted Quota (W2)</text>
+    <text x="165" y="12" class="mono delta">-74.0% vs Default (3.85x cheaper)</text>
+
+    <text x="0" y="35" class="font lbl">Default Antigravity</text>
+    <rect x="145" y="24" width="600" height="14" rx="4" fill="#262C36"/>
+    <text x="756" y="35" class="mono val">4,436,223</text>
+
+    <text x="0" y="56" class="font lbl">Matched-Prefix</text>
+    <rect x="145" y="45" width="501" height="14" rx="4" fill="#3B434E"/>
+    <text x="657" y="56" class="mono val">3,701,044</text>
+
+    <text x="0" y="78" class="font lbl-hi">AntiLimity v0.1.0</text>
+    <rect x="145" y="66" width="156" height="16" rx="4" fill="url(#agGrad)"/>
+    <text x="312" y="78" class="mono val-hi">1,151,317</text>
+  </g>
+
+  <!-- Section 3: KV-Cache Reads -->
+  <g transform="translate(28, 278)">
+    <text x="0" y="12" class="font cat">KV-Cache Reads (cr)</text>
+    <text x="165" y="12" class="mono delta">-82.1% vs Default (5.58x smaller)</text>
+
+    <text x="0" y="35" class="font lbl">Default Antigravity</text>
+    <rect x="145" y="24" width="600" height="14" rx="4" fill="#262C36"/>
+    <text x="756" y="35" class="mono val">6,775,826</text>
+
+    <text x="0" y="56" class="font lbl">Matched-Prefix</text>
+    <rect x="145" y="45" width="510" height="14" rx="4" fill="#3B434E"/>
+    <text x="666" y="56" class="mono val">5,758,377</text>
+
+    <text x="0" y="78" class="font lbl-hi">AntiLimity v0.1.0</text>
+    <rect x="145" y="66" width="107" height="16" rx="4" fill="url(#agBlueGreen)"/>
+    <text x="263" y="78" class="mono val-hi">1,213,437</text>
+  </g>
+
+  <!-- Bottom 4 KPI Strip -->
+  <g transform="translate(28, 374)">
+    <rect x="0" y="0" width="214" height="48" rx="8" fill="#161B22" stroke="#262C36"/>
+    <text x="14" y="18" class="font pill-lbl">&gt;200K CLIFF CALLS (2X TIER)</text>
+    <text x="14" y="38" class="mono pill-val">15 -&gt; 0</text>
+    <text x="92" y="38" class="mono pill-acc">-100% eliminated</text>
+
+    <rect x="230" y="0" width="214" height="48" rx="8" fill="#161B22" stroke="#262C36"/>
+    <text x="244" y="18" class="font pill-lbl">LLM TURNS</text>
+    <text x="244" y="38" class="mono pill-val">40 -&gt; 18</text>
+    <text x="330" y="38" class="mono pill-acc">-55.0% calls</text>
+
+    <rect x="460" y="0" width="214" height="48" rx="8" fill="#161B22" stroke="#262C36"/>
+    <text x="474" y="18" class="font pill-lbl">WALL-CLOCK TIME</text>
+    <text x="474" y="38" class="mono pill-val">14m43s -&gt; 11m22s</text>
+    <text x="624" y="38" class="mono pill-acc">-22.8%</text>
+
+    <rect x="690" y="0" width="214" height="48" rx="8" fill="#161B22" stroke="#262C36"/>
+    <text x="704" y="18" class="font pill-lbl">BLIND QUALITY (MAX 90)</text>
+    <text x="704" y="38" class="mono pill-val">84.30 / 90</text>
+    <text x="802" y="38" class="mono pill-acc">0 hall. vs 1</text>
+  </g>
+</svg>

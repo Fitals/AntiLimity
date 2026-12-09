@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """
-Antigravity Quota & Cache Telemetry Audit CLI v8.0 (agy_quota_audit.py)
+AntiLimity v0.1.0 Quota & Cache Telemetry Audit CLI (agy_quota_audit.py)
 
 Usage:
   python agy_quota_audit.py [--days 7] [--cid <prefix>] [--events] [--radar] [--db-mtime]
 
-Features (v8.0):
+Features (v0.1.0):
   - Exact per-call timestamp (`call_ts`) filtering by default (eliminates long-lived
     DB mtime inflation; pass --db-mtime for legacy DB-level cohort).
   - Exact `f9` (thinking) vs `f10` (visible output) split without double-counting.
@@ -216,10 +216,10 @@ def print_expiry_radar(min_toks: int = 150_000) -> None:
             except Exception:
                 continue
     if not hits:
-        print("\n=== 50-Min Cache Expiry Radar ===\n  No heavy (>=150k) Neon/Opus subagents in 25-120m window.")
+        print("\n=== 50-Min Cache Expiry Radar ===\n  No heavy (>=150k) subagents in 25-120m window.")
         return
     hits.sort()
-    print("\n=== 50-Min Cache Expiry Radar (Heavy >=150k Neon/Opus Subagents) ===")
+    print("\n=== 50-Min Cache Expiry Radar (Heavy >=150k Subagents) ===")
     for idle_m, tok, scid, mdl in hits:
         status = "COLD (>50m! Spawn fresh)" if idle_m >= 50.0 else f"WARM ({50.0 - idle_m:.0f}m left)"
         print(f"  {scid}  tok={tok:7,d}  idle={idle_m:5.1f}m  [{status}]  {mdl}")
@@ -337,7 +337,7 @@ def main() -> None:
     model_tot: Counter[str] = Counter()
 
     mode_lbl = "DB mtime" if args.db_mtime else "exact call_ts"
-    print(f"=== Antigravity Quota Audit v7.0 + ACE v7.0 (last {args.days:g} days, {mode_lbl}) ===")
+    print(f"=== AntiLimity v0.1.0 Quota Audit (last {args.days:g} days, {mode_lbl}) ===")
     print(f"{'CID':10} {'Calls':5} {'CP':3} {'>200k':5} {'MaxTok':8} {'Hit%':5} {'W1(M)':7} {'Models'}")
     shown = 0
     for mt, p in db_items:
@@ -381,7 +381,7 @@ def main() -> None:
     print("MODELS:", dict(model_tot.most_common(6)))
 
     if args.events and EVENTS_LOG.exists():
-        print("\n=== QuotaGuard v7.0 Events ===")
+        print("\n=== QuotaGuard Events ===")
         ev_cnt: Counter[str] = Counter()
         lines = EVENTS_LOG.read_text(encoding="utf-8", errors="replace").splitlines()
         for ln in lines:
@@ -527,7 +527,7 @@ def main() -> None:
 
         v7_tel = collect_v7_telemetry(ace_cache_dir, EVENTS_LOG)
 
-        print(f"\n=== ACE v7.0 Telemetry ===")
+        print(f"\n=== ACE Telemetry ===")
         print(f"  mcp_server: {pid_state}  {counts_str}")
         print(
             f"  v6_caches: graph={graph_cnt} ({graph_bytes / (1024*1024):.2f} MB) "

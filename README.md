@@ -54,7 +54,7 @@ All numbers below come from uncoached live native MCP sessions on the full unmod
 flowchart LR
     IDE["Google Antigravity IDE"]
     QG["QuotaGuard Hook Dispatcher (C++20 / ~14-30 ms)"]
-    MCP["ACE MCP Server (6 Eager Tools = 3,319 B)"]
+    MCP["ACE MCP Server (6 Eager Tools = 3,316 B)"]
     SQL[("Local SQLite WAL State & FTS5 Index")]
     ENG["Semantic Subsystems (Contracts, AST Graph, JVM Bytecode, CoW Branches, Sandboxed VM)"]
 
@@ -69,7 +69,7 @@ flowchart LR
 
 | Layer | Interface | Responsibility |
 | :--- | :--- | :--- |
-| **Eager MCP (`3,319 B`)** | `mcp_ace_read` | Batched multi-file `contract`, `symbol`, `outline`, `lines`, and `diff` reader (`root + items`) with enclosing breadcrumbs, `[CLAMPED]` markers, and comment-stripped GLSL contracts. |
+| **Eager MCP (`3,316 B`)** | `mcp_ace_read` | Batched multi-file `contract`, `symbol`, `outline`, `lines`, and `diff` reader (`root + items`) with enclosing breadcrumbs, `[CLAMPED]` markers, and comment-stripped GLSL contracts. |
 | | `mcp_ace_grep` | Zero-staleness SQLite FTS5 trigram and regex multi-query search with `[comment]` classification. |
 | | `mcp_ace_graph` | Tree-sitter AST call/xref `dossier`, `impact`, `bundle`, cross-ecosystem `manifest`, deterministic report `verify`, and `javap`-free `.jar`/`.jmod` `ext_type` bytecode inspection. |
 | | `mcp_ace_exec` | Command execution with `stdout#N` slicing, inline-symbol `diagnose`, and atomic `patch_verify` (edit, allowlisted verification, SHA-256 rollback on failure or timeout). |
@@ -97,7 +97,7 @@ Full architectural specification: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 4. Run `install.bat` inside the extracted `AntiLimity-v0.1.0-win64` directory and select a profile:
    - `[1] Clean Engine` — installs the ACE MCP server, QuotaGuard hooks, and the minimal tool playbook without engineering persona rules.
    - `[2] Full Engineering Profile` — additionally installs structured root-cause debugging and multi-agent review rules (`rules/` and `skills/`).
-5. Restart Antigravity IDE completely so the `ace` MCP server (`3,319 B` eager schema) and QuotaGuard hooks load cleanly.
+5. Restart Antigravity IDE completely so the `ace` MCP server (`3,316 B` eager schema) and QuotaGuard hooks load cleanly.
 
 ### Option 2: Install From Source (`git clone`)
 

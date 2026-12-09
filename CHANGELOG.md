@@ -11,7 +11,7 @@ Initial public release of **AntiLimity** (`ACE` + `QuotaGuard`): local semantic 
 ### Added
 
 - **Consolidated ACE MCP Server (`payload/scripts/ace_mcp.py`):**
-  - 6 eager tools (`read`, `grep`, `graph`, `exec`, `memory`, `vm`) in a compact **`3,319 B`** wire schema plus 2 lazy tools (`branch`, `media`, `0 B` Turn-0 overhead).
+  - 6 eager tools (`read`, `grep`, `graph`, `exec`, `memory`, `vm`) in a compact **`3,316 B`** wire schema plus 2 lazy tools (`branch`, `media`, `0 B` Turn-0 overhead).
   - Hard global transport invariant `MAX_MCP_UTF8_BYTES = 9,600` preventing Antigravity's `10,240 B` silent middle-truncation across all tools and exception handlers.
   - Adaptive `<= 9,200 B` per-item/per-query/per-spec budgeting across `read(items)`, `grep(queries)`, and `graph(bundle)` (`0` `@h:xx` spill spirals during batched exploration).
 - **Tree-sitter Typed Contract Cards & Comment-Aware Search (`ace_contracts.py`, `ace_fts.py`):**
@@ -40,7 +40,7 @@ Initial public release of **AntiLimity** (`ACE` + `QuotaGuard`): local semantic 
   - Persistent single-writer SQLite WAL pool with retry-safe `ROLLBACK` batch retention and per-thread-local `PRAGMA data_version` read caching.
 - **QuotaGuard Native C++20 Dispatcher (`payload/scripts/src/quota_guard_fast.cpp`, `quota_guard_fast.exe`, `quota_guard.py`):**
   - Static-CRT `/MT` x64 dispatcher (`p50 ~14.1 ms` `PreToolUse`, `~14.8 ms` `PreInvocation`, `~30.0 ms` `PostToolUse`).
-  - Velocity-aware predictive pre-cliff telemetry reading `transcript_full.jsonl` (`1 MiB` tail), persisting rolling velocity deltas in SQLite, enforcing Guardrail #2 post-`CHECKPOINT` compaction resets, and emitting strictly non-blocking L1/L2 advisories (`512k` unlocked).
+  - Velocity-aware predictive pre-cliff telemetry reading `transcript_full.jsonl` (`1 MiB` tail), persisting rolling velocity deltas in SQLite, enforcing post-`CHECKPOINT` compaction resets, and emitting strictly non-blocking L1/L2 advisories (`512k` unlocked).
   - Detached async `PostToolUse(edit_file)` syntax validation piggybacking only real syntax errors into `PreInvocation.injectSteps` (`0` tokens when clean).
   - Universal `write_file` + `send_message` final-turn co-batching support and non-blocking `read_file` batch advisories.
 - **Portable Windows Installer, Auditor & Release Pipeline:**

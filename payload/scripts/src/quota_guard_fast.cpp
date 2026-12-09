@@ -1,9 +1,9 @@
-// Antigravity QuotaGuard v8.0 — Portable Native C++20 x64 Fast-Path Hook Dispatcher
+// AntiLimity v0.1.0 (QuotaGuard) — Portable Native C++20 x64 Fast-Path Hook Dispatcher
 // Compiled strictly with MSVC:
 //   cl /nologo /O2 /std:c++20 /MT /utf-8 /EHsc /W4 quota_guard_fast.cpp /link winsqlite3.lib bcrypt.lib
 // Exact 3-DLL PE imports: winsqlite3.dll, bcrypt.dll, KERNEL32.dll (zero VC++ Redist, zero user paths).
 //
-// Capabilities (ACE v8.0 + QuotaGuard v8.0):
+// Capabilities (AntiLimity v0.1.0 — ACE + QuotaGuard):
 //   1. Fail-Closed PreToolUse Fast-Pass (mcp_ace_read, mcp_ace_grep, mcp_ace_graph, mcp_ace_vm,
 //      mcp_ace_exec, mcp_ace_media, read_file, edit_file):
 //      - Canonical key-sorted UTF-8 JSON SHA-256 loop-breaker (byte-identical to Python
@@ -2719,7 +2719,7 @@ int RunInner(int argc, wchar_t** argv) {
     RuntimePaths rp = ResolveRuntimePaths(argc, argv);
 
     if (mode_w == L"self_check") {
-        std::string out = "{\"version\":\"8.0\",\"exe_dir\":" + JsonQuoteString(WideToUtf8(rp.script_dir_w)) +
+        std::string out = "{\"version\":\"0.1.0\",\"exe_dir\":" + JsonQuoteString(WideToUtf8(rp.script_dir_w)) +
                           ",\"python_exe\":" + JsonQuoteString(WideToUtf8(rp.python_exe_w)) +
                           ",\"config_path\":" + JsonQuoteString(rp.config_path_utf8) +
                           ",\"state_db\":" + JsonQuoteString(rp.state_db_utf8) +

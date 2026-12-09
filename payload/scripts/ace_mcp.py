@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Antigravity Context Engine (ACE v8.0) — Persistent Multi-Threaded Local Stdio MCP Server.
+"""AntiLimity v0.1.0 (ACE) — Persistent Multi-Threaded Local Stdio MCP Server.
 
 Zero external dependencies (Python 3.12 stdlib + optional vendored Tree-sitter via ace_common).
 Binary-verified against Antigravity (`language_server.exe`):
@@ -11,7 +11,7 @@ Binary-verified against Antigravity (`language_server.exe`):
   - Lock-free `BufferedAceStatePool` (thread-local WAL readers + batched seen_files flusher).
   - Multi-threaded `ThreadPoolExecutor(8)` + `stdout_lock` + `notifications/cancelled` process-tree kill.
   - Strict UTF-8 text cap <= 9,600 B (under Antigravity's 10,240 B ceiling) across ALL tools.
-  - Proof-Carrying State Capsules (`PCSC v2`) for `memory(action='pack_handoff')` & `verify`.
+  - Proof-Carrying State Capsules (`PCSC`) for `memory(action='pack_handoff')` & `verify`.
 """
 
 from __future__ import annotations
@@ -99,7 +99,7 @@ def _write_pid_file() -> None:
     try:
         os.makedirs(PIDS_DIR, exist_ok=True)
         tmp = PID_FILE_PATH + ".tmp"
-        data = json.dumps({"pid": os.getpid(), "started_at": time.time(), "version": "8.0.0"})
+        data = json.dumps({"pid": os.getpid(), "started_at": time.time(), "version": "0.1.0"})
         with open(tmp, "w", encoding="utf-8") as fh:
             fh.write(data)
         os.replace(tmp, PID_FILE_PATH)
@@ -1810,7 +1810,7 @@ def _tool_memory(args: dict[str, Any], meta: dict[str, Any]) -> list[dict[str, A
 
             resume_cmd = f"mcp_ace_memory(action='brief', scope='{ho_id}')"
             payload = (
-                f"HANDOFF PACKED (PCSC v2): {ho_id} "
+                f"HANDOFF PACKED (PCSC): {ho_id} "
                 f"(anchors={ver['total']}, fresh={ver['fresh']}, stale={ver['stale']}, "
                 f"missing={ver['missing']}, verify={ver['elapsed_ms']:.2f}ms){artifact_note}\n"
                 f"RESUME COMMAND (new chat or post-/compact): {resume_cmd}\n\n{summary_md}"
@@ -2047,7 +2047,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "memory",
-        "description": "Tree/repo memory (scope='repo') & PCSC v2 pack_handoff/verify. Batch final write_file+send_message.",
+        "description": "Tree/repo memory (scope='repo') & PCSC pack_handoff/verify. Batch final write_file+send_message.",
         "_meta": {"antigravity/alwaysLoad": True},
         "inputSchema": {
             "type": "object",
@@ -2272,7 +2272,7 @@ def main() -> int:
                     "result": {
                         "protocolVersion": neg_ver,
                         "capabilities": {"tools": {"listChanged": False}},
-                        "serverInfo": {"name": "ace", "version": "8.0.0"},
+                        "serverInfo": {"name": "ace", "version": "0.1.0"},
                     },
                 })
             elif method == "ping":

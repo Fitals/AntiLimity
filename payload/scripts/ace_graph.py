@@ -43,8 +43,8 @@ from urllib.parse import unquote
 import ace_common
 import ace_outliner
 
-SCHEMA_VERSION = "8.0"
-GRAPH_SCHEMA_VERSION = "8.0"
+SCHEMA_VERSION = "0.1.0"
+GRAPH_SCHEMA_VERSION = "0.1.0"
 MAX_FILE_BYTES = 1_048_576  # 1 MiB
 MAX_JSON_BYTES = 65_536     # 64 KiB cap for config/manifest JSON
 FULL_SCAN_TTL_SEC = 30.0    # Non-Git full os.scandir TTL

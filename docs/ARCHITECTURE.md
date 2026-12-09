@@ -24,7 +24,7 @@ flowchart LR
     end
 
     subgraph MCP["ACE MCP Server (ace_mcp.py)"]
-        EAGER["6 Eager Tools = 3,319 B Wire Schema\nread | grep | graph | exec | memory | vm\nHard Cap: MAX_MCP_UTF8_BYTES = 9,600"]
+        EAGER["6 Eager Tools = 3,316 B Wire Schema\nread | grep | graph | exec | memory | vm\nHard Cap: MAX_MCP_UTF8_BYTES = 9,600"]
         LAZY["2 Lazy Tools (0 B Turn-0 Overhead)\nbranch | media"]
     end
 
@@ -33,7 +33,7 @@ flowchart LR
         GRAPH["ace_graph.py\nAST Graph + Cross-Ecosystem Manifest + Shader DAG"]
         ORACLE["ace_ext_oracle.py\nPure-Python JVMS §4 (.class/.jar/.jmod)"]
         VERIFY["ace_verify.py\nZero-FP On-Demand Report Verifier"]
-        PCSC["ace_pcsc.py\nPCSC v2 (<=9,400 B Inline + Disk Capsule)"]
+        PCSC["ace_pcsc.py\nPCSC (<=9,400 B Inline + Disk Capsule)"]
         VM["ace_vm.py + ace_branch.py\nJob-Object + PEP 578 VM | Atomic patch_verify | CoW"]
         POOL["BufferedAceStatePool (ace_common.py)\nSingle WAL Writer + Per-TLS PRAGMA data_version"]
         VENDOR["vendor_py312 (14 Tree-sitter Grammars)\nZero-Crash Stdlib Fallback (3.11/3.13/3.14)"]
@@ -116,7 +116,7 @@ Controlled benchmarks proved two failure modes when agents replace declarative t
 
 ### Law 4 — Surgical Verify-Before-Diff & Verify-Before-Cite
 
-Contract cards, declarative graph bundles, and `PCSC v2` handoff capsules eliminate `90–95%` of full-file exploration and redundant re-reads, **never** targeted verification. Blanket bans on reading target lines cause signature/visibility mismatches in unified diffs and comment-as-code false positives in technical audits.
+Contract cards, declarative graph bundles, and `PCSC` handoff capsules eliminate `90–95%` of full-file exploration and redundant re-reads, **never** targeted verification. Blanket bans on reading target lines cause signature/visibility mismatches in unified diffs and comment-as-code false positives in technical audits.
 
 **Architectural Countermeasure:** Keep full `read_file` and `512k` context unlocked, attach automatic enclosing-symbol breadcrumbs to every `read(mode="lines")` slice, mark comment-line matches with `[comment]` in `grep`, and provide an explicit zero-false-positive report verifier (`graph(action="verify")`).
 
@@ -132,9 +132,9 @@ Contract cards, declarative graph bundles, and `PCSC v2` handoff capsules elimin
 | `grep` | Eager | `474 B` | Zero-staleness SQLite FTS5 trigram/regex search, multi-query `queries: string[]` under `root`, enclosing-symbol + `[comment]` tagging |
 | `graph` | Eager | `624 B` | `dossier`, `impact`, `query`, adaptive `bundle`, cross-ecosystem `manifest`, `ext_type` bytecode oracle, on-demand `verify`, `map`, `status` |
 | `exec` | Eager | `636 B` | `run`, inline-symbol `diagnose`, atomic `patch_verify(edits + cmd)`, disjoint `slice` (`stdout#<n> \|`), `grep`, `list` |
-| `memory` | Eager | `661 B` | Repo-scoped symbol-anchored invariants, multi-agent tree memory (`put`/`get`/`search`/`brief`), `PCSC v2` `pack_handoff` & `verify` |
+| `memory` | Eager | `658 B` | Repo-scoped symbol-anchored invariants, multi-agent tree memory (`put`/`get`/`search`/`brief`), `PCSC` `pack_handoff` & `verify` |
 | `vm` | Eager | `382 B` | Self-healing Job-Object + PEP 578 sandboxed Python VM (`mode="query"\|"patch"`, `G`/`S`/`P`/`C`/`H` APIs) |
-| **Total Eager** | **6 tools** | **`3,319 B`** | Exact compact JSON array incl. `_meta` (`3,079 B` excl. `_meta`; `-167 B` vs prior 7-tool generation) |
+| **Total Eager** | **6 tools** | **`3,316 B`** | Exact compact JSON array incl. `_meta` (`3,076 B` excl. `_meta`) |
 | `media` | Lazy | `424 B` (`0 B` eager) | High-density `video_sheet`, `folder_sheet`, and `crop` visual inspection |
 | `branch` | Lazy | `534 B` (`0 B` eager) | Isolated `git worktree` / CoW branch lifecycle (`create`, `status`, `diff`, `verify`, `merge`, `revert`) |
 
@@ -199,9 +199,9 @@ External library classes (JDK standard library, Vulkan/LWJGL bindings, JOML math
 - **Self-Healing Diagnostics:** Whenever the AST sandbox blocks a forbidden import or builtin (e.g., `import os`, `pathlib`, `dir(G)`), it immediately returns the complete `G/S/P/C/H` API Card (including method signatures and allowed stdlib modules) so the agent recovers on the next turn without trial-and-error stalls.
 - **Host-Broker `G.*` & `S.*` Helpers:** Preserves backward-compatible `G.mixins(target, limit) -> SymSet` while adding `G.mixin_audit()`, `G.files()`, `G.contracts()`, `G.includes()`, and `G.count(pattern, glob, regex)`. All host-broker file access enforces CoW branch overlay, `.ace_tombstones.json`, reparse/junction blocking, `2 MiB`/binary skips, and an isolated timeout-killed child worker (`1.5 s`, `CREATE_NO_WINDOW`) for `G.count(..., regex=True)`.
 
-### 4.7 Proof-Carrying State Capsules (`PCSC v2`, `ace_pcsc.py`) & `BufferedAceStatePool` (`ace_common.py`)
+### 4.7 Proof-Carrying State Capsules (`PCSC`, `ace_pcsc.py`) & `BufferedAceStatePool` (`ace_common.py`)
 
-- **`PCSC v2` (`memory(action="pack_handoff")`):**
+- **`PCSC` (`memory(action="pack_handoff")`):**
   - Promotes **100%** of `seen_files` (`lines`, `symbol`, `contract`, `read_file`, `outline`) and focus files via AST `enclosing_symbols_for_range()` into exact `[Lstart-Lend]` + `body_sha1` cryptographic freshness anchors.
   - Drops the `47%` duplicate JSON blob from Markdown (persisting structured JSON in SQLite `handoff_capsules`).
   - Writes the full `~11.8 KB` 10-card capsule atomically to `<artifacts_dir>/ACE_HANDOFF_<id>.md` and enforces a strict **`<= 9,400 B`** inline MCP return (`< MAX_MCP_UTF8_BYTES = 9,600`) carrying the artifact pointer and top prefix-factored Core Contract Cards.
@@ -223,7 +223,7 @@ Naive reactive monitors read Antigravity's truncated `transcript.jsonl` (`-39.5%
 
 1. **Full Transcript `1 MiB` Tail Read:** Reads `transcript_full.jsonl` via a fast `1 MiB` (`1,048,576 B`) tail read (falling back to `transcript.jsonl` only if absent).
 2. **Rolling Velocity Persistence:** Persists `(last_pr_step, last_pt, delta_1, delta_2, delta_3, cliff_alert_level, cliff_alert_cp)` inside SQLite `conv_state`.
-3. **Guardrail #2 (Post-`CHECKPOINT` Compaction Reset):** Whenever compaction advances (`effective_cp >= 0` and `pr_step <= effective_cp`), QuotaGuard immediately resets rolling deltas and alert levels (`last_pr_step = -1`, `last_pt = 0`, `deltas = (0, 0, 0)`, `cliff_alert_level = 0`, `cliff_alert_cp = effective_cp`) and suppresses alerts (`0` false post-compaction advisories). Identical `pr_step` retries are deduplicated.
+3. **Post-`CHECKPOINT` Compaction Reset:** Whenever compaction advances (`effective_cp >= 0` and `pr_step <= effective_cp`), QuotaGuard immediately resets rolling deltas and alert levels (`last_pr_step = -1`, `last_pt = 0`, `deltas = (0, 0, 0)`, `cliff_alert_level = 0`, `cliff_alert_cp = effective_cp`) and suppresses alerts (`0` false post-compaction advisories). Identical `pr_step` retries are deduplicated.
 4. **Effective & Projected Prompt Estimation:**
    ```text
    effective_pt   = last_pt + last_out_tok + (pending_tool_bytes / 2.8)

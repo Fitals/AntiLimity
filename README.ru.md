@@ -54,7 +54,7 @@ AntiLimity устраняет избыточные чтения и перехо�
 flowchart LR
     IDE["Google Antigravity IDE"]
     QG["QuotaGuard Hook Dispatcher (C++20 / ~14-30 ms)"]
-    MCP["ACE MCP Server (6 Eager Tools = 3,319 B)"]
+    MCP["ACE MCP Server (6 Eager Tools = 3,316 B)"]
     SQL[("Local SQLite WAL State & FTS5 Index")]
     ENG["Semantic Subsystems (Contracts, AST Graph, JVM Bytecode, CoW Branches, Sandboxed VM)"]
 
@@ -69,7 +69,7 @@ flowchart LR
 
 | Слой | Интерфейс | Назначение |
 | :--- | :--- | :--- |
-| **Eager MCP (`3 319 Б`)** | `mcp_ace_read` | Пакетное чтение `contract`, `symbol`, `outline`, `lines` и `diff` (`root + items`) с хлебными крошками enclosing-символов, метками `[CLAMPED]` и очисткой комментариев в GLSL-контрактах. |
+| **Eager MCP (`3 316 Б`)** | `mcp_ace_read` | Пакетное чтение `contract`, `symbol`, `outline`, `lines` и `diff` (`root + items`) с хлебными крошками enclosing-символов, метками `[CLAMPED]` и очисткой комментариев в GLSL-контрактах. |
 | | `mcp_ace_grep` | Поиск без устаревания на SQLite FTS5 (триграммы и regex) с мульти-запросами и классификацией `[comment]`. |
 | | `mcp_ace_graph` | Tree-sitter AST граф вызовов/связей (`dossier`, `impact`, `bundle`), кросс-экосистемный `manifest`, детерминированный `verify` отчётов и разбор байткода `.jar`/`.jmod` (`ext_type`) без `javap`. |
 | | `mcp_ace_exec` | Выполнение команд с нарезкой `stdout#N`, `diagnose` со встраиванием падающего AST-символа и атомарный `patch_verify` (правка, проверка по белому списку, откат по SHA-256 при ошибке или таймауте). |
@@ -97,7 +97,7 @@ flowchart LR
 4. Запустите `install.bat` внутри распакованной папки `AntiLimity-v0.1.0-win64` и выберите профиль:
    - `[1] Clean Engine` — ставит MCP-сервер ACE, хуки QuotaGuard и минимальный плейбук инструментов без навязывания стиля общения.
    - `[2] Full Engineering Profile` — дополнительно подключает инженерные правила root-cause отладки и чеклисты ревью (`rules/` и `skills/`).
-5. Полностью перезапустите Antigravity IDE, чтобы подгрузились MCP-сервер `ace` (`3 319 Б` eager-схемы) и хуки QuotaGuard.
+5. Полностью перезапустите Antigravity IDE, чтобы подгрузились MCP-сервер `ace` (`3 316 Б` eager-схемы) и хуки QuotaGuard.
 
 ### Вариант 2: Установка из исходников (`git clone`)
 

@@ -110,11 +110,11 @@ python -B tests\test_core_and_security.py --exe build\prebuilt\quota_guard_fast.
 *(Omit `--exe` to run the Python-only subset when MSVC Build Tools are unavailable.)*
 
 Verifies:
-- Fresh-process `ace_mcp.py` stdio JSON-RPC handshake, exact eager tool wire schema (`<= 3,326 B`, target `3,319 B`), and hard `MAX_MCP_UTF8_BYTES = 9,600` cap with zero `@h:xx` exploration spills.
+- Fresh-process `ace_mcp.py` stdio JSON-RPC handshake, exact eager tool wire schema (`<= 3,326 B`, target `3,316 B`), and hard `MAX_MCP_UTF8_BYTES = 9,600` cap with zero `@h:xx` exploration spills.
 - `57/57` `patch_verify` adversarial red-team parity between `quota_guard.py` and `ace_vm.py` (allowlist, `PATH` hijack, `javac @argfile`, NTFS junctions, SHA-256 rollback, BOM/CRLF preservation).
 - `ace_vm` Win32 Job-Object + PEP 578 isolation, CoW `.ace_tombstones.json` case/trailing-dot enforcement across `G.*` & `S.*`, and `1.5 s` hard-killed ReDoS worker isolation.
-- C++20 <-> Python canonical UTF-8 SHA-256 parity, fail-closed `DELEGATE_PY:*` matrix, predictive pre-cliff Guardrail #2 compaction reset, and stale-worker `mutated_at_ns` protection.
-- `ace_verify.py` zero-FP/TP matrix, `PCSC v2` `<= 9,400 B` inline + disk capsule freshness verification, `BufferedAceStatePool` per-TLS `PRAGMA data_version` concurrency, and `vendor_py312` + stdlib fallback resilience.
+- C++20 <-> Python canonical UTF-8 SHA-256 parity, fail-closed `DELEGATE_PY:*` matrix, predictive pre-cliff post-`CHECKPOINT` compaction reset, and stale-worker `mutated_at_ns` protection.
+- `ace_verify.py` zero-FP/TP matrix, `PCSC` `<= 9,400 B` inline + disk capsule freshness verification, `BufferedAceStatePool` per-TLS `PRAGMA data_version` concurrency, and `vendor_py312` + stdlib fallback resilience.
 
 ### 3. End-to-End Installer & Rollback Suite
 First ensure `build\prebuilt\quota_guard_fast.exe` and `build\prebuilt\vendor_py312` are populated (see [payload/scripts/README_BINARIES.md](payload/scripts/README_BINARIES.md) for the exact MSVC compile and `pip install --only-binary=:all: --no-compile --target build\prebuilt\vendor_py312 ...` commands), then build and test the release archive:
@@ -134,7 +134,7 @@ Verifies:
 1. **Preserve Core Protocol Budgets:**
    - Keep `ace_mcp.py` eager `tools/list` compact JSON `<= 3,326 B`.
    - **Never** raise `MAX_MCP_UTF8_BYTES` above `9,600 B` (Antigravity silently middle-truncates above `10,240 B`).
-   - Keep `PCSC v2` inline summary strictly `<= 9,400 B`.
+   - Keep `PCSC` inline summary strictly `<= 9,400 B`.
 2. **Preserve Full Reasoning Quality:**
    - Never add prompt directives that throttle Chain-of-Thought length, cap context below `512k`, hard-deny `read_file` or `write_file`, or silently downgrade reasoning/coding/debugging/review tasks to weaker models.
 3. **Preserve Parity Across Dual Paths:**

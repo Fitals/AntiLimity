@@ -292,7 +292,7 @@ API_METHODS_CATALOG: dict[str, list[str]] = {
 
 SELF_HEALING_API_CARD: str = (
     "API CARD (pre-injected host-broker proxies — NO os/pathlib/open/dir needed):\n"
-    "  G (v7+v8): find(query,kind,lang,path,limit), callers(target,depth), callees(target,depth), impact(target,depth), "
+    "  G: find(query,kind,lang,path,limit), callers(target,depth), callees(target,depth), impact(target,depth), "
     "mixins(target='',limit=100), mixin_audit(target=''), shaders(target,limit), json_configs(target,key), "
     "field_writes(target), field_refs(target,kind), tests_for(target), verify_exhaustive(target,scope), enclosing(path,line), "
     "files(glob=None,limit=500), contracts(paths=None,glob=None), includes(target='',glob=None), count(pat,glob=None,regex=False,per_file=False)\n"

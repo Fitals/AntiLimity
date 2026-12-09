@@ -313,7 +313,7 @@ def main() -> int:
                 extra_env={"TEMP": str(iso_tmp_dir), "TMP": str(iso_tmp_dir)},
             )
             init_res = next(m["result"] for m in msgs if m.get("id") == 1)
-            assert init_res["serverInfo"]["version"] == "8.0.0", init_res
+            assert init_res["serverInfo"]["version"] == "0.1.0", init_res
             tools = next(m["result"]["tools"] for m in msgs if m.get("id") == 2)
             names = {t["name"] for t in tools}
             assert names == {"read", "grep", "exec", "memory", "media", "graph", "vm", "branch"}, names
@@ -321,8 +321,8 @@ def main() -> int:
             lazy = sorted(t["name"] for t in tools if t["name"] in ("branch", "media"))
             assert len(eager) == 6 and lazy == ["branch", "media"], (len(eager), lazy)
             eager_bytes = len(json.dumps(eager, separators=(",", ":")).encode("utf-8"))
-            assert eager_bytes == 3319, f"Expected 3319 B for 6 eager tools, got {eager_bytes}"
-            return f"v8.0.0, 6 eager={eager_bytes} B, 2 lazy={lazy}, cap={ace_mcp.MAX_MCP_UTF8_BYTES}"
+            assert eager_bytes == 3316, f"Expected 3316 B for 6 eager tools, got {eager_bytes}"
+            return f"v0.1.0, 6 eager={eager_bytes} B, 2 lazy={lazy}, cap={ace_mcp.MAX_MCP_UTF8_BYTES}"
 
         run_check("1. Stdio JSON-RPC ace_mcp.py schema & caps", test_mcp_stdio_schema)
 
@@ -642,7 +642,7 @@ def main() -> int:
                 }
             )
             card_txt = str(card_res)
-            assert "API CARD" in card_txt and "G (" in card_txt and "S:" in card_txt and "P/C/H:" in card_txt, (
+            assert "API CARD" in card_txt and "G:" in card_txt and "S:" in card_txt and "P/C/H:" in card_txt, (
                 f"Missing Self-Healing API Card: {card_txt[:400]}"
             )
 
@@ -751,7 +751,7 @@ def main() -> int:
         run_check("4. ace_vm junction/tombstone, CoW overlay, 4x ReDoS & API Card", test_ace_vm_security_and_cow)
 
         # ------------------------------------------------------------------
-        # 5. PCSC v2: <=9,400 B inline + auto artifacts_dir + 0 dup JSON + FRESH -> STALE
+        # 5. PCSC: <=9,400 B inline + auto artifacts_dir + 0 dup JSON + FRESH -> STALE
         # ------------------------------------------------------------------
         def test_pcsc_v2() -> str:
             pcsc_db = work_root / "pcsc_state.db"
@@ -811,7 +811,7 @@ def main() -> int:
 
             return f"inline={len(inline_md.encode('utf-8'))} B <=9400, dup_json=0 B, disk=1, FRESH({v_fresh['fresh']})->STALE({v_stale['stale']})"
 
-        run_check("5. PCSC v2 inline cap, disk artifacts_dir, 0 dup JSON, FRESH->STALE", test_pcsc_v2)
+        run_check("5. PCSC inline cap, disk artifacts_dir, 0 dup JSON, FRESH->STALE", test_pcsc_v2)
 
         # ------------------------------------------------------------------
         # 6. BufferedAceStatePool: per-TLS data_version + ROLLBACK retention

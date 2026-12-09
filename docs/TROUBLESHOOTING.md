@@ -10,19 +10,19 @@ After running `installer\install.bat` (or `installer\install.ps1`):
 
 1. **Restart Antigravity IDE once.**
    - **Hooks (`quota_guard_fast.exe` / `hooks.json`)** take effect immediately on the next agent turn.
-   - **The MCP server (`ace_mcp.py`)** is spawned once per Antigravity IDE session and caches imported modules in `sys.modules`. A single IDE restart ensures Antigravity loads `ace_mcp.py` with all 6 eager + 2 lazy tools (`3,319 B` wire schema).
+   - **The MCP server (`ace_mcp.py`)** is spawned once per Antigravity IDE session and caches imported modules in `sys.modules`. A single IDE restart ensures Antigravity loads `ace_mcp.py` with all 6 eager + 2 lazy tools (`3,316 B` wire schema).
 2. **Verify the native C++20 dispatcher self-check:**
    ```bat
    "%USERPROFILE%\.gemini\config\scripts\quota_guard_fast.exe" self_check
    ```
-   Expected result: exit code `0` and JSON output reporting `"status":"ok"` (internal protocol `"version":"8.0"`).
+   Expected result: exit code `0` and JSON output reporting `"version":"0.1.0"`.
 3. **Verify `ace_mcp.py` startup without mutating caches:**
    ```powershell
    $init = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"check","version":"1.0"}}}'
    $init | python -u -B "$env:USERPROFILE\.gemini\config\scripts\ace_mcp.py"
    ```
-   Expected result: JSON-RPC response containing `"serverInfo":{"name":"ace",...}`.
-4. **Verify config:** Open `%USERPROFILE%\.gemini\config\quota_guard_config.json` and confirm `"product": "AntiLimity"` and `"release": "0.1.0"`.
+   Expected result: JSON-RPC response containing `"serverInfo":{"name":"ace","version":"0.1.0"}`.
+4. **Verify config:** Open `%USERPROFILE%\.gemini\config\quota_guard_config.json` and confirm `"product": "AntiLimity"` and `"version": "0.1.0"`.
 
 ---
 
@@ -114,7 +114,7 @@ This invokes `%USERPROFILE%\.gemini\config\scripts\agy_quota_audit.py` strictly 
 
 ### Understanding Predictive Pre-Cliff Advisories (`L1` / `L2`)
 - When a long session approaches the `200k` 2x pricing cliff (`L1` at `>= 175k` effective or `>= 160k` with velocity projected `>= 198k`; `L2` at `>= 185k`), QuotaGuard injects a **non-blocking** advisory via `PreInvocation.injectSteps`.
-- The `512k` context window remains unlocked — you can continue working normally, or pack a clean `PCSC v2` handoff capsule (`mcp_ace_memory(action="pack_handoff")`) to resume in a fresh `<200k` thread without re-reading the codebase.
+- The `512k` context window remains unlocked — you can continue working normally, or pack a clean `PCSC` handoff capsule (`mcp_ace_memory(action="pack_handoff")`) to resume in a fresh `<200k` thread without re-reading the codebase.
 - To recover structured state from a past or stalled conversation with **zero LLM tokens**, run:
   ```bat
   python -B "%USERPROFILE%\.gemini\config\scripts\ace_pcsc.py" extract <conversation_id> --repo "<path_to_repo>"

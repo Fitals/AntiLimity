@@ -324,7 +324,6 @@ if (Test-Path -LiteralPath $ScriptsDir -PathType Container) {
     }
 }
 Write-Utf8NoBom (Join-Path $GeminiDir "_antilimity_last_backup.txt") $BackupDir
-Write-Utf8NoBom (Join-Path $GeminiDir "_ace_v8_last_backup.txt") $BackupDir
 Write-Ok "Backup saved ($backedUp items) -> $BackupDir"
 
 # --- 5. Copy Payload Files ---
@@ -586,7 +585,7 @@ if (Test-Path -LiteralPath $FastExePath -PathType Leaf) {
         $probePost = Invoke-ProcessStdin $FastExePath @("post_invocation", "--state-db", $qDb, "--config", $qCfg) '{"conversationId":""}' 10000
         $probeEdit = Invoke-ProcessStdin $FastExePath @("pre_tool_edit", "--state-db", $qDb, "--config", $qCfg) '{"conversationId":"","toolCall":{"name":"edit_file","args":{}}}' 10000
         $probeAce  = Invoke-ProcessStdin $FastExePath @("pre_tool", "--state-db", $qDb, "--config", $qCfg) '{"conversationId":"","toolCall":{"name":"mcp_ace_read","args":{"path":"C:/dummy.py"}}}' 10000
-        if ($probeSelf.ExitCode -eq 0 -and $probeSelf.Stdout -match '"version"\s*:\s*"8\.0"' `
+        if ($probeSelf.ExitCode -eq 0 -and $probeSelf.Stdout -match '"version"\s*:\s*"0\.1\.0"' `
             -and $probePre.ExitCode -eq 0 -and $probePre.Stdout.Trim() -eq "{}" `
             -and $probePost.ExitCode -eq 0 -and $probePost.Stdout.Trim() -eq "{}" `
             -and $probeEdit.ExitCode -eq 0 -and $probeEdit.Stdout -match '"decision"\s*:\s*"allow"' `
@@ -666,7 +665,7 @@ $hooksRoot["quota-guard"] = [ordered]@{
 Write-Utf8NoBom $hooksPath (($hooksRoot | ConvertTo-Json -Depth 16) + "`n")
 Write-Ok "hooks.json generated for this machine (zero-BOM UTF-8, custom hooks preserved)"
 
-# --- 8. Live Self-Test (Zero BOM, Syntax, Isolated Temp state.db Hooks, Live Stdio MCP v8.0 + VM) ---
+# --- 8. Live Self-Test (Zero BOM, Syntax, Isolated Temp state.db Hooks, Live Stdio MCP + VM) ---
 Write-Info "[7/8] Running AntiLimity v0.1.0 live self-test..."
 $selfTestCode = @'
 import ast, json, os, sqlite3, subprocess, sys, tempfile
@@ -688,7 +687,7 @@ for rel in ("hooks.json", "mcp_config.json", "quota_guard_config.json", "config.
     json.loads(raw.decode("utf-8"))
 
 qg_cfg = json.loads((cfg_dir / "quota_guard_config.json").read_text(encoding="utf-8"))
-assert qg_cfg.get("version") == "8.0", f"Bad quota_guard_config version: {qg_cfg.get('version')}"
+assert qg_cfg.get("version") == "0.1.0", f"Bad quota_guard_config version: {qg_cfg.get('version')}"
 assert qg_cfg.get("product") == "AntiLimity", f"Bad product: {qg_cfg.get('product')}"
 assert qg_cfg.get("test_overrides") == {}, f"Non-empty test_overrides: {qg_cfg.get('test_overrides')}"
 
@@ -737,7 +736,7 @@ with tempfile.TemporaryDirectory(prefix="antilimity_st_") as td:
     r_slp = call_hook("pre_tool", {"conversationId": test_cid, "toolCall": {"name": "run_command", "args": {"CommandLine": "Start-Sleep -Seconds 5"}}})
     assert r_slp.get("decision") == "deny", f"sleep guard failed: {r_slp}"
 
-# 3. Live stdio JSON-RPC check of ace_mcp.py v8.0 + 6 eager tools + ACE-VM sandbox
+# 3. Live stdio JSON-RPC check of ace_mcp.py + 6 eager tools + ACE-VM sandbox
 env = dict(os.environ)
 env["PYTHONIOENCODING"] = "utf-8"
 env["PYTHONUTF8"] = "1"
@@ -763,12 +762,12 @@ msgs = [json.loads(ln) for ln in lines]
 init_r = next(m["result"] for m in msgs if m.get("id") == 1)
 tools = next(m["result"]["tools"] for m in msgs if m.get("id") == 2)
 vm_r = next(m["result"] for m in msgs if m.get("id") == 3)
-assert init_r.get("serverInfo", {}).get("version") == "8.0.0", init_r
+assert init_r.get("serverInfo", {}).get("version") == "0.1.0", init_r
 names = {t["name"] for t in tools}
 assert {"read", "grep", "exec", "memory", "media", "graph", "vm", "branch"}.issubset(names), names
 eager_tools = [t for t in tools if t["name"] not in ("branch", "media")]
 eager_bytes = len(json.dumps(eager_tools, separators=(",", ":")).encode("utf-8"))
-assert eager_bytes == 3319, f"Expected 3319 B for 6 eager tools, got {eager_bytes}"
+assert eager_bytes == 3316, f"Expected 3316 B for 6 eager tools, got {eager_bytes}"
 vm_txt = "".join(c.get("text", "") for c in vm_r.get("content", []))
 assert "42" in vm_txt, f"VM self-test failed: {vm_txt}"
 
@@ -803,7 +802,7 @@ if ($stRes.ExitCode -ne 0 -or ($stRes.Stdout -notmatch "SELFTEST_ANTILIMITY_ALL_
     Show-Popup "AntiLimity v0.1.0 — Self-Test Error" "Files were copied, but the live self-test failed:`n$stMsg`n`nYou can roll back cleanly via uninstall.bat." "Error"
     exit 1
 }
-Write-Ok "Self-test passed 100% (0 BOM, isolated hooks, live MCP [6 eager = 3,319 B], ACE-VM)!"
+Write-Ok "Self-test passed 100% (0 BOM, isolated hooks, live MCP [6 eager = 3,316 B], ACE-VM)!"
 
 # --- 9. Optional Antigravity Restart ---
 Write-Info "[8/8] Checking running Antigravity instance..."
@@ -849,7 +848,7 @@ $summary = @"
 AntiLimity v0.1.0 installed successfully!
 
   Profile     : $modeLabel
-  MCP Server  : ON (6 eager = 3,319 B + 2 lazy media/branch)
+  MCP Server  : ON (6 eager = 3,316 B + 2 lazy media/branch)
   AST Indexer : $TsStatus
   Hook Engine : $engineLabel
   Media Sheets: $ffLabel

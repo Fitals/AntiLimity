@@ -1011,7 +1011,7 @@ def _render_pcsc_v2_markdown(
     unk_cnt = int(ver_info.get("unknown") or 0)
     unk_part = f", {unk_cnt} UNKNOWN" if unk_cnt else ""
     header_lines = [
-        f"# PCSC v2 Proof-Carrying State Capsule (`{ho_id}`)",
+        f"# PCSC Proof-Carrying State Capsule (`{ho_id}`)",
         f"- **Source**: `{source_mode}` | `cid={root_cid}` | `ts={now_iso}` | **{git_hdr}**",
         f"- **Repo**: `{repo_root or '-'}` (`{repo_id or '-'}`) | **Verify**: `{ver_info['fresh']}/{ver_info['total']} FRESH`, "
         f"`{ver_info['stale']} STALE`, `{ver_info['missing']} MISSING`{unk_part} ({ver_info['elapsed_ms']:.2f} ms; "
@@ -2690,7 +2690,7 @@ def format_verify_report(ver: dict[str, Any]) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="ACE v7.0 PCSC v1 Proof-Carrying State Capsule CLI")
+    ap = argparse.ArgumentParser(description="AntiLimity v0.1.0 PCSC Proof-Carrying State Capsule CLI")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p_ext = sub.add_parser("extract", help="Zero-token out-of-band PCSC extraction from a conversation ID")

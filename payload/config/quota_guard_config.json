@@ -1,7 +1,7 @@
 {
   "product": "AntiLimity",
   "release": "0.1.0",
-  "version": "8.0",
+  "version": "0.1.0",
   "enabled": true,
   "root_guard_enabled": false,
   "root_soft_tokens": 440000,

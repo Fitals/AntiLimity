@@ -124,7 +124,7 @@ def main() -> int:
             hooks = assert_zero_bom_json(cfg / "hooks.json")
             assert "quota_guard_fast.exe" in hooks["quota-guard"]["PreInvocation"][0]["command"]
             qg = assert_zero_bom_json(cfg / "quota_guard_config.json")
-            assert qg["version"] == "8.0" and qg["product"] == "AntiLimity" and qg["test_overrides"] == {}
+            assert qg["version"] == "0.1.0" and qg["product"] == "AntiLimity" and qg["test_overrides"] == {}
             assert (cfg / "scripts" / "quota_guard_fast.exe").is_file()
             assert (cfg / "scripts" / "vendor_py312" / "tree_sitter").is_dir()
             assert not list((cfg / "scripts" / "vendor_py312").rglob("__pycache__"))

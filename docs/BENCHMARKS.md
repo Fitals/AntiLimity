@@ -118,7 +118,7 @@ All runs below executed live via native MCP on the full model with zero task coa
 
 | Subsystem | Measured Metric | Notes |
 | :--- | :--- | :--- |
-| **Eager MCP Schema Payload** | **`3,319 B`** (`6` eager tools + `2` lazy) | Minimal Turn-0 tool definition overhead; hard `9,600 B` output cap prevents IDE middle-truncation |
+| **Eager MCP Schema Payload** | **`3,316 B`** (`6` eager tools + `2` lazy) | Minimal Turn-0 tool definition overhead; hard `9,600 B` output cap prevents IDE middle-truncation |
 | **Native C++20 Hook Hot Path** | **`~14–30 ms` end-to-end** (`p50 ~14–17 ms` on isolated WAL DBs) | Static-CRT `/MT` PE (`winsqlite3.dll`, `bcrypt.dll`, `KERNEL32.dll` only); `>5x` faster than Python startup (`~158 ms`) |
 | **Manifest Extraction (`graph(manifest)`)** | **`~252–388 ms` warm** (`cache_hit=True`) on 614-file Java/GLSL repo | Extracts Mixin configs, shader programs, and GLSL include DAGs in `4,202 B` |
 | **JVM Bytecode Introspection (`ext_type`)** | **`~0.33 ms` warm in-process** (`3.4–6.6 ms` stdio JSON-RPC) | Direct `.jar`/`.jmod` `JVMS §4` classfile binary parser (`javap`-free) with SQLite cache |

@@ -2,10 +2,10 @@
 
 Local semantic MCP server (`ACE v8.0`) and native C++20 hook dispatcher (`QuotaGuard v8.0`) for Google Antigravity.
 
-[![CI](https://github.com/Fitals/AntiLimity/actions/workflows/ci.yml/badge.svg)](https://github.com/Fitals/AntiLimity/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/Fitals/AntiLimity?display_name=tag)](https://github.com/Fitals/AntiLimity/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Platform: Windows x64](https://img.shields.io/badge/platform-Windows%20x64-lightgrey.svg)](docs/TROUBLESHOOTING.md)
+[![Stack: C++20 | Python 3.10+](https://img.shields.io/badge/stack-C%2B%2B20%20%7C%20Python%203.10%2B-informational.svg)](docs/ARCHITECTURE.md)
 
 **English** | [Русский](README.ru.md)
 

@@ -1,0 +1,93 @@
+name: AntiLimity CI & Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run repository hygiene & security check
+        run: python -B scripts/check_repo_hygiene.py
+
+      - name: Compile native C++20 hook accelerator (quota_guard_fast.exe)
+        shell: cmd
+        run: |
+          if not exist build\prebuilt mkdir build\prebuilt
+          call payload\scripts\src\build_fast.bat build\prebuilt\quota_guard_fast.exe
+
+      - name: Verify PE32+ imports of quota_guard_fast.exe
+        run: python -B scripts/check_repo_hygiene.py --check-exe build/prebuilt/quota_guard_fast.exe
+
+      - name: Install offline Tree-sitter bundle (14 grammars) into build/prebuilt/vendor_py312
+        run: |
+          python -B -m pip install --upgrade pip
+          python -B -m pip install --only-binary=:all: --no-compile --target build/prebuilt/vendor_py312 `
+            tree-sitter==0.27.0 `
+            tree-sitter-c==0.24.2 `
+            tree-sitter-c-sharp==0.24.0 `
+            tree-sitter-cpp==0.23.4 `
+            tree-sitter-glsl==0.2.0 `
+            tree-sitter-go==0.25.0 `
+            tree-sitter-java==0.23.5 `
+            tree-sitter-javascript==0.25.0 `
+            tree-sitter-json==0.24.8 `
+            tree-sitter-kotlin==1.1.0 `
+            tree-sitter-lua==0.5.0 `
+            tree-sitter-python==0.25.0 `
+            tree-sitter-rust==0.24.2 `
+            tree-sitter-typescript==0.23.2
+          Get-ChildItem -Path build/prebuilt/vendor_py312 -Recurse -Directory -Filter "__pycache__" | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+          Get-ChildItem -Path build/prebuilt/vendor_py312 -Recurse -File -Include "*.pyc","*.pyo" | Remove-Item -Force -ErrorAction SilentlyContinue
+
+      - name: Build Windows release archive & SHA256SUMS.txt
+        run: python -B scripts/build_release.py --prebuilt-dir build/prebuilt
+
+      - name: Audit generated release archive
+        run: |
+          $ver = (Get-Content -Raw VERSION).Trim()
+          python -B scripts/check_repo_hygiene.py --check-zip "dist/AntiLimity-v${ver}-win64.zip"
+
+      - name: Run core & security test suite
+        run: python -B tests/test_core_and_security.py --exe build/prebuilt/quota_guard_fast.exe
+
+      - name: Run 6-scenario installer E2E test suite
+        run: |
+          $ver = (Get-Content -Raw VERSION).Trim()
+          python -B tests/test_installer_e2e.py --zip "dist/AntiLimity-v${ver}-win64.zip"
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: AntiLimity-win64-release
+          path: |
+            dist/AntiLimity-v*-win64.zip
+            dist/SHA256SUMS.txt
+
+      - name: Publish GitHub Release on tag push
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/AntiLimity-${{ github.ref_name }}-win64.zip
+            dist/SHA256SUMS.txt
+          generate_release_notes: true

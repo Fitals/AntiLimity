@@ -1,0 +1,34 @@
+# Build & release artifacts
+dist/
+build/
+*.exe
+*.obj
+*.pdb
+*.lib
+*.exp
+
+# SQLite databases & WAL files
+*.db
+*.db-wal
+*.db-shm
+ace_cache/
+
+# Python bytecode & virtualenvs
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.venv*/
+venv/
+
+# Bundled release binaries (built by scripts/build_release.py or CI, never committed)
+payload/scripts/vendor_py312/
+payload/scripts/quota_guard_fast.exe
+payload/scripts/quota_guard_events.jsonl
+
+# Test & editor artifacts
+.pytest_cache/
+.vscode/
+.idea/
+*.log
+*.tmp

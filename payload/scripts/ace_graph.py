@@ -1,0 +1,8788 @@
+#!/usr/bin/env python3
+"""ACE v6.0 Hybrid Semantic Code Graph, Compound Query Engine & Layer-1 Repo Map.
+
+Pillar A + Layer-1 Repo World Model implementation:
+- Zero-SPOF lazy .venv_ace Tree-sitter loader (13 grammars: java, python, c, cpp, c_sharp,
+  typescript/tsx, javascript, glsl, kotlin, rust, go, lua, json) with transparent fallback
+  to ace_outliner.py.
+- Persistent per-repo SQLite WAL graph (ace_cache/graph_<repo_id>.db) with
+  auto_vacuum=INCREMENTAL, foreign_keys=ON, external-content nodes_fts triggers,
+  nullable edges.src_node_id, compact unresolved_refs, and mandatory composite indexes.
+- 4-Rule O(k) Incremental Sync (<25 ms hot queries even on 21k-file non-Git repos).
+- Strict 3-Rule Receiver Guard + 2-Pass Field/Return-Type Chain Propagation.
+- Domain semantics: Java/Forge Mixins (@Mixin/@Overwrite/@Shadow/@Inject/@Redirect/@At),
+  GLSL/Vulkan (.vsh/.fsh/.glsl/.comp/.wgsl, pack-root-relative #include "/lib/...",
+  layout(binding=...) SHADER_BINDS), C/C++ .h<->.cpp decl-def unification + virtual
+  overrides + function-like #define macros, Python self.attr + callbacks + constants.
+- 5 compound actions: dossier, impact, query, map, status + mandatory provenance tag
+  (resolution_mode=static_ast_only | lsp_enriched) + opt-in Layer-2 clangd bridge.
+"""
+
+from __future__ import annotations
+
+import atexit
+import collections
+import concurrent.futures
+import hashlib
+import json
+import math
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+import warnings
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Optional
+from urllib.parse import unquote
+
+import ace_common
+import ace_outliner
+
+SCHEMA_VERSION = "8.0"
+GRAPH_SCHEMA_VERSION = "8.0"
+MAX_FILE_BYTES = 1_048_576  # 1 MiB
+MAX_JSON_BYTES = 65_536     # 64 KiB cap for config/manifest JSON
+FULL_SCAN_TTL_SEC = 30.0    # Non-Git full os.scandir TTL
+GIT_STATUS_TTL_SEC = 2.0    # Short burst cache for repeated hot calls on Git repos
+MAX_REVIVE_FILES = 25       # Bounded unresolved_refs revival cap
+MAX_CASCADE_FILES = 25      # Bounded return_type diff cascade cap
+MAX_BFS_NODES = 250
+MAX_BFS_DEPTH = 4
+DOSSIER_BODY_MAX_LINES = 80
+QUERY_MAX_OPS = 10
+QUERY_MAX_ROWS_PER_OP = 50
+QUERY_MAX_CHARS = 12_000
+QUERY_OP_TIMEOUT_SEC = 0.50
+QUERY_BATCH_TIMEOUT_SEC = 1.50
+
+PROVENANCE_NOTE = (
+    "Static AST graph — virtual/interface/event-bus/reflection/dynamic callers may exist; "
+    "verify critical call chains with mcp_ace_grep."
+)
+
+ALWAYS_SKIP_DIRS = frozenset({
+    ".git", ".hg", ".svn", "node_modules",
+    "__pycache__", ".gradle", ".venv", ".venv_ace", "venv", ".idea", ".vs",
+    ".mypy_cache", ".pytest_cache", ".ruff_cache", ".next", ".nuxt", "coverage",
+    "cmake-build-debug", "cmake-build-release", ".cache", "ace_cache",
+    "run", "logs", "crash-reports", "saves", "screenshots",
+})
+# Only skipped OUTSIDE `src/` (preserves source packages like src/main/java/.../render/target/*!)
+BUILD_ROOT_SKIP_DIRS = frozenset({"target", "build", "dist", "out", "bin", "obj"})
+SKIP_DIRS = ALWAYS_SKIP_DIRS | BUILD_ROOT_SKIP_DIRS
+
+EXT_TO_LANG: dict[str, str] = {
+    ".java": "java",
+    ".py": "python",
+    ".pyw": "python",
+    ".pyi": "python",
+    ".c": "c",
+    ".h": "cpp",
+    ".hh": "cpp",
+    ".hpp": "cpp",
+    ".hxx": "cpp",
+    ".cpp": "cpp",
+    ".cc": "cpp",
+    ".cxx": "cpp",
+    ".inl": "cpp",
+    ".mm": "cpp",
+    ".cs": "c_sharp",
+    ".ts": "typescript",
+    ".mts": "typescript",
+    ".cts": "typescript",
+    ".tsx": "tsx",
+    ".js": "javascript",
+    ".mjs": "javascript",
+    ".cjs": "javascript",
+    ".jsx": "javascript",
+    ".glsl": "glsl",
+    ".vsh": "glsl",
+    ".fsh": "glsl",
+    ".vert": "glsl",
+    ".frag": "glsl",
+    ".comp": "glsl",
+    ".geom": "glsl",
+    ".tesc": "glsl",
+    ".tese": "glsl",
+    ".rgen": "glsl",
+    ".rchit": "glsl",
+    ".rmiss": "glsl",
+    ".rahit": "glsl",
+    ".hlsl": "glsl",
+    ".fx": "glsl",
+    ".wgsl": "glsl",
+    ".kt": "kotlin",
+    ".kts": "kotlin",
+    ".rs": "rust",
+    ".go": "go",
+    ".lua": "lua",
+    ".json": "json",
+}
+
+SHADER_EXTS = frozenset({
+    ".glsl", ".vsh", ".fsh", ".vert", ".frag", ".comp", ".geom",
+    ".tesc", ".tese", ".rgen", ".rchit", ".rmiss", ".rahit", ".hlsl", ".fx", ".wgsl",
+})
+
+CPP_HEADER_EXTS = frozenset({".h", ".hh", ".hpp", ".hxx", ".inl"})
+CPP_SOURCE_EXTS = frozenset({".c", ".cpp", ".cc", ".cxx", ".mm"})
+
+JSON_ASSET_DIR_SKIP = frozenset({
+    "models", "blockstates", "lang", "textures", "sounds", "loot_tables",
+    "recipes", "advancements", "tags", "worldgen", "structures", "font",
+    "atlases", "particles", "shaders_cache",
+})
+JSON_SKIP_NAMES = frozenset({
+    "package-lock.json", "yarn.lock", "pnpm-lock.json", "compile_commands.json",
+    "composer.lock", "cargo.lock",
+})
+
+# Strict Receiver Guard external noise sets (NEVER stored in unresolved_refs)
+EXTERNAL_COMMON_RECEIVERS = frozenset({
+    "os", "sys", "re", "json", "time", "math", "pathlib", "Path", "sqlite3",
+    "logging", "threading", "subprocess", "shutil", "tempfile", "hashlib",
+    "collections", "itertools", "functools", "typing", "datetime", "io",
+    "warnings", "site", "argparse", "traceback", "urllib", "http", "socket",
+    "struct", "copy", "enum", "dataclasses", "abc", "inspect", "ast", "bisect",
+    "fnmatch", "glob", "random", "uuid", "base64", "zlib", "gzip", "csv",
+    "xml", "html", "asyncio", "concurrent", "unittest", "pytest", "numpy",
+    "np", "torch", "pd", "plt", "cv2", "System", "Math", "Arrays", "Collections",
+    "Objects", "Optional", "Stream", "Files", "Paths", "Thread", "String",
+    "Integer", "Long", "Float", "Double", "Boolean", "Character", "Byte",
+    "Short", "Number", "Class", "Enum", "Runtime", "Process", "Logger",
+    "LOGGER", "LogManager", "GL11", "GL15", "GL20", "GL30", "GL45", "VK10",
+    "VK11", "VK12", "MemoryStack", "MemoryUtil", "Minecraft", "RenderSystem",
+    "GlStateManager", "BufferBuilder", "Tesselator", "PoseStack", "Mth",
+    "Vec3", "BlockPos", "ResourceLocation", "Component", "TagKey",
+    "BuiltInRegistries", "ForgeRegistries", "ModLoadingContext", "MinecraftForge",
+    "std", "fmt", "console", "window", "document", "Object", "Array", "Promise",
+    "JSON", "Date", "RegExp", "Error", "Map", "Set", "Buffer", "process", "fs",
+    "path", "crypto", "util", "url", "assert", "expect", "describe", "it",
+    "test", "string", "table", "coroutine", "debug", "utf8", "strings", "bytes",
+    "context", "errors", "sync", "net", "bufio", "strconv", "sort", "slices",
+})
+
+EXTERNAL_COMMON_TYPES = frozenset({
+    "str", "int", "float", "bool", "bytes", "bytearray", "list", "dict", "set",
+    "tuple", "frozenset", "object", "Exception", "BaseException", "Path", "Any",
+    "String", "StringBuilder", "StringBuffer", "CharSequence", "Object", "Class",
+    "List", "ArrayList", "LinkedList", "Map", "HashMap", "ConcurrentHashMap",
+    "TreeMap", "LinkedHashMap", "Set", "HashSet", "LinkedHashSet", "Queue",
+    "Deque", "ArrayDeque", "Collection", "Iterator", "Iterable", "Stream",
+    "Optional", "CompletableFuture", "Future", "Executor", "ExecutorService",
+    "File", "InputStream", "OutputStream", "Reader", "Writer", "BufferedReader",
+    "BufferedWriter", "PrintStream", "PrintWriter", "ByteBuffer", "IntBuffer",
+    "FloatBuffer", "LongBuffer", "UUID", "Pattern", "Matcher", "AtomicInteger",
+    "AtomicBoolean", "AtomicReference", "ReentrantLock", "Logger", "Level",
+    "ClientLevel", "ServerLevel", "Entity", "Player", "LocalPlayer", "ServerPlayer",
+    "LivingEntity", "BlockState", "Block", "Item", "ItemStack", "AABB", "Vec3",
+    "Vector3f", "Vector4f", "Matrix3f", "Matrix4f", "Quaternionf", "BlockPos",
+    "ChunkPos", "Direction", "CompoundTag", "FriendlyByteBuf", "PoseStack",
+    "ResourceLocation", "Component", "MutableComponent", "Screen", "GuiGraphics",
+    "Minecraft", "Camera", "Frustum", "BufferBuilder", "VertexConsumer",
+    "string", "vector", "map", "unordered_map", "set", "unordered_set", "deque",
+    "array", "shared_ptr", "unique_ptr", "weak_ptr", "optional", "variant",
+    "function", "thread", "mutex", "atomic", "FILE", "size_t", "ssize_t",
+    "ptrdiff_t", "intptr_t", "uintptr_t", "uint8_t", "uint16_t", "uint32_t",
+    "uint64_t", "int8_t", "int16_t", "int32_t", "int64_t", "void", "char",
+    "short", "long", "double", "boolean", "byte", "number", "unknown", "never",
+    "vec2", "vec3", "vec4", "ivec2", "ivec3", "ivec4", "uvec2", "uvec3", "uvec4",
+    "bvec2", "bvec3", "bvec4", "mat2", "mat3", "mat4", "sampler2D", "sampler3D",
+    "samplerCube", "sampler2DShadow", "isampler2D", "usampler2D", "image2D",
+    "uimage2D", "iimage2D", "i32", "i64", "u32", "u64", "usize", "isize", "f32",
+    "f64", "Vec", "Option", "Result", "Box", "Rc", "Arc", "HashMap", "BTreeMap",
+})
+
+EXTERNAL_BUILTIN_FUNCS = frozenset({
+    "len", "str", "int", "float", "bool", "list", "dict", "set", "tuple", "range",
+    "enumerate", "zip", "map", "filter", "sorted", "reversed", "sum", "min", "max",
+    "abs", "round", "any", "all", "isinstance", "issubclass", "hasattr", "getattr",
+    "setattr", "delattr", "type", "id", "repr", "print", "open", "super", "next",
+    "iter", "format", "chr", "ord", "hex", "bin", "oct", "pow", "divmod", "hash",
+    "callable", "vars", "dir", "globals", "locals", "bytes", "bytearray", "slice",
+    "frozenset", "memoryview", "object", "property", "classmethod", "staticmethod",
+    "append", "extend", "pop", "remove", "clear", "copy", "keys", "values", "items",
+    "get", "setdefault", "update", "strip", "lstrip", "rstrip", "split", "rsplit",
+    "splitlines", "join", "replace", "startswith", "endswith", "lower", "upper",
+    "find", "rfind", "index", "count", "encode", "decode", "read", "readline",
+    "readlines", "write", "writelines", "close", "flush", "seek", "tell", "add",
+    "put", "putIfAbsent", "computeIfAbsent", "contains", "containsKey", "containsValue",
+    "size", "isEmpty", "length", "charAt", "substring", "equals", "equalsIgnoreCase",
+    "hashCode", "toString", "compareTo", "valueOf", "ordinal", "name", "of", "empty",
+    "orElse", "orElseGet", "orElseThrow", "isPresent", "isEmpty", "ifPresent",
+    "stream", "collect", "forEach", "flatMap", "filter", "toArray", "toList",
+    "push_back", "emplace_back", "pop_back", "begin", "end", "cbegin", "cend",
+    "c_str", "data", "resize", "reserve", "capacity", "shrink_to_fit", "front", "back",
+    "push", "shift", "unshift", "splice", "concat", "includes", "indexOf", "lastIndexOf",
+    "trim", "match", "exec", "search", "sub", "compile", "group", "groups", "span",
+    "clamp", "mix", "dot", "cross", "normalize", "length", "distance", "reflect",
+    "refract", "smoothstep", "step", "fract", "floor", "ceil", "trunc", "sin", "cos",
+    "tan", "asin", "acos", "atan", "exp", "exp2", "log", "log2", "sqrt", "inversesqrt",
+    "sign", "mod", "fwidth", "dFdx", "dFdy", "texture", "textureLod", "textureGrad",
+    "textureSize", "texelFetch", "imageLoad", "imageStore", "barrier", "memoryBarrier",
+    "printf", "fprintf", "sprintf", "snprintf", "vsnprintf", "puts", "putchar",
+    "malloc", "calloc", "realloc", "free", "memcpy", "memset", "memmove", "memcmp",
+    "strlen", "strcmp", "strncmp", "strcpy", "strncpy", "strcat", "strchr", "strstr",
+    "assert", "exit", "abort", "sizeof", "offsetof", "static_cast", "dynamic_cast",
+    "reinterpret_cast", "const_cast", "std::move", "std::forward", "make_shared",
+    "make_unique", "make_pair", "make_tuple", "require", "info", "warn", "error",
+    "debug", "trace", "log", "println", "printStackTrace", "getMessage",
+})
+
+# Regex helpers for Mixins, GLSL, shaders, and fallback
+_MIXIN_CLASS_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_.$]*)\.class")
+_MIXIN_TARGETS_RE = re.compile(r'targets\s*=\s*(?:\{([^}]*)\}|"([^"]+)")')
+_QUOTED_STR_RE = re.compile(r'"([^"]+)"')
+_MIXIN_METHOD_ATTR_RE = re.compile(r'method\s*=\s*(?:\{([^}]*)\}|"([^"]+)")')
+_MIXIN_VALUE_ATTR_RE = re.compile(r'value\s*=\s*"([^"]+)"')
+_AT_TARGET_RE = re.compile(r'@At\s*\([^)]*target\s*=\s*"([^"]+)"')
+_JVM_DESC_RE = re.compile(r"L([A-Za-z0-9_/$]+);([A-Za-z0-9_<>]+)")
+_MIXIN_HOOK_ANNOS = frozenset({
+    "Overwrite", "Inject", "Redirect", "Accessor", "Invoker",
+    "ModifyArg", "ModifyArgs", "ModifyVariable", "ModifyConstant",
+    "ModifyReturnValue", "ModifyExpressionValue", "WrapOperation",
+    "WrapWithCondition",
+})
+
+_GLSL_INCLUDE_RE = re.compile(r'^[ \t]*#\s*(?:include|moj_import)\s*(["<])\s*([^">\r\n]+?)\s*[">]', re.MULTILINE)
+_C_COMMENT_OR_STR_RE = re.compile(
+    r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|//[^\r\n]*|/\*[\s\S]*?\*/'
+)
+_PY_COMMENT_OR_STR_RE = re.compile(
+    r'"""[\s\S]*?"""|\'\'\'[\s\S]*?\'\'\'|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|#[^\r\n]*'
+)
+_LUA_COMMENT_OR_STR_RE = re.compile(
+    r'--\[\[[\s\S]*?\]\]|--[^\r\n]*|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\''
+)
+_RESET_SENTINELS = frozenset({
+    "null", "nullptr", "NULL", "None", "nil", "undefined", "NaN",
+    "0", "0L", "0l", "0u", "0U", "0UL", "0ULL", "0ul", "0ull",
+    "0.0", "0.0f", "0.0F", "0.0d", "0.0D", "0f", "0F", "0d", "0D",
+    "0x0", "0X0", "0x0L", "0X0L",
+    "-1", "-1L", "-1l", "-1.0", "-1.0f", "-1.0F", "-1f", "-1F",
+    "false", "False", '""', "''",
+})
+_COLLECTION_RESET_METHODS = frozenset({"clear", "Clear"})
+_COLLECTION_MUTATE_METHODS = frozenset({"remove", "removeAll", "Remove", "RemoveAll", "delete", "erase"})
+_GLSL_LAYOUT_RE = re.compile(r"layout\s*\(([^)]*)\)")
+_GLSL_BINDING_RE = re.compile(r"\bbinding\s*=\s*(\d+)")
+_GLSL_SET_RE = re.compile(r"\bset\s*=\s*(\d+)")
+_GLSL_LOC_RE = re.compile(r"\blocation\s*=\s*(\d+)")
+_GLSL_BLOCK_RE = re.compile(r"\b(uniform|buffer)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{")
+_GLSL_UNIFORM_VAR_RE = re.compile(r"\buniform\s+([A-Za-z_][A-Za-z0-9_]*)\s+([A-Za-z_][A-Za-z0-9_]*)")
+_GLSL_IO_RE = re.compile(r"\b(in|out)\s+(?:flat\s+|smooth\s+|noperspective\s+)?([A-Za-z_][A-Za-z0-9_]*)\s+([A-Za-z_][A-Za-z0-9_]*)")
+
+_SHADER_REF_LIT_RE = re.compile(
+    r'["\']([A-Za-z0-9_./\\-]+\.(?:glsl|vsh|fsh|vert|frag|comp|geom|tesc|tese|wgsl|hlsl|spv)|(?:assets/[A-Za-z0-9_./-]+/)?shaders/[A-Za-z0-9_./-]+)["\']'
+)
+_PY_UPPER_CONST_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,}$")
+_TEST_PATH_RE = re.compile(r"(?:^|/)(?:tests?|__tests__|spec|specs|test_[^/]+|[^/]+(?:Test|Tests|Spec)\.[A-Za-z]+)(?:/|$)", re.IGNORECASE)
+
+
+# -------------------- Thread Safety & DB Locks --------------------
+_DB_LOCKS_GUARD = threading.Lock()
+_DB_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _get_db_lock(db_path: str | Path) -> threading.Lock:
+    key = os.path.normcase(os.path.abspath(str(db_path)))
+    with _DB_LOCKS_GUARD:
+        lk = _DB_LOCKS.get(key)
+        if lk is None:
+            lk = threading.Lock()
+            _DB_LOCKS[key] = lk
+        return lk
+
+
+# -------------------- Zero-SPOF Lazy Tree-sitter Registry --------------------
+_TS_REGISTRY_LOCK = threading.Lock()
+_TS_LANGS: dict[str, Any] = {}
+_TS_QUERIES: dict[str, Any] = {}
+_TS_FAILED: dict[str, str] = {}
+_TS_TLS = threading.local()
+
+_TS_MODULE_SPECS: dict[str, tuple[str, str]] = {
+    "java": ("tree_sitter_java", "language"),
+    "python": ("tree_sitter_python", "language"),
+    "c": ("tree_sitter_c", "language"),
+    "cpp": ("tree_sitter_cpp", "language"),
+    "c_sharp": ("tree_sitter_c_sharp", "language"),
+    "typescript": ("tree_sitter_typescript", "language_typescript"),
+    "tsx": ("tree_sitter_typescript", "language_tsx"),
+    "javascript": ("tree_sitter_javascript", "language"),
+    "glsl": ("tree_sitter_glsl", "language"),
+    "kotlin": ("tree_sitter_kotlin", "language"),
+    "rust": ("tree_sitter_rust", "language"),
+    "go": ("tree_sitter_go", "language"),
+    "lua": ("tree_sitter_lua", "language"),
+    "json": ("tree_sitter_json", "language"),
+}
+
+_TS_QUERY_STRINGS: dict[str, str] = {
+    "java": """
+        (package_declaration) @pkg
+        (import_declaration) @imp
+        (class_declaration) @type_def
+        (interface_declaration) @type_def
+        (enum_declaration) @type_def
+        (record_declaration) @type_def
+        (annotation_type_declaration) @type_def
+        (method_declaration) @fn_def
+        (constructor_declaration) @ctor_def
+        (field_declaration) @field_def
+        (local_variable_declaration) @local_var
+        (formal_parameter) @param_var
+        (enhanced_for_statement) @for_var
+        (assignment_expression) @assign
+        (method_invocation) @call
+        (object_creation_expression) @new_call
+        (method_reference) @mref
+    """,
+    "python": """
+        (import_statement) @imp
+        (import_from_statement) @imp
+        (class_definition) @type_def
+        (function_definition) @fn_def
+        (decorated_definition) @dec_def
+        (assignment) @assign
+        (augmented_assignment) @assign
+        (call) @call
+        (dictionary) @dict_lit
+        (typed_parameter) @param_var
+        (typed_default_parameter) @param_var
+    """,
+    "c": """
+        (preproc_include) @imp
+        (preproc_function_def) @macro_def
+        (struct_specifier) @type_def
+        (union_specifier) @type_def
+        (enum_specifier) @type_def
+        (function_definition) @fn_def
+        (declaration) @decl
+        (field_declaration) @field_def
+        (parameter_declaration) @param_var
+        (assignment_expression) @assign
+        (call_expression) @call
+    """,
+    "cpp": """
+        (preproc_include) @imp
+        (preproc_function_def) @macro_def
+        (namespace_definition) @ns_def
+        (class_specifier) @type_def
+        (struct_specifier) @type_def
+        (union_specifier) @type_def
+        (enum_specifier) @type_def
+        (function_definition) @fn_def
+        (declaration) @decl
+        (field_declaration) @field_def
+        (parameter_declaration) @param_var
+        (assignment_expression) @assign
+        (call_expression) @call
+    """,
+    "c_sharp": """
+        (using_directive) @imp
+        (namespace_declaration) @ns_def
+        (file_scoped_namespace_declaration) @ns_def
+        (class_declaration) @type_def
+        (struct_declaration) @type_def
+        (interface_declaration) @type_def
+        (enum_declaration) @type_def
+        (record_declaration) @type_def
+        (method_declaration) @fn_def
+        (constructor_declaration) @ctor_def
+        (property_declaration) @field_def
+        (field_declaration) @field_def
+        (local_declaration_statement) @local_var
+        (parameter) @param_var
+        (assignment_expression) @assign
+        (invocation_expression) @call
+        (object_creation_expression) @new_call
+    """,
+    "typescript": """
+        (import_statement) @imp
+        (class_declaration) @type_def
+        (abstract_class_declaration) @type_def
+        (interface_declaration) @type_def
+        (type_alias_declaration) @type_def
+        (enum_declaration) @type_def
+        (function_declaration) @fn_def
+        (method_definition) @fn_def
+        (public_field_definition) @field_def
+        (variable_declarator) @var_decl
+        (required_parameter) @param_var
+        (optional_parameter) @param_var
+        (assignment_expression) @assign
+        (augmented_assignment_expression) @assign
+        (call_expression) @call
+        (new_expression) @new_call
+    """,
+    "tsx": """
+        (import_statement) @imp
+        (class_declaration) @type_def
+        (abstract_class_declaration) @type_def
+        (interface_declaration) @type_def
+        (type_alias_declaration) @type_def
+        (enum_declaration) @type_def
+        (function_declaration) @fn_def
+        (method_definition) @fn_def
+        (public_field_definition) @field_def
+        (variable_declarator) @var_decl
+        (required_parameter) @param_var
+        (optional_parameter) @param_var
+        (assignment_expression) @assign
+        (augmented_assignment_expression) @assign
+        (call_expression) @call
+        (new_expression) @new_call
+    """,
+    "javascript": """
+        (import_statement) @imp
+        (class_declaration) @type_def
+        (function_declaration) @fn_def
+        (method_definition) @fn_def
+        (field_definition) @field_def
+        (variable_declarator) @var_decl
+        (assignment_expression) @assign
+        (augmented_assignment_expression) @assign
+        (call_expression) @call
+        (new_expression) @new_call
+    """,
+    "glsl": """
+        (preproc_include) @imp
+        (preproc_call) @preproc
+        (preproc_function_def) @macro_def
+        (struct_specifier) @type_def
+        (function_definition) @fn_def
+        (declaration) @decl
+        (call_expression) @call
+    """,
+    "kotlin": """
+        (package_header) @pkg
+        (import) @imp
+        (class_declaration) @type_def
+        (object_declaration) @type_def
+        (function_declaration) @fn_def
+        (property_declaration) @field_def
+        (assignment) @assign
+        (call_expression) @call
+    """,
+    "rust": """
+        (use_declaration) @imp
+        (struct_item) @type_def
+        (enum_item) @type_def
+        (trait_item) @type_def
+        (impl_item) @impl_def
+        (field_declaration) @field_def
+        (function_item) @fn_def
+        (macro_definition) @macro_def
+        (assignment_expression) @assign
+        (compound_assignment_expr) @assign
+        (call_expression) @call
+    """,
+    "go": """
+        (package_clause) @pkg
+        (import_spec) @imp
+        (type_spec) @type_def
+        (field_declaration) @field_def
+        (function_declaration) @fn_def
+        (method_declaration) @fn_def
+        (assignment_statement) @assign
+        (call_expression) @call
+    """,
+    "lua": """
+        (function_declaration) @fn_def
+        (function_call) @call
+    """,
+    "json": """
+        (pair) @pair
+    """,
+}
+
+
+def _get_ts_lang_and_query(lang: str) -> tuple[Any, Any]:
+    """Lazily load and cache compiled tree-sitter Language & Query; returns (None, None) on fallback."""
+    if lang in _TS_LANGS:
+        return _TS_LANGS[lang], _TS_QUERIES.get(lang)
+    if lang in _TS_FAILED or lang not in _TS_MODULE_SPECS:
+        return None, None
+    with _TS_REGISTRY_LOCK:
+        if lang in _TS_LANGS:
+            return _TS_LANGS[lang], _TS_QUERIES.get(lang)
+        if lang in _TS_FAILED:
+            return None, None
+        ok, err = ace_common.load_venv_treesitter()
+        if not ok:
+            _TS_FAILED[lang] = err or "tree_sitter unavailable"
+            return None, None
+        mod_name, attr = _TS_MODULE_SPECS[lang]
+        try:
+            import tree_sitter as ts
+            mod = __import__(mod_name)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                ts_lang = ts.Language(getattr(mod, attr)())
+                ts_query = ts.Query(ts_lang, _TS_QUERY_STRINGS[lang])
+            _TS_LANGS[lang] = ts_lang
+            _TS_QUERIES[lang] = ts_query
+            return ts_lang, ts_query
+        except Exception as exc:
+            _TS_FAILED[lang] = str(exc)
+            return None, None
+
+
+def _get_ts_parser(lang: str, ts_lang: Any) -> Any:
+    """Thread-local tree_sitter.Parser per language."""
+    parsers = getattr(_TS_TLS, "parsers", None)
+    if parsers is None:
+        parsers = {}
+        _TS_TLS.parsers = parsers
+    p = parsers.get(lang)
+    if p is None:
+        import tree_sitter as ts
+        p = ts.Parser(ts_lang)
+        parsers[lang] = p
+    return p
+
+
+def list_available_grammars() -> list[str]:
+    ok, _ = ace_common.load_venv_treesitter()
+    if not ok:
+        return []
+    avail: list[str] = []
+    for k in _TS_MODULE_SPECS:
+        l_obj, _ = _get_ts_lang_and_query(k)
+        if l_obj is not None:
+            avail.append(k)
+    return avail
+
+
+# -------------------- Extracted Intermediate Structures --------------------
+@dataclass
+class RawNode:
+    temp_idx: int
+    kind: str
+    name: str
+    qualname: str
+    parent_idx: Optional[int]
+    signature: str
+    return_type: str
+    modifiers: str
+    start_line: int
+    end_line: int
+    start_byte: int
+    end_byte: int
+    body_sha1: str
+    meta: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class RawImport:
+    raw_import: str
+    imported_name: str
+    alias: str
+    is_wildcard: int
+    is_static: int
+    line: int
+
+
+@dataclass
+class RawEdge:
+    src_node_idx: Optional[int]
+    kind: str
+    raw_target: str
+    receiver: str
+    receiver_type_hint: str
+    line: int
+    meta: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class ParsedFile:
+    abs_path: str
+    rel_path: str
+    norm_path: str
+    lang: str
+    mtime_ns: int
+    size_bytes: int
+    content_sha1: str
+    package_or_ns: str
+    is_test: int
+    parse_ms: float
+    error_count: int
+    nodes: list[RawNode]
+    imports: list[RawImport]
+    raw_edges: list[RawEdge]
+
+
+# -------------------- Helper Utilities --------------------
+def _decode_bytes(raw: bytes) -> str:
+    try:
+        return raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        try:
+            return raw.decode("cp1251")
+        except UnicodeDecodeError:
+            return raw.decode("utf-8", errors="replace").lstrip("\ufeff")
+
+
+def _clean_ws(s: str, max_len: int = 180) -> str:
+    out = " ".join(s.split())
+    return out[:max_len]
+
+
+def _normalize_type_name(raw_type: str) -> str:
+    """Normalize a type annotation into its primary simple type identifier."""
+    if not raw_type:
+        return ""
+    t = raw_type.strip()
+    # Strip qualifiers / annotations / Optional / pointers / arrays / generics
+    t = re.sub(r"@[A-Za-z0-9_$.]+(?:\([^)]*\))?\s*", "", t)
+    for kw in ("const ", "static ", "final ", "volatile ", "mutable ", "struct ", "class ", "enum ", "typename ", "unsigned ", "signed ", "virtual ", "inline ", "extern ", "public ", "private ", "protected ", "readonly ", "export "):
+        while t.startswith(kw):
+            t = t[len(kw):].lstrip()
+    # Python Optional[Foo] or Foo | None
+    m_opt = re.match(r"^(?:Optional|List|Sequence|Set|Iterable)\s*\[\s*([A-Za-z0-9_.]+)", t)
+    if m_opt and t.startswith("Optional"):
+        t = m_opt.group(1)
+    if "|" in t:
+        parts = [p.strip() for p in t.split("|") if p.strip() not in ("None", "null", "undefined")]
+        if parts:
+            t = parts[0]
+    # Strip generics <...> and [...]
+    t = re.sub(r"<.*>", "", t)
+    t = re.sub(r"\[.*\]", "", t)
+    t = t.strip(" *&?!")
+    # Take last segment after :: or .
+    if "::" in t:
+        t = t.split("::")[-1]
+    elif "." in t:
+        t = t.split(".")[-1]
+    t = t.strip()
+    if not t or not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", t):
+        return ""
+    return t
+
+
+def _is_test_file(rel_path: str, text_head: str = "") -> int:
+    rp = rel_path.replace("\\", "/")
+    if _TEST_PATH_RE.search(rp):
+        return 1
+    base = os.path.basename(rp).lower()
+    if base.startswith("test_") or base.endswith("_test.py") or base.endswith("_test.go") or base.endswith("_test.rs"):
+        return 1
+    if base.endswith("test.java") or base.endswith("tests.java") or base.endswith(".test.ts") or base.endswith(".spec.ts") or base.endswith(".test.js") or base.endswith(".spec.js"):
+        return 1
+    if "@Test" in text_head or "def test_" in text_head or "TEST(" in text_head or "TEST_F(" in text_head:
+        return 1
+    return 0
+
+
+def _should_index_file(rel_path: str, size_bytes: int) -> Optional[str]:
+    ext = os.path.splitext(rel_path)[1].lower()
+    lang = EXT_TO_LANG.get(ext)
+    if not lang:
+        return None
+    if size_bytes > MAX_FILE_BYTES:
+        return None
+    if lang == "json":
+        if size_bytes > MAX_JSON_BYTES:
+            return None
+        base = os.path.basename(rel_path).lower()
+        if base in JSON_SKIP_NAMES:
+            return None
+        parts = [p.lower() for p in rel_path.replace("\\", "/").split("/")]
+        if any(p in JSON_ASSET_DIR_SKIP for p in parts):
+            return None
+        # Keep manifests/configs/mixins/shaders json; skip deep data/assets jsons unless mixin or shader
+        if ("assets" in parts or "data" in parts) and "mixin" not in base and "shaders" not in parts:
+            return None
+    return lang
+
+
+def _strip_c_comments_preserve_lines(text: str) -> str:
+    """Strip C/C++/Java/GLSL/JS/Rust/Go/Kotlin // and /* */ comments preserving exact line numbers."""
+    def _repl(m: re.Match[str]) -> str:
+        s = m.group(0)
+        if s[0] in ('"', "'"):
+            return s
+        return "".join("\n" if ch == "\n" else " " for ch in s)
+
+    return _C_COMMENT_OR_STR_RE.sub(_repl, text)
+
+
+def _strip_comments_and_strings_preserve_lines(text: str, ext: str, keep_strings: bool = False) -> str:
+    """Strip comments (and optionally string literals) preserving exact line numbers."""
+    ext_l = (ext or "").lower()
+    if ext_l == ".json":
+        return text
+
+    def _blank(s: str) -> str:
+        return "".join("\n" if ch == "\n" else " " for ch in s)
+
+    if ext_l in (".py", ".pyw", ".pyi"):
+        def _py_repl(m: re.Match[str]) -> str:
+            s = m.group(0)
+            if s.startswith("#"):
+                return _blank(s)
+            return s if keep_strings else _blank(s)
+        return _PY_COMMENT_OR_STR_RE.sub(_py_repl, text)
+
+    if ext_l == ".lua":
+        def _lua_repl(m: re.Match[str]) -> str:
+            s = m.group(0)
+            if s.startswith("--"):
+                return _blank(s)
+            return s if keep_strings else _blank(s)
+        return _LUA_COMMENT_OR_STR_RE.sub(_lua_repl, text)
+
+    def _c_repl(m: re.Match[str]) -> str:
+        s = m.group(0)
+        if s[0] in ('"', "'"):
+            return s if keep_strings else _blank(s)
+        return _blank(s)
+
+    return _C_COMMENT_OR_STR_RE.sub(_c_repl, text)
+
+
+def _is_reset_rhs(rhs_text: str, op_text: str = "=") -> bool:
+    """Return True if an assignment RHS is a reset sentinel (null/nullptr/None/0/0L/-1/-1L/false/False/"")."""
+    if op_text and op_text.strip() != "=":
+        return False
+    t = (rhs_text or "").strip().rstrip(";").strip()
+    if not t:
+        return False
+    # Strip outer parens and leading C/Java casts like `(Pipeline) null` or `(long) 0L`
+    for _ in range(4):
+        if len(t) >= 2 and t[0] == "(" and t[-1] == ")":
+            t = t[1:-1].strip()
+            continue
+        m_cast = re.match(r"^\(\s*[A-Za-z_][A-Za-z0-9_$.<>\[\]\s*&]*\s*\)\s*(.+)$", t)
+        if m_cast:
+            t = m_cast.group(1).strip()
+            continue
+        break
+    return t in _RESET_SENTINELS
+
+
+def _extract_collection_field_mutation(
+    callee: str,
+    recv: str,
+    enc_idx: Optional[int],
+    cls_idx: Optional[int],
+    cls_field_names: set[str],
+    local_var_names: set[str],
+    local_types: dict[str, str],
+    cls_field_types: dict[str, str],
+    line: int,
+    raw_edges: list[RawEdge],
+) -> None:
+    """Emit RESETS_FIELD (.clear()/.Clear()) or WRITES_FIELD (.remove(...) etc.) on collection fields."""
+    if callee not in _COLLECTION_RESET_METHODS and callee not in _COLLECTION_MUTATE_METHODS:
+        return
+    if not recv:
+        return
+    edge_kind = "RESETS_FIELD" if callee in _COLLECTION_RESET_METHODS else "WRITES_FIELD"
+    rhs_prev = f".{callee}()" if callee in _COLLECTION_RESET_METHODS else f".{callee}(...)"
+    r = recv.strip()
+    fname = ""
+    f_recv = ""
+    f_hint = ""
+    if re.match(r"^(?:this|self)(?:\.|->)([A-Za-z_][A-Za-z0-9_]*)$", r):
+        fname = re.split(r"(?:\.|->)", r, maxsplit=1)[1]
+        f_recv = "this" if r.startswith("this") else "self"
+    elif re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", r) and r in cls_field_names and r not in local_var_names:
+        fname = r
+        f_recv = "this"
+    else:
+        m_qual = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)(?:\.|->|::)([A-Za-z_][A-Za-z0-9_]*)$", r)
+        if m_qual:
+            base, fld = m_qual.group(1), m_qual.group(2)
+            if base not in EXTERNAL_COMMON_RECEIVERS:
+                f_recv = base
+                fname = fld
+                f_hint = local_types.get(base, "") or cls_field_types.get(base, "")
+    if fname:
+        raw_edges.append(RawEdge(
+            src_node_idx=enc_idx,
+            kind=edge_kind,
+            raw_target=fname,
+            receiver=f_recv,
+            receiver_type_hint=f_hint,
+            line=line,
+            meta={"rhs_preview": rhs_prev, "lhs": r},
+        ))
+
+
+def _node_text(src: bytes, node: Any) -> str:
+    return src[node.start_byte:node.end_byte].decode("utf-8", errors="replace")
+
+
+def _extract_body_sha1(src: bytes, start_byte: int, end_byte: int) -> str:
+    txt = src[start_byte:end_byte].decode("utf-8", errors="replace")
+    return ace_common.sha1_text_normalized(txt)
+
+
+def _find_enclosing_node(nodes: list[RawNode], byte_pos: int, container_only: bool = False) -> Optional[RawNode]:
+    """Find innermost node containing byte_pos."""
+    best: Optional[RawNode] = None
+    best_span = 1 << 60
+    container_kinds = {"class", "interface", "enum", "record", "struct", "trait", "namespace", "mixin", "object", "impl"}
+    for n in nodes:
+        if n.start_byte <= byte_pos <= n.end_byte:
+            if container_only and n.kind not in container_kinds:
+                continue
+            span = n.end_byte - n.start_byte
+            if span < best_span:
+                best_span = span
+                best = n
+    return best
+
+
+def _extract_shader_lit_refs(text: str, nodes: list[RawNode], raw_edges: list[RawEdge]) -> None:
+    """Fast O(1)-prechecked scan for shader file references inside Java/C++/Python/TS code."""
+    if not any(tok in text for tok in (".vsh", ".fsh", ".glsl", ".comp", ".vert", ".frag", ".spv", "shaders/")):
+        return
+    # Map line starts for byte->line lookup
+    for m in _SHADER_REF_LIT_RE.finditer(text):
+        lit = m.group(1)
+        pos = m.start()
+        line = text.count("\n", 0, pos) + 1
+        enc = _find_enclosing_node(nodes, pos)
+        raw_edges.append(RawEdge(
+            src_node_idx=enc.temp_idx if enc else None,
+            kind="SHADER_BINDS",
+            raw_target=lit.replace("\\", "/"),
+            receiver="",
+            receiver_type_hint="",
+            line=line,
+            meta={"role": "ref"},
+        ))
+
+
+# -------------------- Language-Specific Tree-sitter Extractors --------------------
+def _parse_java_annotations(src: bytes, mod_node: Any) -> list[tuple[str, str]]:
+    """Return list of (anno_simple_name, full_anno_text) from a Java modifiers node."""
+    if mod_node is None:
+        return []
+    annos: list[tuple[str, str]] = []
+    for ch in mod_node.children:
+        if ch.type in ("annotation", "marker_annotation"):
+            txt = _node_text(src, ch)
+            nm_node = ch.child_by_field_name("name")
+            nm = _node_text(src, nm_node) if nm_node else txt.lstrip("@").split("(")[0].strip()
+            if "." in nm:
+                nm = nm.split(".")[-1]
+            annos.append((nm, txt))
+    return annos
+
+
+_JAVA_MOD_KEYWORDS = frozenset({
+    "public", "private", "protected", "static", "final", "volatile",
+    "abstract", "synchronized", "transient", "native", "default",
+    "strictfp", "sealed", "non-sealed",
+})
+
+
+def _parse_java_modifiers_str(src: bytes, mod_node: Any, anno_names: list[str]) -> str:
+    """Return combined Java modifier string retaining keyword modifiers alongside @Annotations."""
+    parts: list[str] = [f"@{a}" for a in anno_names]
+    if mod_node is not None:
+        for ch in mod_node.children:
+            if ch.type in ("annotation", "marker_annotation"):
+                continue
+            tok = _node_text(src, ch).strip()
+            if tok in _JAVA_MOD_KEYWORDS:
+                parts.append(tok)
+    return " ".join(parts)
+
+
+def _extract_java(src: bytes, text: str, root: Any, matches: list[Any], nodes: list[RawNode], imports: list[RawImport], raw_edges: list[RawEdge]) -> str:
+    pkg = ""
+    local_types: dict[int, dict[str, str]] = {}  # enclosing_node_idx -> {var: Type}
+    local_var_names: dict[int, set[str]] = collections.defaultdict(set)
+    class_field_types: dict[int, dict[str, str]] = {}  # class_node_idx -> {field: Type}
+    class_field_names: dict[int, set[str]] = collections.defaultdict(set)
+    mixin_class_targets: dict[int, list[str]] = {}  # class_node_idx -> [target_simple_names]
+
+    type_nodes_by_ts: dict[int, RawNode] = {}
+    all_caps: dict[str, list[Any]] = collections.defaultdict(list)
+    for _, cap_map in matches:
+        for cname, nlist in cap_map.items():
+            all_caps[cname].extend(nlist)
+
+    for pn in all_caps["pkg"]:
+        txt = _node_text(src, pn).strip()
+        m = re.search(r"package\s+([A-Za-z0-9_.$]+)", txt)
+        if m:
+            pkg = m.group(1)
+
+    for in_node in all_caps["imp"]:
+        txt = _node_text(src, in_node).strip().rstrip(";").strip()
+        line = in_node.start_point[0] + 1
+        is_static = 1 if " static " in txt else 0
+        raw_imp = re.sub(r"^import\s+(?:static\s+)?", "", txt).strip()
+        is_wc = 1 if raw_imp.endswith(".*") else 0
+        imp_name = raw_imp[:-2].split(".")[-1] if is_wc else raw_imp.split(".")[-1]
+        imports.append(RawImport(raw_imp, imp_name, "", is_wc, is_static, line))
+
+    # 1. Types (sort by start_byte so outer types precede nested types)
+    type_ts = sorted(all_caps["type_def"], key=lambda n: n.start_byte)
+    for tn in type_ts:
+        nm_node = tn.child_by_field_name("name")
+        if not nm_node:
+            continue
+        name = _node_text(src, nm_node)
+        parent = _find_enclosing_node(nodes, tn.start_byte, container_only=True)
+        qual = f"{parent.qualname}.{name}" if parent else (f"{pkg}.{name}" if pkg else name)
+        mod_node = next((c for c in tn.children if c.type == "modifiers"), None)
+        annos = _parse_java_annotations(src, mod_node)
+        anno_names = [a[0] for a in annos]
+        kind_map = {
+            "class_declaration": "class",
+            "interface_declaration": "interface",
+            "enum_declaration": "enum",
+            "record_declaration": "record",
+            "annotation_type_declaration": "interface",
+        }
+        kind = kind_map.get(tn.type, "class")
+        meta: dict[str, Any] = {}
+        mixin_targets: list[str] = []
+        for aname, atxt in annos:
+            if aname == "Mixin":
+                kind = "mixin"
+                for cm in _MIXIN_CLASS_RE.finditer(atxt):
+                    tgt = cm.group(1)
+                    simple = tgt.split(".")[-1].split("$")[-1]
+                    if simple not in mixin_targets:
+                        mixin_targets.append(simple)
+                for tm in _MIXIN_TARGETS_RE.finditer(atxt):
+                    blob = tm.group(1) or f'"{tm.group(2)}"'
+                    for qm in _QUOTED_STR_RE.finditer(blob):
+                        fqn = qm.group(1).replace("/", ".")
+                        simple = fqn.split(".")[-1].split("$")[-1]
+                        if simple not in mixin_targets:
+                            mixin_targets.append(simple)
+        if mixin_targets:
+            meta["mixin_targets"] = mixin_targets
+
+        header_end = tn.start_byte
+        body_node = tn.child_by_field_name("body")
+        header_txt = _clean_ws(src[tn.start_byte:(body_node.start_byte if body_node else tn.end_byte)].decode("utf-8", errors="replace"))
+        rn = RawNode(
+            temp_idx=len(nodes),
+            kind=kind,
+            name=name,
+            qualname=qual,
+            parent_idx=parent.temp_idx if parent else None,
+            signature=header_txt,
+            return_type=name,
+            modifiers=_parse_java_modifiers_str(src, mod_node, anno_names),
+            start_line=tn.start_point[0] + 1,
+            end_line=tn.end_point[0] + 1,
+            start_byte=tn.start_byte,
+            end_byte=tn.end_byte,
+            body_sha1=_extract_body_sha1(src, tn.start_byte, tn.end_byte),
+            meta=meta,
+        )
+        nodes.append(rn)
+        type_nodes_by_ts[tn.start_byte] = rn
+        if mixin_targets:
+            mixin_class_targets[rn.temp_idx] = mixin_targets
+            for mt in mixin_targets:
+                raw_edges.append(RawEdge(
+                    src_node_idx=rn.temp_idx,
+                    kind="MIXIN_TARGETS",
+                    raw_target=mt,
+                    receiver="",
+                    receiver_type_hint="",
+                    line=rn.start_line,
+                    meta={"hook": "Mixin", "target_class": mt},
+                ))
+
+        # Inheritance & Interfaces
+        sup = tn.child_by_field_name("superclass")
+        if sup:
+            sup_txt = re.sub(r"^extends\s+", "", _node_text(src, sup).strip()).strip()
+            sup_simple = _normalize_type_name(sup_txt)
+            if sup_simple:
+                raw_edges.append(RawEdge(rn.temp_idx, "INHERITS", sup_simple, "", "", sup.start_point[0] + 1))
+        ifaces = tn.child_by_field_name("interfaces")
+        if ifaces:
+            iface_txt = re.sub(r"^(?:implements|extends)\s+", "", _node_text(src, ifaces).strip())
+            for part in re.split(r",(?![^<>]*>)", iface_txt):
+                inm = _normalize_type_name(part)
+                if inm:
+                    raw_edges.append(RawEdge(rn.temp_idx, "IMPLEMENTS", inm, "", "", ifaces.start_point[0] + 1))
+
+    # 2. Fields (record type in return_type for 2-pass chained call propagation!)
+    for fn in all_caps["field_def"]:
+        parent = _find_enclosing_node(nodes, fn.start_byte, container_only=True)
+        type_node = fn.child_by_field_name("type")
+        ftype = _normalize_type_name(_node_text(src, type_node)) if type_node else ""
+        mod_node = next((c for c in fn.children if c.type == "modifiers"), None)
+        annos = _parse_java_annotations(src, mod_node)
+        anno_names = [a[0] for a in annos]
+        is_shadow = "Shadow" in anno_names
+        for ch in fn.children:
+            if ch.type == "variable_declarator":
+                vnm = ch.child_by_field_name("name")
+                if not vnm:
+                    continue
+                fname = _node_text(src, vnm)
+                qual = f"{parent.qualname}.{fname}" if parent else fname
+                meta_f: dict[str, Any] = {}
+                if is_shadow:
+                    meta_f["shadow"] = True
+                rn = RawNode(
+                    temp_idx=len(nodes),
+                    kind="field",
+                    name=fname,
+                    qualname=qual,
+                    parent_idx=parent.temp_idx if parent else None,
+                    signature=_clean_ws(_node_text(src, fn)),
+                    return_type=ftype,
+                    modifiers=_parse_java_modifiers_str(src, mod_node, anno_names),
+                    start_line=fn.start_point[0] + 1,
+                    end_line=fn.end_point[0] + 1,
+                    start_byte=fn.start_byte,
+                    end_byte=fn.end_byte,
+                    body_sha1=_extract_body_sha1(src, fn.start_byte, fn.end_byte),
+                    meta=meta_f,
+                )
+                nodes.append(rn)
+                if parent:
+                    class_field_names[parent.temp_idx].add(fname)
+                    if ftype:
+                        class_field_types.setdefault(parent.temp_idx, {})[fname] = ftype
+
+    # 3. Methods & Constructors
+    for mn in sorted(all_caps["fn_def"] + all_caps["ctor_def"], key=lambda n: n.start_byte):
+        nm_node = mn.child_by_field_name("name")
+        if not nm_node:
+            continue
+        name = _node_text(src, nm_node)
+        is_ctor = mn.type == "constructor_declaration"
+        parent = _find_enclosing_node(nodes, mn.start_byte, container_only=True)
+        qual = f"{parent.qualname}.{name}" if parent else name
+        ret_node = mn.child_by_field_name("type")
+        ret_type = name if is_ctor else (_normalize_type_name(_node_text(src, ret_node)) if ret_node else "")
+        mod_node = next((c for c in mn.children if c.type == "modifiers"), None)
+        annos = _parse_java_annotations(src, mod_node)
+        anno_names = [a[0] for a in annos]
+        body_node = mn.child_by_field_name("body")
+        sig_end = body_node.start_byte if body_node else mn.end_byte
+        sig = _clean_ws(src[mn.start_byte:sig_end].decode("utf-8", errors="replace"))
+        meta_m: dict[str, Any] = {}
+        if "Shadow" in anno_names:
+            meta_m["shadow"] = True
+        if "Override" in anno_names:
+            meta_m["override"] = True
+        rn = RawNode(
+            temp_idx=len(nodes),
+            kind="constructor" if is_ctor else "method",
+            name=name,
+            qualname=qual,
+            parent_idx=parent.temp_idx if parent else None,
+            signature=sig,
+            return_type=ret_type,
+            modifiers=_parse_java_modifiers_str(src, mod_node, anno_names),
+            start_line=mn.start_point[0] + 1,
+            end_line=mn.end_point[0] + 1,
+            start_byte=mn.start_byte,
+            end_byte=mn.end_byte,
+            body_sha1=_extract_body_sha1(src, mn.start_byte, mn.end_byte),
+            meta=meta_m,
+        )
+        nodes.append(rn)
+
+        # Mixin method hooks (@Overwrite, @Inject, @Redirect, @Accessor, @Invoker, @Modify*, @At(target=...))
+        parent_targets = mixin_class_targets.get(parent.temp_idx, []) if parent else []
+        for aname, atxt in annos:
+            if aname in _MIXIN_HOOK_ANNOS:
+                meta_m["mixin_hook"] = aname
+                hook_methods: list[str] = []
+                if aname == "Overwrite":
+                    hook_methods.append(name)
+                else:
+                    for mm in _MIXIN_METHOD_ATTR_RE.finditer(atxt):
+                        blob = mm.group(1) or f'"{mm.group(2)}"'
+                        for qm in _QUOTED_STR_RE.finditer(blob):
+                            raw_m = qm.group(1)
+                            # Strip JVM descriptor e.g. "render(Lcom/foo;)V" -> "render"
+                            clean_m = raw_m.split("(")[0].split(";")[-1].strip()
+                            if clean_m and clean_m not in hook_methods:
+                                hook_methods.append(clean_m)
+                    if not hook_methods and aname in ("Accessor", "Invoker"):
+                        vm = _MIXIN_VALUE_ATTR_RE.search(atxt)
+                        if vm:
+                            hook_methods.append(vm.group(1))
+                        else:
+                            # Derive from method name e.g. invokeFoo / getFoo / setFoo
+                            derived = re.sub(r"^(?:invoke|call|get|set|is)", "", name)
+                            if derived:
+                                hook_methods.append(derived[0].lower() + derived[1:])
+                for tgt_cls in (parent_targets or [""]):
+                    for hm in (hook_methods or [name]):
+                        raw_edges.append(RawEdge(
+                            src_node_idx=rn.temp_idx,
+                            kind="MIXIN_TARGETS",
+                            raw_target=hm,
+                            receiver=tgt_cls,
+                            receiver_type_hint=tgt_cls,
+                            line=rn.start_line,
+                            meta={"hook": aname, "target_class": tgt_cls, "target_method": hm, "require_zero": bool(re.search(r"\brequire\s*=\s*0\b", atxt))},
+                        ))
+                # Parse @At(target="Lpkg/Cls;mem(...)V")
+                for atm in _AT_TARGET_RE.finditer(atxt):
+                    t_str = atm.group(1)
+                    jm = _JVM_DESC_RE.search(t_str)
+                    if jm:
+                        cls_simple = jm.group(1).split("/")[-1].split("$")[-1]
+                        mem_name = jm.group(2)
+                        raw_edges.append(RawEdge(
+                            src_node_idx=rn.temp_idx,
+                            kind="MIXIN_TARGETS",
+                            raw_target=mem_name,
+                            receiver=cls_simple,
+                            receiver_type_hint=cls_simple,
+                            line=rn.start_line,
+                            meta={"hook": f"{aname}@At", "target_class": cls_simple, "target_method": mem_name},
+                        ))
+
+    # 4. Local variables & parameters -> receiver type hints
+    for pn in all_caps["param_var"]:
+        enc = _find_enclosing_node(nodes, pn.start_byte)
+        if not enc:
+            continue
+        tn = pn.child_by_field_name("type")
+        vn = pn.child_by_field_name("name")
+        if vn:
+            vnm = _node_text(src, vn)
+            local_var_names[enc.temp_idx].add(vnm)
+            if tn:
+                tname = _normalize_type_name(_node_text(src, tn))
+                if tname:
+                    local_types.setdefault(enc.temp_idx, {})[vnm] = tname
+
+    for lv in all_caps["local_var"]:
+        enc = _find_enclosing_node(nodes, lv.start_byte)
+        if not enc:
+            continue
+        tn = lv.child_by_field_name("type")
+        tname = _normalize_type_name(_node_text(src, tn)) if tn else ""
+        if tname == "var":
+            tname = ""
+        for ch in lv.children:
+            if ch.type == "variable_declarator":
+                vn = ch.child_by_field_name("name")
+                if not vn:
+                    continue
+                vname = _node_text(src, vn)
+                local_var_names[enc.temp_idx].add(vname)
+                inferred = tname
+                if not inferred:
+                    val = ch.child_by_field_name("value")
+                    if val and val.type == "object_creation_expression":
+                        ct = val.child_by_field_name("type")
+                        if ct:
+                            inferred = _normalize_type_name(_node_text(src, ct))
+                if inferred:
+                    local_types.setdefault(enc.temp_idx, {})[vname] = inferred
+
+    for fv in all_caps["for_var"]:
+        enc = _find_enclosing_node(nodes, fv.start_byte)
+        if not enc:
+            continue
+        tn = fv.child_by_field_name("type")
+        vn = fv.child_by_field_name("name")
+        if vn:
+            vnm = _node_text(src, vn)
+            local_var_names[enc.temp_idx].add(vnm)
+            if tn:
+                tname = _normalize_type_name(_node_text(src, tn))
+                if tname and tname != "var":
+                    local_types.setdefault(enc.temp_idx, {})[vnm] = tname
+
+    # 4b. Field Writes & Resets (WRITES_FIELD / RESETS_FIELD — NO global READS_FIELD bloat!)
+    for an in all_caps["assign"]:
+        left = an.child_by_field_name("left")
+        right = an.child_by_field_name("right")
+        op_n = an.child_by_field_name("operator")
+        if not left:
+            continue
+        enc = _find_enclosing_node(nodes, an.start_byte)
+        if enc is None:
+            continue
+        enc_idx = enc.temp_idx
+        cls_idx = enc.parent_idx if enc.kind in ("method", "constructor") else (enc_idx if enc.kind in ("class", "mixin", "enum", "record") else None)
+        op_txt = _node_text(src, op_n).strip() if op_n else "="
+        lhs_txt = _clean_ws(_node_text(src, left), 120)
+        rhs_txt = _clean_ws(_node_text(src, right), 120) if right else ""
+        fname = ""
+        recv = ""
+        hint = ""
+        if left.type == "field_access":
+            obj_n = left.child_by_field_name("object")
+            fld_n = left.child_by_field_name("field")
+            if obj_n and fld_n:
+                recv = _clean_ws(_node_text(src, obj_n), 100)
+                fname = _node_text(src, fld_n).strip()
+                base = recv.split(".")[0].strip()
+                if base == "this" and "." in recv and cls_idx is not None:
+                    hint = class_field_types.get(cls_idx, {}).get(recv.split(".", 1)[1].split(".")[0], "")
+                elif base not in ("this", "super") and "(" not in recv and "." not in recv:
+                    hint = local_types.get(enc_idx, {}).get(base, "")
+                    if not hint and cls_idx is not None:
+                        hint = class_field_types.get(cls_idx, {}).get(base, "")
+        elif left.type == "identifier":
+            cand = _node_text(src, left).strip()
+            if cls_idx is not None and cand in class_field_names.get(cls_idx, set()) and cand not in local_var_names.get(enc_idx, set()):
+                fname = cand
+                recv = "this"
+        if fname:
+            ekind = "RESETS_FIELD" if _is_reset_rhs(rhs_txt, op_txt) else "WRITES_FIELD"
+            raw_edges.append(RawEdge(
+                src_node_idx=enc_idx,
+                kind=ekind,
+                raw_target=fname,
+                receiver=recv,
+                receiver_type_hint=hint,
+                line=an.start_point[0] + 1,
+                meta={"rhs_preview": rhs_txt, "lhs": lhs_txt},
+            ))
+
+    # 5. Calls, constructors & method references
+    for cn in all_caps["call"]:
+        nm = cn.child_by_field_name("name")
+        if not nm:
+            continue
+        callee = _node_text(src, nm)
+        obj = cn.child_by_field_name("object")
+        recv = _clean_ws(_node_text(src, obj), 120) if obj else ""
+        enc = _find_enclosing_node(nodes, cn.start_byte)
+        enc_idx = enc.temp_idx if enc else None
+        cls_idx = enc.parent_idx if (enc and enc.kind in ("method", "constructor")) else enc_idx
+        if recv and (callee in _COLLECTION_RESET_METHODS or callee in _COLLECTION_MUTATE_METHODS):
+            _extract_collection_field_mutation(
+                callee, recv, enc_idx, cls_idx,
+                class_field_names.get(cls_idx, set()) if cls_idx is not None else set(),
+                local_var_names.get(enc_idx, set()) if enc_idx is not None else set(),
+                local_types.get(enc_idx, {}) if enc_idx is not None else {},
+                class_field_types.get(cls_idx, {}) if cls_idx is not None else {},
+                cn.start_point[0] + 1, raw_edges,
+            )
+        hint = ""
+        if recv:
+            base = recv.split(".")[0].strip()
+            if base == "this" and "." in recv:
+                fld = recv.split(".", 1)[1].split(".")[0]
+                if cls_idx is not None:
+                    hint = class_field_types.get(cls_idx, {}).get(fld, "")
+            elif base not in ("this", "super") and "(" not in recv and "." not in recv:
+                if enc_idx is not None:
+                    hint = local_types.get(enc_idx, {}).get(base, "")
+                if not hint and cls_idx is not None:
+                    hint = class_field_types.get(cls_idx, {}).get(base, "")
+        raw_edges.append(RawEdge(
+            src_node_idx=enc_idx,
+            kind="CALLS",
+            raw_target=callee,
+            receiver=recv,
+            receiver_type_hint=hint,
+            line=cn.start_point[0] + 1,
+        ))
+
+    for nc in all_caps["new_call"]:
+        tn = nc.child_by_field_name("type")
+        if not tn:
+            continue
+        tname = _normalize_type_name(_node_text(src, tn))
+        if not tname:
+            continue
+        enc = _find_enclosing_node(nodes, nc.start_byte)
+        raw_edges.append(RawEdge(
+            src_node_idx=enc.temp_idx if enc else None,
+            kind="CALLS",
+            raw_target=tname,
+            receiver="",
+            receiver_type_hint="",
+            line=nc.start_point[0] + 1,
+            meta={"is_new": True},
+        ))
+
+    for mr in all_caps["mref"]:
+        txt = _node_text(src, mr)
+        if "::" in txt:
+            left, right = txt.split("::", 1)
+            left = left.strip()
+            right = right.strip()
+            if right and right != "new":
+                enc = _find_enclosing_node(nodes, mr.start_byte)
+                raw_edges.append(RawEdge(
+                    src_node_idx=enc.temp_idx if enc else None,
+                    kind="CALLS",
+                    raw_target=right,
+                    receiver=left,
+                    receiver_type_hint="",
+                    line=mr.start_point[0] + 1,
+                ))
+
+    _extract_shader_lit_refs(text, nodes, raw_edges)
+    return pkg
+
+
+def _extract_python(src: bytes, text: str, root: Any, matches: list[Any], nodes: list[RawNode], imports: list[RawImport], raw_edges: list[RawEdge]) -> str:
+    all_caps: dict[str, list[Any]] = collections.defaultdict(list)
+    for _, cap_map in matches:
+        for cname, nlist in cap_map.items():
+            all_caps[cname].extend(nlist)
+
+    # Decorated definition start-line map (include decorators in span!)
+    dec_span_by_inner: dict[int, tuple[int, int]] = {}
+    for dn in all_caps["dec_def"]:
+        inner = dn.child_by_field_name("definition")
+        if inner:
+            dec_span_by_inner[inner.start_byte] = (dn.start_point[0] + 1, dn.start_byte)
+
+    # 1. Imports
+    for in_node in all_caps["imp"]:
+        line = in_node.start_point[0] + 1
+        if in_node.type == "import_statement":
+            for ch in in_node.children:
+                if ch.type == "dotted_name":
+                    nm = _node_text(src, ch)
+                    imports.append(RawImport(nm, nm.split(".")[-1], nm.split(".")[0], 0, 0, line))
+                elif ch.type == "aliased_import":
+                    nm_n = ch.child_by_field_name("name")
+                    al_n = ch.child_by_field_name("alias")
+                    nm = _node_text(src, nm_n) if nm_n else ""
+                    al = _node_text(src, al_n) if al_n else ""
+                    if nm:
+                        imports.append(RawImport(nm, nm.split(".")[-1], al, 0, 0, line))
+        else:
+            mod_n = in_node.child_by_field_name("module_name")
+            mod_txt = _node_text(src, mod_n) if mod_n else ""
+            saw_wc = any(c.type == "wildcard_import" for c in in_node.children)
+            if saw_wc:
+                imports.append(RawImport(mod_txt, "*", "", 1, 0, line))
+            else:
+                for ch in in_node.children:
+                    if ch == mod_n:
+                        continue
+                    if ch.type == "dotted_name":
+                        nm = _node_text(src, ch)
+                        imports.append(RawImport(f"{mod_txt}.{nm}" if mod_txt else nm, nm, "", 0, 0, line))
+                    elif ch.type == "aliased_import":
+                        nm_n = ch.child_by_field_name("name")
+                        al_n = ch.child_by_field_name("alias")
+                        nm = _node_text(src, nm_n) if nm_n else ""
+                        al = _node_text(src, al_n) if al_n else ""
+                        if nm:
+                            imports.append(RawImport(f"{mod_txt}.{nm}" if mod_txt else nm, nm, al, 0, 0, line))
+
+    # 2. Classes
+    for cn in sorted(all_caps["type_def"], key=lambda n: n.start_byte):
+        nm_n = cn.child_by_field_name("name")
+        if not nm_n:
+            continue
+        name = _node_text(src, nm_n)
+        parent = _find_enclosing_node(nodes, cn.start_byte, container_only=True)
+        qual = f"{parent.qualname}.{name}" if parent else name
+        st_line, st_byte = dec_span_by_inner.get(cn.start_byte, (cn.start_point[0] + 1, cn.start_byte))
+        body_n = cn.child_by_field_name("body")
+        sig = _clean_ws(src[cn.start_byte:(body_n.start_byte if body_n else cn.end_byte)].decode("utf-8", errors="replace")).rstrip(":")
+        rn = RawNode(
+            temp_idx=len(nodes),
+            kind="class",
+            name=name,
+            qualname=qual,
+            parent_idx=parent.temp_idx if parent else None,
+            signature=sig,
+            return_type=name,
+            modifiers="",
+            start_line=st_line,
+            end_line=cn.end_point[0] + 1,
+            start_byte=st_byte,
+            end_byte=cn.end_byte,
+            body_sha1=_extract_body_sha1(src, st_byte, cn.end_byte),
+        )
+        nodes.append(rn)
+        sup_n = cn.child_by_field_name("superclasses")
+        if sup_n:
+            for ch in sup_n.children:
+                if ch.type in ("identifier", "attribute"):
+                    base = _normalize_type_name(_node_text(src, ch))
+                    if base and base not in ("object", "ABC", "Enum", "IntEnum", "Protocol"):
+                        raw_edges.append(RawEdge(rn.temp_idx, "INHERITS", base, "", "", ch.start_point[0] + 1))
+
+    # 3. Functions & Methods
+    for fn in sorted(all_caps["fn_def"], key=lambda n: n.start_byte):
+        nm_n = fn.child_by_field_name("name")
+        if not nm_n:
+            continue
+        name = _node_text(src, nm_n)
+        parent = _find_enclosing_node(nodes, fn.start_byte)
+        is_method = parent is not None and parent.kind == "class"
+        qual = f"{parent.qualname}.{name}" if parent else name
+        st_line, st_byte = dec_span_by_inner.get(fn.start_byte, (fn.start_point[0] + 1, fn.start_byte))
+        ret_n = fn.child_by_field_name("return_type")
+        ret_type = _normalize_type_name(_node_text(src, ret_n)) if ret_n else ""
+        body_n = fn.child_by_field_name("body")
+        sig = _clean_ws(src[fn.start_byte:(body_n.start_byte if body_n else fn.end_byte)].decode("utf-8", errors="replace")).rstrip(":")
+        rn = RawNode(
+            temp_idx=len(nodes),
+            kind="method" if is_method else "function",
+            name=name,
+            qualname=qual,
+            parent_idx=parent.temp_idx if parent else None,
+            signature=sig,
+            return_type=ret_type,
+            modifiers="",
+            start_line=st_line,
+            end_line=fn.end_point[0] + 1,
+            start_byte=st_byte,
+            end_byte=fn.end_byte,
+            body_sha1=_extract_body_sha1(src, st_byte, fn.end_byte),
+        )
+        nodes.append(rn)
+
+    # 4. Assignments: Top-level UPPER_CASE constants + self.<attr> fields + WRITES_FIELD / RESETS_FIELD + local type inference
+    local_types: dict[int, dict[str, str]] = {}
+    class_field_types: dict[int, dict[str, str]] = {}
+    class_field_nodes: dict[int, set[str]] = collections.defaultdict(set)
+    local_var_names: dict[int, set[str]] = collections.defaultdict(set)
+
+    for pn in all_caps["param_var"]:
+        enc = _find_enclosing_node(nodes, pn.start_byte)
+        if not enc:
+            continue
+        txt = _node_text(src, pn)
+        m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*:\s*([^=]+)", txt)
+        if m:
+            vnm = m.group(1)
+            tnm = _normalize_type_name(m.group(2))
+            local_var_names[enc.temp_idx].add(vnm)
+            if tnm:
+                local_types.setdefault(enc.temp_idx, {})[vnm] = tnm
+
+    for an in all_caps["assign"]:
+        left = an.child_by_field_name("left")
+        right = an.child_by_field_name("right")
+        typ = an.child_by_field_name("type")
+        if not left:
+            continue
+        ltxt = _node_text(src, left).strip()
+        rhs_txt = _clean_ws(_node_text(src, right), 120) if right else ""
+        is_aug = an.type == "augmented_assignment"
+        op_txt = "+=" if is_aug else "="
+        enc = _find_enclosing_node(nodes, an.start_byte)
+
+        # Infer RHS type from annotation or ClassName(...) constructor call
+        inferred = _normalize_type_name(_node_text(src, typ)) if typ else ""
+        if not inferred and right and right.type == "call":
+            rfn = right.child_by_field_name("function")
+            if rfn:
+                rftxt = _node_text(src, rfn).strip()
+                last_seg = rftxt.split(".")[-1]
+                if last_seg and last_seg[0].isupper() and last_seg not in EXTERNAL_COMMON_TYPES:
+                    inferred = last_seg
+
+        # Top-level UPPER_CASE constant
+        if enc is None and not is_aug and left.type == "identifier" and _PY_UPPER_CONST_RE.match(ltxt):
+            nodes.append(RawNode(
+                temp_idx=len(nodes),
+                kind="constant",
+                name=ltxt,
+                qualname=ltxt,
+                parent_idx=None,
+                signature=_clean_ws(_node_text(src, an), 120),
+                return_type=inferred,
+                modifiers="",
+                start_line=an.start_point[0] + 1,
+                end_line=an.end_point[0] + 1,
+                start_byte=an.start_byte,
+                end_byte=an.end_byte,
+                body_sha1=_extract_body_sha1(src, an.start_byte, an.end_byte),
+            ))
+        elif enc is not None:
+            if enc.kind == "class" and not is_aug and left.type == "identifier":
+                # Class-body attribute declaration
+                if ltxt not in class_field_nodes[enc.temp_idx]:
+                    class_field_nodes[enc.temp_idx].add(ltxt)
+                    if inferred:
+                        class_field_types.setdefault(enc.temp_idx, {})[ltxt] = inferred
+                    nodes.append(RawNode(
+                        temp_idx=len(nodes),
+                        kind="field",
+                        name=ltxt,
+                        qualname=f"{enc.qualname}.{ltxt}",
+                        parent_idx=enc.temp_idx,
+                        signature=_clean_ws(_node_text(src, an), 120),
+                        return_type=inferred,
+                        modifiers="",
+                        start_line=an.start_point[0] + 1,
+                        end_line=an.end_point[0] + 1,
+                        start_byte=an.start_byte,
+                        end_byte=an.end_byte,
+                        body_sha1=_extract_body_sha1(src, an.start_byte, an.end_byte),
+                    ))
+            elif (ltxt.startswith("self.") or ltxt.startswith("cls.")) and ltxt.count(".") == 1:
+                recv_kw, attr = ltxt.split(".", 1)
+                cls_node = nodes[enc.parent_idx] if (enc.parent_idx is not None and nodes[enc.parent_idx].kind == "class") else None
+                if cls_node:
+                    if inferred and attr not in class_field_types.get(cls_node.temp_idx, {}):
+                        class_field_types.setdefault(cls_node.temp_idx, {})[attr] = inferred
+                    if attr not in class_field_nodes[cls_node.temp_idx]:
+                        class_field_nodes[cls_node.temp_idx].add(attr)
+                        nodes.append(RawNode(
+                            temp_idx=len(nodes),
+                            kind="field",
+                            name=attr,
+                            qualname=f"{cls_node.qualname}.{attr}",
+                            parent_idx=cls_node.temp_idx,
+                            signature=_clean_ws(_node_text(src, an), 120),
+                            return_type=inferred,
+                            modifiers="",
+                            start_line=an.start_point[0] + 1,
+                            end_line=an.end_point[0] + 1,
+                            start_byte=an.start_byte,
+                            end_byte=an.end_byte,
+                            body_sha1=_extract_body_sha1(src, an.start_byte, an.end_byte),
+                        ))
+                if right is not None:
+                    ekind = "RESETS_FIELD" if _is_reset_rhs(rhs_txt, op_txt) else "WRITES_FIELD"
+                    raw_edges.append(RawEdge(
+                        src_node_idx=enc.temp_idx,
+                        kind=ekind,
+                        raw_target=attr,
+                        receiver=recv_kw,
+                        receiver_type_hint="",
+                        line=an.start_point[0] + 1,
+                        meta={"rhs_preview": rhs_txt, "lhs": ltxt},
+                    ))
+            elif left.type == "attribute" and right is not None:
+                obj_n = left.child_by_field_name("object")
+                attr_n = left.child_by_field_name("attribute")
+                if obj_n and attr_n:
+                    r_txt = _clean_ws(_node_text(src, obj_n), 80)
+                    a_txt = _node_text(src, attr_n).strip()
+                    if r_txt and a_txt and "." not in r_txt and "(" not in r_txt and r_txt not in EXTERNAL_COMMON_RECEIVERS:
+                        hint = local_types.get(enc.temp_idx, {}).get(r_txt, "")
+                        ekind = "RESETS_FIELD" if _is_reset_rhs(rhs_txt, op_txt) else "WRITES_FIELD"
+                        raw_edges.append(RawEdge(
+                            src_node_idx=enc.temp_idx,
+                            kind=ekind,
+                            raw_target=a_txt,
+                            receiver=r_txt,
+                            receiver_type_hint=hint,
+                            line=an.start_point[0] + 1,
+                            meta={"rhs_preview": rhs_txt, "lhs": ltxt},
+                        ))
+            elif left.type == "identifier" and not is_aug:
+                local_var_names[enc.temp_idx].add(ltxt)
+                if inferred:
+                    local_types.setdefault(enc.temp_idx, {})[ltxt] = inferred
+
+    # 5. Calls + Callback argument references
+    for cn in all_caps["call"]:
+        fn_n = cn.child_by_field_name("function")
+        if not fn_n:
+            continue
+        enc = _find_enclosing_node(nodes, cn.start_byte)
+        enc_idx = enc.temp_idx if enc else None
+        cls_idx = enc.parent_idx if (enc and enc.kind == "method") else None
+        ftxt = _clean_ws(_node_text(src, fn_n), 140)
+        if fn_n.type == "attribute":
+            attr_n = fn_n.child_by_field_name("attribute")
+            obj_n = fn_n.child_by_field_name("object")
+            callee = _node_text(src, attr_n) if attr_n else ftxt.split(".")[-1]
+            recv = _clean_ws(_node_text(src, obj_n), 120) if obj_n else ""
+        elif fn_n.type == "identifier":
+            callee = ftxt
+            recv = ""
+        else:
+            continue
+        if recv and (callee in _COLLECTION_RESET_METHODS or callee in _COLLECTION_MUTATE_METHODS):
+            _extract_collection_field_mutation(
+                callee, recv, enc_idx, cls_idx,
+                class_field_nodes.get(cls_idx, set()) if cls_idx is not None else set(),
+                local_var_names.get(enc_idx, set()) if enc_idx is not None else set(),
+                local_types.get(enc_idx, {}) if enc_idx is not None else {},
+                class_field_types.get(cls_idx, {}) if cls_idx is not None else {},
+                cn.start_point[0] + 1, raw_edges,
+            )
+        hint = ""
+        if recv:
+            if recv.startswith("self.") and recv.count(".") == 1 and cls_idx is not None:
+                fld = recv.split(".", 1)[1]
+                hint = class_field_types.get(cls_idx, {}).get(fld, "")
+            elif "." not in recv and "(" not in recv and recv not in ("self", "cls", "super"):
+                if enc_idx is not None:
+                    hint = local_types.get(enc_idx, {}).get(recv, "")
+        raw_edges.append(RawEdge(
+            src_node_idx=enc_idx,
+            kind="CALLS",
+            raw_target=callee,
+            receiver=recv,
+            receiver_type_hint=hint,
+            line=cn.start_point[0] + 1,
+        ))
+
+        # Callback arguments (e.g., executor.submit(worker_fn), register(handler))
+        args_n = cn.child_by_field_name("arguments")
+        if args_n:
+            lvars = local_var_names.get(enc_idx, set()) if enc_idx is not None else set()
+            for arg in args_n.children:
+                if arg.type == "identifier":
+                    anm = _node_text(src, arg)
+                    if len(anm) >= 3 and anm not in lvars and anm not in EXTERNAL_BUILTIN_FUNCS and anm not in EXTERNAL_COMMON_RECEIVERS and anm not in ("self", "cls", "True", "False", "None"):
+                        raw_edges.append(RawEdge(
+                            src_node_idx=enc_idx,
+                            kind="CALLS",
+                            raw_target=anm,
+                            receiver="",
+                            receiver_type_hint="",
+                            line=arg.start_point[0] + 1,
+                            meta={"ref_kind": "callback"},
+                        ))
+                elif arg.type == "keyword_argument":
+                    val_n = arg.child_by_field_name("value")
+                    if val_n and val_n.type == "identifier":
+                        anm = _node_text(src, val_n)
+                        if len(anm) >= 3 and anm not in lvars and anm not in EXTERNAL_BUILTIN_FUNCS and anm not in EXTERNAL_COMMON_RECEIVERS and anm not in ("self", "cls", "True", "False", "None"):
+                            raw_edges.append(RawEdge(
+                                src_node_idx=enc_idx,
+                                kind="CALLS",
+                                raw_target=anm,
+                                receiver="",
+                                receiver_type_hint="",
+                                line=val_n.start_point[0] + 1,
+                                meta={"ref_kind": "callback"},
+                            ))
+
+    # 6. Dispatch-table dict values (e.g. HANDLERS = {"k": fn, "k2": self.method})
+    for dn in all_caps["dict_lit"]:
+        enc = _find_enclosing_node(nodes, dn.start_byte)
+        enc_idx = enc.temp_idx if enc else None
+        lvars = local_var_names.get(enc_idx, set()) if enc_idx is not None else set()
+        for ch in dn.children:
+            if ch.type == "pair":
+                val = ch.child_by_field_name("value")
+                if not val:
+                    continue
+                if val.type == "identifier":
+                    vnm = _node_text(src, val)
+                    if len(vnm) >= 3 and vnm not in lvars and vnm not in EXTERNAL_BUILTIN_FUNCS and vnm not in EXTERNAL_COMMON_RECEIVERS and vnm not in ("True", "False", "None", "self", "cls"):
+                        raw_edges.append(RawEdge(
+                            src_node_idx=enc_idx,
+                            kind="CALLS",
+                            raw_target=vnm,
+                            receiver="",
+                            receiver_type_hint="",
+                            line=val.start_point[0] + 1,
+                            meta={"ref_kind": "dispatch"},
+                        ))
+                elif val.type == "attribute":
+                    an = val.child_by_field_name("attribute")
+                    on = val.child_by_field_name("object")
+                    if an and on:
+                        raw_edges.append(RawEdge(
+                            src_node_idx=enc_idx,
+                            kind="CALLS",
+                            raw_target=_node_text(src, an),
+                            receiver=_clean_ws(_node_text(src, on), 80),
+                            receiver_type_hint="",
+                            line=val.start_point[0] + 1,
+                            meta={"ref_kind": "dispatch"},
+                        ))
+
+    _extract_shader_lit_refs(text, nodes, raw_edges)
+    return ""
+
+
+def _cpp_extract_func_name(src: bytes, decl_node: Any) -> tuple[str, str]:
+    """Return (simple_name, full_qualname) from a C/C++ declarator tree."""
+    cur = decl_node
+    for _ in range(12):
+        if cur is None:
+            return "", ""
+        if cur.type in ("identifier", "field_identifier", "destructor_name", "operator_name"):
+            nm = _node_text(src, cur).strip()
+            return nm, nm
+        if cur.type == "qualified_identifier":
+            full = _clean_ws(_node_text(src, cur), 140)
+            simple = full.split("::")[-1].strip()
+            return simple, full
+        nxt = cur.child_by_field_name("declarator")
+        if nxt is not None:
+            cur = nxt
+            continue
+        # Handle template_function / reference_declarator / pointer_declarator
+        found = None
+        for ch in cur.children:
+            if ch.type in ("function_declarator", "pointer_declarator", "reference_declarator", "qualified_identifier", "identifier", "field_identifier", "destructor_name", "operator_name"):
+                found = ch
+                break
+        if found is None:
+            return "", ""
+        cur = found
+    return "", ""
+
+
+def _has_func_declarator(node: Any) -> bool:
+    stack = [node]
+    steps = 0
+    while stack and steps < 25:
+        cur = stack.pop()
+        steps += 1
+        if cur.type == "function_declarator":
+            return True
+        for ch in cur.children:
+            if ch.type in ("function_declarator", "pointer_declarator", "reference_declarator", "init_declarator", "attributed_declarator"):
+                stack.append(ch)
+    return False
+
+
+def _extract_c_cpp(src: bytes, text: str, lang: str, root: Any, matches: list[Any], nodes: list[RawNode], imports: list[RawImport], raw_edges: list[RawEdge]) -> str:
+    all_caps: dict[str, list[Any]] = collections.defaultdict(list)
+    for _, cap_map in matches:
+        for cname, nlist in cap_map.items():
+            all_caps[cname].extend(nlist)
+
+    local_types: dict[int, dict[str, str]] = {}
+    local_var_names: dict[int, set[str]] = collections.defaultdict(set)
+    class_field_types: dict[int, dict[str, str]] = {}
+    class_field_names: dict[int, set[str]] = collections.defaultdict(set)
+    class_field_names_by_cls: dict[str, set[str]] = collections.defaultdict(set)
+
+    # 1. #include
+    for inc in all_caps["imp"]:
+        pn = inc.child_by_field_name("path")
+        if pn:
+            raw_p = _node_text(src, pn).strip().strip('"<>')
+            if raw_p:
+                imports.append(RawImport(raw_p, os.path.basename(raw_p), "", 0, 0, inc.start_point[0] + 1))
+
+    # 2. Function-like #define macros
+    for md in all_caps["macro_def"]:
+        nm_n = md.child_by_field_name("name")
+        if not nm_n:
+            continue
+        nm = _node_text(src, nm_n)
+        nodes.append(RawNode(
+            temp_idx=len(nodes),
+            kind="macro",
+            name=nm,
+            qualname=nm,
+            parent_idx=None,
+            signature=_clean_ws(_node_text(src, md), 140),
+            return_type="",
+            modifiers="#define",
+            start_line=md.start_point[0] + 1,
+            end_line=md.end_point[0] + 1,
+            start_byte=md.start_byte,
+            end_byte=md.end_byte,
+            body_sha1=_extract_body_sha1(src, md.start_byte, md.end_byte),
+        ))
+
+    # 3. Namespaces & Types (only definitions with body, skip forward decls)
+    containers = sorted(all_caps["ns_def"] + all_caps["type_def"], key=lambda n: n.start_byte)
+    for tn in containers:
+        body_n = tn.child_by_field_name("body")
+        if body_n is None:
+            continue
+        nm_n = tn.child_by_field_name("name")
+        if not nm_n:
+            continue
+        name = _node_text(src, nm_n).strip()
+        if not name:
+            continue
+        parent = _find_enclosing_node(nodes, tn.start_byte, container_only=True)
+        qual = f"{parent.qualname}::{name}" if parent else name
+        kind_map = {
+            "namespace_definition": "namespace",
+            "class_specifier": "class",
+            "struct_specifier": "struct",
+            "union_specifier": "struct",
+            "enum_specifier": "enum",
+        }
+        kind = kind_map.get(tn.type, "struct")
+        sig = _clean_ws(src[tn.start_byte:body_n.start_byte].decode("utf-8", errors="replace"))
+        rn = RawNode(
+            temp_idx=len(nodes),
+            kind=kind,
+            name=name,
+            qualname=qual,
+            parent_idx=parent.temp_idx if parent else None,
+            signature=sig,
+            return_type=name,
+            modifiers="",
+            start_line=tn.start_point[0] + 1,
+            end_line=tn.end_point[0] + 1,
+            start_byte=tn.start_byte,
+            end_byte=tn.end_byte,
+            body_sha1=_extract_body_sha1(src, tn.start_byte, tn.end_byte),
+        )
+        nodes.append(rn)
+
+        # Base classes (C++ inheritance)
+        for ch in tn.children:
+            if ch.type == "base_class_clause":
+                btxt = _node_text(src, ch).lstrip(":").strip()
+                for part in re.split(r",(?![^<>]*>)", btxt):
+                    bnm = _normalize_type_name(re.sub(r"\b(public|private|protected|virtual)\b", "", part))
+                    if bnm:
+                        raw_edges.append(RawEdge(rn.temp_idx, "INHERITS", bnm, "", "", ch.start_point[0] + 1))
+
+    # 4. Function definitions
+    for fn in sorted(all_caps["fn_def"], key=lambda n: n.start_byte):
+        decl = fn.child_by_field_name("declarator")
+        if not decl:
+            continue
+        simple, full_q = _cpp_extract_func_name(src, decl)
+        if not simple:
+            continue
+        parent = _find_enclosing_node(nodes, fn.start_byte, container_only=True)
+        if "::" in full_q:
+            qual = f"{parent.qualname}::{full_q}" if (parent and not full_q.startswith(parent.qualname + "::")) else full_q
+        elif parent:
+            qual = f"{parent.qualname}::{simple}"
+        else:
+            qual = simple
+        type_n = fn.child_by_field_name("type")
+        ret_type = _normalize_type_name(_node_text(src, type_n)) if type_n else ""
+        body_n = fn.child_by_field_name("body")
+        sig = _clean_ws(src[fn.start_byte:(body_n.start_byte if body_n else fn.end_byte)].decode("utf-8", errors="replace"))
+        is_override = "override" in sig
+        is_virtual = "virtual" in sig
+        mods = " ".join(m for m, flag in (("virtual", is_virtual), ("override", is_override)) if flag)
+        kind = "method" if (parent and parent.kind in ("class", "struct")) or "::" in full_q else "function"
+        nodes.append(RawNode(
+            temp_idx=len(nodes),
+            kind=kind,
+            name=simple,
+            qualname=qual,
+            parent_idx=parent.temp_idx if parent else None,
+            signature=sig,
+            return_type=ret_type,
+            modifiers=mods,
+            start_line=fn.start_point[0] + 1,
+            end_line=fn.end_point[0] + 1,
+            start_byte=fn.start_byte,
+            end_byte=fn.end_byte,
+            body_sha1=_extract_body_sha1(src, fn.start_byte, fn.end_byte),
+            meta={"is_decl": False, "override": is_override, "virtual": is_virtual},
+        ))
+
+    # 5. Declarations: header function prototypes (is_decl=True) + local vars + class fields
+    for dn in all_caps["decl"] + all_caps["field_def"]:
+        type_n = dn.child_by_field_name("type")
+        tnm = _normalize_type_name(_node_text(src, type_n)) if type_n else ""
+        decl = dn.child_by_field_name("declarator")
+        if decl and _has_func_declarator(decl):
+            simple, full_q = _cpp_extract_func_name(src, decl)
+            if not simple:
+                continue
+            parent = _find_enclosing_node(nodes, dn.start_byte, container_only=True)
+            # Skip local function-like declarations inside function bodies (e.g. `Foo bar(x);` constructor init)
+            enc_any = _find_enclosing_node(nodes, dn.start_byte, container_only=False)
+            if enc_any and enc_any.kind in ("function", "method"):
+                continue
+            qual = f"{parent.qualname}::{full_q}" if (parent and "::" not in full_q) else full_q
+            sig = _clean_ws(_node_text(src, dn), 180)
+            is_override = "override" in sig
+            is_virtual = "virtual" in sig
+            mods = " ".join(m for m, flag in (("virtual", is_virtual), ("override", is_override)) if flag)
+            kind = "method" if (parent and parent.kind in ("class", "struct")) or "::" in full_q else "function"
+            nodes.append(RawNode(
+                temp_idx=len(nodes),
+                kind=kind,
+                name=simple,
+                qualname=qual,
+                parent_idx=parent.temp_idx if parent else None,
+                signature=sig,
+                return_type=tnm,
+                modifiers=mods,
+                start_line=dn.start_point[0] + 1,
+                end_line=dn.end_point[0] + 1,
+                start_byte=dn.start_byte,
+                end_byte=dn.end_byte,
+                body_sha1=_extract_body_sha1(src, dn.start_byte, dn.end_byte),
+                meta={"is_decl": True, "override": is_override, "virtual": is_virtual},
+            ))
+        elif decl:
+            # Field or local variable type hint
+            vname, _ = _cpp_extract_func_name(src, decl)
+            if vname:
+                if dn.type == "field_declaration":
+                    parent = _find_enclosing_node(nodes, dn.start_byte, container_only=True)
+                    if parent:
+                        class_field_names[parent.temp_idx].add(vname)
+                        class_field_names_by_cls[parent.name].add(vname)
+                        if tnm:
+                            class_field_types.setdefault(parent.temp_idx, {})[vname] = tnm
+                        nodes.append(RawNode(
+                            temp_idx=len(nodes),
+                            kind="field",
+                            name=vname,
+                            qualname=f"{parent.qualname}::{vname}",
+                            parent_idx=parent.temp_idx,
+                            signature=_clean_ws(_node_text(src, dn), 120),
+                            return_type=tnm,
+                            modifiers="",
+                            start_line=dn.start_point[0] + 1,
+                            end_line=dn.end_point[0] + 1,
+                            start_byte=dn.start_byte,
+                            end_byte=dn.end_byte,
+                            body_sha1=_extract_body_sha1(src, dn.start_byte, dn.end_byte),
+                        ))
+                else:
+                    enc = _find_enclosing_node(nodes, dn.start_byte)
+                    if enc and enc.kind in ("function", "method"):
+                        local_var_names[enc.temp_idx].add(vname)
+                        if tnm:
+                            local_types.setdefault(enc.temp_idx, {})[vname] = tnm
+
+    for pn in all_caps["param_var"]:
+        enc = _find_enclosing_node(nodes, pn.start_byte)
+        if not enc or enc.kind not in ("function", "method"):
+            continue
+        type_n = pn.child_by_field_name("type")
+        decl = pn.child_by_field_name("declarator")
+        if decl:
+            vname, _ = _cpp_extract_func_name(src, decl)
+            if vname:
+                local_var_names[enc.temp_idx].add(vname)
+                if type_n:
+                    tnm = _normalize_type_name(_node_text(src, type_n))
+                    if tnm:
+                        local_types.setdefault(enc.temp_idx, {})[vname] = tnm
+
+    # 5b. Field Writes & Resets (WRITES_FIELD / RESETS_FIELD)
+    for an in all_caps["assign"]:
+        left = an.child_by_field_name("left")
+        right = an.child_by_field_name("right")
+        op_n = an.child_by_field_name("operator")
+        if not left:
+            continue
+        enc = _find_enclosing_node(nodes, an.start_byte)
+        if enc is None:
+            continue
+        enc_idx = enc.temp_idx
+        cls_idx = enc.parent_idx if enc.kind == "method" else None
+        cls_nm = nodes[cls_idx].name if cls_idx is not None else (enc.qualname.rsplit("::", 1)[0].split("::")[-1] if "::" in enc.qualname else "")
+        op_txt = _node_text(src, op_n).strip() if op_n else "="
+        lhs_txt = _clean_ws(_node_text(src, left), 120)
+        rhs_txt = _clean_ws(_node_text(src, right), 120) if right else ""
+        fname = ""
+        recv = ""
+        hint = ""
+        if left.type == "field_expression":
+            arg_n = left.child_by_field_name("argument")
+            fld_n = left.child_by_field_name("field")
+            if arg_n and fld_n:
+                recv = _clean_ws(_node_text(src, arg_n), 100)
+                fname = _node_text(src, fld_n).strip()
+                base = re.split(r"(?:->|\.|::)", recv)[0].strip("*&() ")
+                if base == "this" and ("->" in recv or "." in recv) and cls_idx is not None:
+                    sub = re.split(r"(?:->|\.)", recv, maxsplit=1)[1]
+                    if "->" not in sub and "." not in sub:
+                        hint = class_field_types.get(cls_idx, {}).get(sub, "")
+                elif base not in ("this",) and "->" not in recv and "." not in recv and "::" not in recv:
+                    hint = local_types.get(enc_idx, {}).get(base, "")
+                    if not hint and cls_idx is not None:
+                        hint = class_field_types.get(cls_idx, {}).get(base, "")
+        elif left.type == "qualified_identifier":
+            parts_q = lhs_txt.rsplit("::", 1)
+            if len(parts_q) == 2:
+                recv, fname = parts_q[0].strip(), parts_q[1].strip()
+        elif left.type == "identifier":
+            cand = _node_text(src, left).strip()
+            known_flds = class_field_names.get(cls_idx, set()) if cls_idx is not None else class_field_names_by_cls.get(cls_nm, set())
+            if cand in known_flds and cand not in local_var_names.get(enc_idx, set()):
+                fname = cand
+                recv = "this"
+                if cls_nm and cls_idx is None:
+                    hint = cls_nm
+        if fname:
+            ekind = "RESETS_FIELD" if _is_reset_rhs(rhs_txt, op_txt) else "WRITES_FIELD"
+            raw_edges.append(RawEdge(
+                src_node_idx=enc_idx,
+                kind=ekind,
+                raw_target=fname,
+                receiver=recv,
+                receiver_type_hint=hint,
+                line=an.start_point[0] + 1,
+                meta={"rhs_preview": rhs_txt, "lhs": lhs_txt},
+            ))
+
+    # 6. Calls
+    for cn in all_caps["call"]:
+        fn_n = cn.child_by_field_name("function")
+        if not fn_n:
+            continue
+        enc = _find_enclosing_node(nodes, cn.start_byte)
+        enc_idx = enc.temp_idx if enc else None
+        cls_idx = enc.parent_idx if (enc and enc.kind == "method") else None
+        ftxt = _clean_ws(_node_text(src, fn_n), 140)
+        recv = ""
+        callee = ""
+        if fn_n.type == "field_expression":
+            arg_n = fn_n.child_by_field_name("argument")
+            fld_n = fn_n.child_by_field_name("field")
+            recv = _clean_ws(_node_text(src, arg_n), 100) if arg_n else ""
+            callee = _node_text(src, fld_n) if fld_n else ""
+        elif fn_n.type == "qualified_identifier":
+            parts = ftxt.rsplit("::", 1)
+            recv = parts[0].strip() if len(parts) == 2 else ""
+            callee = parts[-1].strip()
+        elif fn_n.type == "identifier":
+            callee = ftxt
+        else:
+            continue
+        if not callee:
+            continue
+        if recv and (callee in _COLLECTION_RESET_METHODS or callee in _COLLECTION_MUTATE_METHODS):
+            cls_nm = nodes[cls_idx].name if cls_idx is not None else (enc.qualname.rsplit("::", 1)[0].split("::")[-1] if (enc and "::" in enc.qualname) else "")
+            known_flds = class_field_names.get(cls_idx, set()) if cls_idx is not None else class_field_names_by_cls.get(cls_nm, set())
+            _extract_collection_field_mutation(
+                callee, recv, enc_idx, cls_idx,
+                known_flds,
+                local_var_names.get(enc_idx, set()) if enc_idx is not None else set(),
+                local_types.get(enc_idx, {}) if enc_idx is not None else {},
+                class_field_types.get(cls_idx, {}) if cls_idx is not None else {},
+                cn.start_point[0] + 1, raw_edges,
+            )
+        hint = ""
+        if recv:
+            base = re.split(r"(?:->|\.|::)", recv)[0].strip("*&() ")
+            if base == "this" and ("->" in recv or "." in recv):
+                sub = re.split(r"(?:->|\.)", recv, maxsplit=1)[1]
+                if cls_idx is not None and "->" not in sub and "." not in sub:
+                    hint = class_field_types.get(cls_idx, {}).get(sub, "")
+            elif base not in ("this",) and "->" not in recv and "." not in recv and "::" not in recv:
+                if enc_idx is not None:
+                    hint = local_types.get(enc_idx, {}).get(base, "")
+                if not hint and cls_idx is not None:
+                    hint = class_field_types.get(cls_idx, {}).get(base, "")
+        raw_edges.append(RawEdge(
+            src_node_idx=enc_idx,
+            kind="CALLS",
+            raw_target=callee,
+            receiver=recv,
+            receiver_type_hint=hint,
+            line=cn.start_point[0] + 1,
+        ))
+
+    _extract_shader_lit_refs(text, nodes, raw_edges)
+    return ""
+
+
+def _glsl_count_params(src: bytes, decl_node: Any) -> int:
+    """Count parameter arity of a GLSL function declarator (handles `void` single param -> 0)."""
+    cur = decl_node
+    plist = None
+    stack = [cur]
+    steps = 0
+    while stack and steps < 20:
+        n = stack.pop()
+        steps += 1
+        if n is None:
+            continue
+        if n.type == "parameter_list":
+            plist = n
+            break
+        if n.type == "function_declarator":
+            p = n.child_by_field_name("parameters")
+            if p is not None:
+                plist = p
+                break
+        for ch in n.children:
+            if ch.type in ("function_declarator", "parameter_list", "pointer_declarator"):
+                stack.append(ch)
+    if plist is None:
+        return 0
+    params = [ch for ch in plist.children if ch.type == "parameter_declaration"]
+    if len(params) == 1 and _node_text(src, params[0]).strip() == "void":
+        return 0
+    return len(params)
+
+
+def _glsl_count_args(call_node: Any) -> int:
+    """Count argument arity of a GLSL call_expression."""
+    args = call_node.child_by_field_name("arguments")
+    if args is None:
+        for ch in call_node.children:
+            if ch.type == "argument_list":
+                args = ch
+                break
+    if args is None:
+        return 0
+    return sum(1 for ch in args.children if ch.is_named and ch.type != "comment")
+
+
+def _extract_glsl(src: bytes, text: str, root: Any, matches: list[Any], nodes: list[RawNode], imports: list[RawImport], raw_edges: list[RawEdge]) -> str:
+    all_caps: dict[str, list[Any]] = collections.defaultdict(list)
+    for _, cap_map in matches:
+        for cname, nlist in cap_map.items():
+            all_caps[cname].extend(nlist)
+
+    # 1. Comment-stripped #include / #moj_import (prevents commented //#include & blank-line dupes!)
+    stripped_text = _strip_c_comments_preserve_lines(text)
+    stripped_lines = stripped_text.splitlines()
+    seen_inc_lines: set[tuple[str, int]] = set()
+    for m in _GLSL_INCLUDE_RE.finditer(stripped_text):
+        delim = m.group(1)
+        raw_p = m.group(2).strip()
+        if not raw_p:
+            continue
+        delim_kind = "angle" if delim == "<" else "quote"
+        ln = stripped_text.count("\n", 0, m.start()) + 1
+        if (raw_p, ln) not in seen_inc_lines:
+            seen_inc_lines.add((raw_p, ln))
+            imports.append(RawImport(raw_p, os.path.basename(raw_p), delim_kind, 0, 0, ln))
+    for inc in all_caps["imp"]:
+        ln = inc.start_point[0] + 1
+        # Verify the include directive is active (not inside a comment) on the comment-stripped line
+        if 1 <= ln <= len(stripped_lines) and "#" not in stripped_lines[ln - 1]:
+            continue
+        pn = inc.child_by_field_name("path")
+        pn_txt = _node_text(src, pn).strip() if pn else ""
+        delim_kind = "angle" if pn_txt.startswith("<") else ("quote" if pn_txt.startswith('"') else "")
+        raw_p = pn_txt.strip('"<>').strip() if pn_txt else ""
+        if not raw_p or not delim_kind:
+            m = _GLSL_INCLUDE_RE.search(_strip_c_comments_preserve_lines(_node_text(src, inc)))
+            if m:
+                if not delim_kind:
+                    delim_kind = "angle" if m.group(1) == "<" else "quote"
+                if not raw_p:
+                    raw_p = m.group(2).strip()
+        if raw_p and (raw_p, ln) not in seen_inc_lines:
+            seen_inc_lines.add((raw_p, ln))
+            imports.append(RawImport(raw_p, os.path.basename(raw_p), delim_kind or "quote", 0, 0, ln))
+
+    # 2. Function-like macros
+    for md in all_caps["macro_def"]:
+        nm_n = md.child_by_field_name("name")
+        if not nm_n:
+            continue
+        nm = _node_text(src, nm_n)
+        nodes.append(RawNode(
+            temp_idx=len(nodes),
+            kind="macro",
+            name=nm,
+            qualname=nm,
+            parent_idx=None,
+            signature=_clean_ws(_node_text(src, md), 140),
+            return_type="",
+            modifiers="#define",
+            start_line=md.start_point[0] + 1,
+            end_line=md.end_point[0] + 1,
+            start_byte=md.start_byte,
+            end_byte=md.end_byte,
+            body_sha1=_extract_body_sha1(src, md.start_byte, md.end_byte),
+        ))
+
+    # 3. Structs
+    for sn in all_caps["type_def"]:
+        nm_n = sn.child_by_field_name("name")
+        if not nm_n:
+            continue
+        nm = _node_text(src, nm_n)
+        nodes.append(RawNode(
+            temp_idx=len(nodes),
+            kind="struct",
+            name=nm,
+            qualname=nm,
+            parent_idx=None,
+            signature=f"struct {nm}",
+            return_type=nm,
+            modifiers="",
+            start_line=sn.start_point[0] + 1,
+            end_line=sn.end_point[0] + 1,
+            start_byte=sn.start_byte,
+            end_byte=sn.end_byte,
+            body_sha1=_extract_body_sha1(src, sn.start_byte, sn.end_byte),
+        ))
+
+    # 4. Layout / Uniform / Buffer / Sampler / IO declarations -> SHADER_BINDS!
+    for dn in all_caps["decl"]:
+        if dn.parent and dn.parent.type != "translation_unit":
+            continue
+        dtxt = _node_text(src, dn)
+        lm = _GLSL_LAYOUT_RE.search(dtxt)
+        layout_args = lm.group(1) if lm else ""
+        bm = _GLSL_BINDING_RE.search(layout_args)
+        sm = _GLSL_SET_RE.search(layout_args)
+        locm = _GLSL_LOC_RE.search(layout_args)
+        binding = int(bm.group(1)) if bm else None
+        dset = int(sm.group(1)) if sm else (0 if binding is not None else None)
+        loc = int(locm.group(1)) if locm else None
+
+        blk = _GLSL_BLOCK_RE.search(dtxt)
+        if blk:
+            bkind = "shader_ubo" if blk.group(1) == "uniform" else "shader_buffer"
+            bname = blk.group(2)
+            meta_s: dict[str, Any] = {"role": "decl"}
+            if binding is not None:
+                meta_s["binding"] = binding
+                meta_s["set"] = dset
+            rn = RawNode(
+                temp_idx=len(nodes),
+                kind=bkind,
+                name=bname,
+                qualname=bname,
+                parent_idx=None,
+                signature=_clean_ws(dtxt.split("{", 1)[0], 140),
+                return_type=bname,
+                modifiers=f"layout({layout_args})" if layout_args else blk.group(1),
+                start_line=dn.start_point[0] + 1,
+                end_line=dn.end_point[0] + 1,
+                start_byte=dn.start_byte,
+                end_byte=dn.end_byte,
+                body_sha1=_extract_body_sha1(src, dn.start_byte, dn.end_byte),
+                meta=meta_s,
+            )
+            nodes.append(rn)
+            bind_tag = f"set={dset},binding={binding}:{bname}" if binding is not None else f"{blk.group(1)}:{bname}"
+            raw_edges.append(RawEdge(rn.temp_idx, "SHADER_BINDS", bind_tag, "", "", rn.start_line, meta=meta_s))
+            continue
+
+        um = _GLSL_UNIFORM_VAR_RE.search(dtxt)
+        if um:
+            utype, uname = um.group(1), um.group(2)
+            ukind = "shader_sampler" if ("sampler" in utype.lower() or "image" in utype.lower()) else "shader_uniform"
+            meta_u: dict[str, Any] = {"role": "decl", "glsl_type": utype}
+            if binding is not None:
+                meta_u["binding"] = binding
+                meta_u["set"] = dset
+            rn = RawNode(
+                temp_idx=len(nodes),
+                kind=ukind,
+                name=uname,
+                qualname=uname,
+                parent_idx=None,
+                signature=_clean_ws(dtxt, 140),
+                return_type=utype,
+                modifiers=f"layout({layout_args})" if layout_args else "uniform",
+                start_line=dn.start_point[0] + 1,
+                end_line=dn.end_point[0] + 1,
+                start_byte=dn.start_byte,
+                end_byte=dn.end_byte,
+                body_sha1=_extract_body_sha1(src, dn.start_byte, dn.end_byte),
+                meta=meta_u,
+            )
+            nodes.append(rn)
+            if binding is not None or ukind == "shader_sampler":
+                bind_tag = f"set={dset},binding={binding}:{uname}" if binding is not None else f"uniform:{uname}"
+                raw_edges.append(RawEdge(rn.temp_idx, "SHADER_BINDS", bind_tag, "", "", rn.start_line, meta=meta_u))
+            continue
+
+        if loc is not None:
+            iom = _GLSL_IO_RE.search(dtxt)
+            if iom:
+                direction, iotype, ioname = iom.group(1), iom.group(2), iom.group(3)
+                nodes.append(RawNode(
+                    temp_idx=len(nodes),
+                    kind="shader_io",
+                    name=ioname,
+                    qualname=ioname,
+                    parent_idx=None,
+                    signature=_clean_ws(dtxt, 140),
+                    return_type=iotype,
+                    modifiers=f"layout(location={loc}) {direction}",
+                    start_line=dn.start_point[0] + 1,
+                    end_line=dn.end_point[0] + 1,
+                    start_byte=dn.start_byte,
+                    end_byte=dn.end_byte,
+                    body_sha1=_extract_body_sha1(src, dn.start_byte, dn.end_byte),
+                    meta={"location": loc, "direction": direction},
+                ))
+
+    # 5. Functions (with parameter arity in meta_json for overload disambiguation!)
+    for fn in sorted(all_caps["fn_def"], key=lambda n: n.start_byte):
+        decl = fn.child_by_field_name("declarator")
+        if not decl:
+            continue
+        simple, _ = _cpp_extract_func_name(src, decl)
+        if not simple:
+            continue
+        arity = _glsl_count_params(src, decl)
+        type_n = fn.child_by_field_name("type")
+        ret_type = _normalize_type_name(_node_text(src, type_n)) if type_n else ""
+        body_n = fn.child_by_field_name("body")
+        sig = _clean_ws(src[fn.start_byte:(body_n.start_byte if body_n else fn.end_byte)].decode("utf-8", errors="replace"))
+        nodes.append(RawNode(
+            temp_idx=len(nodes),
+            kind="function",
+            name=simple,
+            qualname=simple,
+            parent_idx=None,
+            signature=sig,
+            return_type=ret_type,
+            modifiers="",
+            start_line=fn.start_point[0] + 1,
+            end_line=fn.end_point[0] + 1,
+            start_byte=fn.start_byte,
+            end_byte=fn.end_byte,
+            body_sha1=_extract_body_sha1(src, fn.start_byte, fn.end_byte),
+            meta={"arity": arity},
+        ))
+
+    # 6. Calls (with call-site arity in meta_json!)
+    for cn in all_caps["call"]:
+        fn_n = cn.child_by_field_name("function")
+        if not fn_n:
+            continue
+        callee = _clean_ws(_node_text(src, fn_n), 80)
+        if callee in EXTERNAL_BUILTIN_FUNCS or callee in EXTERNAL_COMMON_TYPES or "." in callee:
+            continue
+        enc = _find_enclosing_node(nodes, cn.start_byte)
+        call_arity = _glsl_count_args(cn)
+        raw_edges.append(RawEdge(
+            src_node_idx=enc.temp_idx if enc else None,
+            kind="CALLS",
+            raw_target=callee,
+            receiver="",
+            receiver_type_hint="",
+            line=cn.start_point[0] + 1,
+            meta={"arity": call_arity},
+        ))
+    return ""
+
+
+def _extract_ts_js(src: bytes, text: str, lang: str, root: Any, matches: list[Any], nodes: list[RawNode], imports: list[RawImport], raw_edges: list[RawEdge]) -> str:
+    all_caps: dict[str, list[Any]] = collections.defaultdict(list)
+    for _, cap_map in matches:
+        for cname, nlist in cap_map.items():
+            all_caps[cname].extend(nlist)
+
+    local_types: dict[int, dict[str, str]] = {}
+    local_var_names: dict[int, set[str]] = collections.defaultdict(set)
+    class_field_types: dict[int, dict[str, str]] = {}
+    class_field_names: dict[int, set[str]] = collections.defaultdict(set)
+    class_field_names_by_cls: dict[str, set[str]] = collections.defaultdict(set)
+
+    # 1. Imports
+    for in_node in all_caps["imp"]:
+        src_n = in_node.child_by_field_name("source")
+        raw_src = _node_text(src, src_n).strip().strip("'\"") if src_n else ""
+        if not raw_src:
+            continue
+        ln = in_node.start_point[0] + 1
+        itxt = _node_text(src, in_node)
+        al = ""
+        m_as = re.search(r"\*\s+as\s+([A-Za-z_$][A-Za-z0-9_$]*)", itxt)
+        if m_as:
+            al = m_as.group(1)
+        m_def = re.match(r"^import\s+([A-Za-z_$][A-Za-z0-9_$]*)\s+from", itxt.strip())
+        if m_def and not al:
+            al = m_def.group(1)
+        imports.append(RawImport(raw_src, os.path.basename(raw_src), al, 1 if "*" in itxt else 0, 0, ln))
+
+    # 2. Types
+    for tn in sorted(all_caps["type_def"], key=lambda n: n.start_byte):
+        nm_n = tn.child_by_field_name("name")
+        if not nm_n:
+            continue
+        name = _node_text(src, nm_n)
+        parent = _find_enclosing_node(nodes, tn.start_byte, container_only=True)
+        qual = f"{parent.qualname}.{name}" if parent else name
+        kind_map = {
+            "class_declaration": "class",
+            "abstract_class_declaration": "class",
+            "interface_declaration": "interface",
+            "type_alias_declaration": "type",
+            "enum_declaration": "enum",
+        }
+        kind = kind_map.get(tn.type, "class")
+        body_n = tn.child_by_field_name("body")
+        sig = _clean_ws(src[tn.start_byte:(body_n.start_byte if body_n else tn.end_byte)].decode("utf-8", errors="replace"))
+        rn = RawNode(
+            temp_idx=len(nodes),
+            kind=kind,
+            name=name,
+            qualname=qual,
+            parent_idx=parent.temp_idx if parent else None,
+            signature=sig,
+            return_type=name,
+            modifiers="",
+            start_line=tn.start_point[0] + 1,
+            end_line=tn.end_point[0] + 1,
+            start_byte=tn.start_byte,
+            end_byte=tn.end_byte,
+            body_sha1=_extract_body_sha1(src, tn.start_byte, tn.end_byte),
+        )
+        nodes.append(rn)
+        for ch in tn.children:
+            if ch.type == "class_heritage":
+                htxt = _node_text(src, ch)
+                me = re.search(r"\bextends\s+([A-Za-z0-9_.$]+)", htxt)
+                if me:
+                    raw_edges.append(RawEdge(rn.temp_idx, "INHERITS", _normalize_type_name(me.group(1)), "", "", ch.start_point[0] + 1))
+                mi = re.search(r"\bimplements\s+([^{]+)", htxt)
+                if mi:
+                    for part in mi.group(1).split(","):
+                        inm = _normalize_type_name(part)
+                        if inm:
+                            raw_edges.append(RawEdge(rn.temp_idx, "IMPLEMENTS", inm, "", "", ch.start_point[0] + 1))
+
+    # 3. Functions, Methods & Arrow functions in variable_declarator
+    for fn in sorted(all_caps["fn_def"], key=lambda n: n.start_byte):
+        nm_n = fn.child_by_field_name("name")
+        if not nm_n:
+            continue
+        name = _node_text(src, nm_n)
+        parent = _find_enclosing_node(nodes, fn.start_byte, container_only=True)
+        qual = f"{parent.qualname}.{name}" if parent else name
+        ret_n = fn.child_by_field_name("return_type")
+        ret_type = _normalize_type_name(_node_text(src, ret_n).lstrip(":")) if ret_n else ""
+        body_n = fn.child_by_field_name("body")
+        sig = _clean_ws(src[fn.start_byte:(body_n.start_byte if body_n else fn.end_byte)].decode("utf-8", errors="replace"))
+        nodes.append(RawNode(
+            temp_idx=len(nodes),
+            kind="method" if fn.type == "method_definition" else "function",
+            name=name,
+            qualname=qual,
+            parent_idx=parent.temp_idx if parent else None,
+            signature=sig,
+            return_type=ret_type,
+            modifiers="",
+            start_line=fn.start_point[0] + 1,
+            end_line=fn.end_point[0] + 1,
+            start_byte=fn.start_byte,
+            end_byte=fn.end_byte,
+            body_sha1=_extract_body_sha1(src, fn.start_byte, fn.end_byte),
+        ))
+
+    for fd in all_caps["field_def"]:
+        parent = _find_enclosing_node(nodes, fd.start_byte, container_only=True)
+        nm_n = fd.child_by_field_name("name")
+        ty_n = fd.child_by_field_name("type")
+        if parent and nm_n:
+            fname = _node_text(src, nm_n)
+            ftype = _normalize_type_name(_node_text(src, ty_n).lstrip(":")) if ty_n else ""
+            class_field_names[parent.temp_idx].add(fname)
+            if ftype:
+                class_field_types.setdefault(parent.temp_idx, {})[fname] = ftype
+            nodes.append(RawNode(
+                temp_idx=len(nodes),
+                kind="field",
+                name=fname,
+                qualname=f"{parent.qualname}.{fname}",
+                parent_idx=parent.temp_idx,
+                signature=_clean_ws(_node_text(src, fd), 120),
+                return_type=ftype,
+                modifiers="",
+                start_line=fd.start_point[0] + 1,
+                end_line=fd.end_point[0] + 1,
+                start_byte=fd.start_byte,
+                end_byte=fd.end_byte,
+                body_sha1=_extract_body_sha1(src, fd.start_byte, fd.end_byte),
+            ))
+
+    for vd in all_caps["var_decl"]:
+        nm_n = vd.child_by_field_name("name")
+        val_n = vd.child_by_field_name("value")
+        ty_n = vd.child_by_field_name("type")
+        if not nm_n or nm_n.type != "identifier":
+            continue
+        vname = _node_text(src, nm_n)
+        if val_n and val_n.type in ("arrow_function", "function_expression", "function"):
+            parent = _find_enclosing_node(nodes, vd.start_byte, container_only=True)
+            qual = f"{parent.qualname}.{vname}" if parent else vname
+            ret_n = val_n.child_by_field_name("return_type")
+            ret_type = _normalize_type_name(_node_text(src, ret_n).lstrip(":")) if ret_n else ""
+            nodes.append(RawNode(
+                temp_idx=len(nodes),
+                kind="function",
+                name=vname,
+                qualname=qual,
+                parent_idx=parent.temp_idx if parent else None,
+                signature=_clean_ws(_node_text(src, vd).split("{", 1)[0], 140),
+                return_type=ret_type,
+                modifiers="",
+                start_line=vd.start_point[0] + 1,
+                end_line=vd.end_point[0] + 1,
+                start_byte=vd.start_byte,
+                end_byte=vd.end_byte,
+                body_sha1=_extract_body_sha1(src, vd.start_byte, vd.end_byte),
+            ))
+        else:
+            enc = _find_enclosing_node(nodes, vd.start_byte)
+            if enc:
+                local_var_names[enc.temp_idx].add(vname)
+                if ty_n:
+                    tnm = _normalize_type_name(_node_text(src, ty_n).lstrip(":"))
+                    if tnm:
+                        local_types.setdefault(enc.temp_idx, {})[vname] = tnm
+                elif val_n and val_n.type == "new_expression":
+                    cn = val_n.child_by_field_name("constructor")
+                    if cn:
+                        tnm = _normalize_type_name(_node_text(src, cn))
+                        if tnm:
+                            local_types.setdefault(enc.temp_idx, {})[vname] = tnm
+
+    for pn in all_caps["param_var"]:
+        enc = _find_enclosing_node(nodes, pn.start_byte)
+        pt = pn.child_by_field_name("pattern")
+        ty = pn.child_by_field_name("type")
+        if enc and pt and pt.type == "identifier":
+            pnm = _node_text(src, pt)
+            local_var_names[enc.temp_idx].add(pnm)
+            if ty:
+                tnm = _normalize_type_name(_node_text(src, ty).lstrip(":"))
+                if tnm:
+                    local_types.setdefault(enc.temp_idx, {})[pnm] = tnm
+
+    # 3b. Field Writes & Resets (WRITES_FIELD / RESETS_FIELD)
+    for an in all_caps["assign"]:
+        left = an.child_by_field_name("left")
+        right = an.child_by_field_name("right")
+        op_n = an.child_by_field_name("operator")
+        if not left or left.type != "member_expression":
+            continue
+        enc = _find_enclosing_node(nodes, an.start_byte)
+        if enc is None:
+            continue
+        enc_idx = enc.temp_idx
+        cls_idx = enc.parent_idx if enc.kind == "method" else (enc_idx if enc.kind == "class" else None)
+        obj_n = left.child_by_field_name("object")
+        prop_n = left.child_by_field_name("property")
+        if not obj_n or not prop_n:
+            continue
+        recv = _clean_ws(_node_text(src, obj_n), 100)
+        fname = _node_text(src, prop_n).strip()
+        if not fname:
+            continue
+        op_txt = "+=" if an.type == "augmented_assignment_expression" else (_node_text(src, op_n).strip() if op_n else "=")
+        lhs_txt = _clean_ws(_node_text(src, left), 120)
+        rhs_txt = _clean_ws(_node_text(src, right), 120) if right else ""
+        if recv == "this" and cls_idx is not None and fname not in class_field_names[cls_idx]:
+            cls_node = nodes[cls_idx]
+            class_field_names[cls_idx].add(fname)
+            nodes.append(RawNode(
+                temp_idx=len(nodes),
+                kind="field",
+                name=fname,
+                qualname=f"{cls_node.qualname}.{fname}",
+                parent_idx=cls_idx,
+                signature=_clean_ws(_node_text(src, an), 120),
+                return_type="",
+                modifiers="",
+                start_line=an.start_point[0] + 1,
+                end_line=an.end_point[0] + 1,
+                start_byte=an.start_byte,
+                end_byte=an.end_byte,
+                body_sha1=_extract_body_sha1(src, an.start_byte, an.end_byte),
+            ))
+        hint = ""
+        if recv.startswith("this.") and recv.count(".") == 1 and cls_idx is not None:
+            hint = class_field_types.get(cls_idx, {}).get(recv.split(".", 1)[1], "")
+        elif "." not in recv and "(" not in recv and recv != "this":
+            hint = local_types.get(enc_idx, {}).get(recv, "")
+        ekind = "RESETS_FIELD" if _is_reset_rhs(rhs_txt, op_txt) else "WRITES_FIELD"
+        raw_edges.append(RawEdge(
+            src_node_idx=enc_idx,
+            kind=ekind,
+            raw_target=fname,
+            receiver=recv,
+            receiver_type_hint=hint,
+            line=an.start_point[0] + 1,
+            meta={"rhs_preview": rhs_txt, "lhs": lhs_txt},
+        ))
+
+    # 4. Calls & require()
+    for cn in all_caps["call"]:
+        fn_n = cn.child_by_field_name("function")
+        if not fn_n:
+            continue
+        enc = _find_enclosing_node(nodes, cn.start_byte)
+        enc_idx = enc.temp_idx if enc else None
+        cls_idx = enc.parent_idx if (enc and enc.kind == "method") else None
+        if fn_n.type == "identifier":
+            callee = _node_text(src, fn_n)
+            if callee == "require":
+                args_n = cn.child_by_field_name("arguments")
+                if args_n:
+                    m = _QUOTED_STR_RE.search(_node_text(src, args_n).replace("'", '"'))
+                    if m:
+                        imports.append(RawImport(m.group(1), os.path.basename(m.group(1)), "", 0, 0, cn.start_point[0] + 1))
+                continue
+            raw_edges.append(RawEdge(enc_idx, "CALLS", callee, "", "", cn.start_point[0] + 1))
+        elif fn_n.type == "member_expression":
+            obj_n = fn_n.child_by_field_name("object")
+            prop_n = fn_n.child_by_field_name("property")
+            if obj_n and prop_n:
+                recv = _clean_ws(_node_text(src, obj_n), 100)
+                callee = _node_text(src, prop_n)
+                if recv and (callee in _COLLECTION_RESET_METHODS or callee in _COLLECTION_MUTATE_METHODS):
+                    _extract_collection_field_mutation(
+                        callee, recv, enc_idx, cls_idx,
+                        class_field_names.get(cls_idx, set()) if cls_idx is not None else set(),
+                        local_var_names.get(enc_idx, set()) if enc_idx is not None else set(),
+                        local_types.get(enc_idx, {}) if enc_idx is not None else {},
+                        class_field_types.get(cls_idx, {}) if cls_idx is not None else {},
+                        cn.start_point[0] + 1, raw_edges,
+                    )
+                hint = ""
+                if recv.startswith("this.") and recv.count(".") == 1 and cls_idx is not None:
+                    hint = class_field_types.get(cls_idx, {}).get(recv.split(".", 1)[1], "")
+                elif "." not in recv and "(" not in recv and enc_idx is not None:
+                    hint = local_types.get(enc_idx, {}).get(recv, "")
+                raw_edges.append(RawEdge(enc_idx, "CALLS", callee, recv, hint, cn.start_point[0] + 1))
+
+    for nc in all_caps["new_call"]:
+        cn_n = nc.child_by_field_name("constructor")
+        if cn_n:
+            tnm = _normalize_type_name(_node_text(src, cn_n))
+            if tnm:
+                enc = _find_enclosing_node(nodes, nc.start_byte)
+                raw_edges.append(RawEdge(enc.temp_idx if enc else None, "CALLS", tnm, "", "", nc.start_point[0] + 1, meta={"is_new": True}))
+
+    _extract_shader_lit_refs(text, nodes, raw_edges)
+    return ""
+
+
+def _extract_json_semantic_edges(text: str, rel_path: str, key_lines: dict[str, int], raw_edges: list[RawEdge]) -> None:
+    """Extract JSON_CONFIGURES_SHADER and MIXIN_REGISTERS edges from shader / mixin JSON configs."""
+    try:
+        data = json.loads(text)
+    except Exception:
+        return
+    if not isinstance(data, dict):
+        return
+
+    rp_norm = (rel_path or "").replace("\\", "/")
+    base_low = os.path.basename(rp_norm).lower()
+    parts_low = [p.lower() for p in rp_norm.split("/") if p]
+
+    # 1. Mixin config JSON (*mixins*.json with "package" and "client"/"mixins"/"server" lists)
+    is_mixin_cfg = (
+        ("mixin" in base_low)
+        or (isinstance(data.get("package"), str) and any(isinstance(data.get(k), list) for k in ("mixins", "client", "server")))
+    )
+    if is_mixin_cfg:
+        pkg_prefix = str(data.get("package") or "").strip().rstrip(".")
+        for sec in ("mixins", "client", "server"):
+            items = data.get(sec)
+            if not isinstance(items, list):
+                continue
+            sec_line = key_lines.get(sec, 1)
+            for item in items:
+                if not isinstance(item, str) or not item.strip():
+                    continue
+                entry = item.strip()
+                fqn = f"{pkg_prefix}.{entry}" if pkg_prefix else entry
+                dot_fqn = fqn.replace("$", ".")
+                simple = dot_fqn.split(".")[-1]
+                raw_edges.append(RawEdge(
+                    src_node_idx=None,
+                    kind="MIXIN_REGISTERS",
+                    raw_target=dot_fqn,
+                    receiver=simple,
+                    receiver_type_hint=pkg_prefix,
+                    line=sec_line,
+                    meta={"section": sec, "package": pkg_prefix, "entry": entry, "fqn": fqn},
+                ))
+
+    # 2. Shader program JSON ("vertex"/"fragment"/"compute" OR implicit same-dir shader config under shaders/)
+    has_push_constants = any(k.lower() in ("pushconstants", "push_constants") and bool(data.get(k)) for k in data)
+    has_manual_ubos = any(k.lower() in ("manualubos", "manual_ubos") and bool(data.get(k)) for k in data)
+    explicit_stages = [
+        (st, data[st].strip())
+        for st in ("vertex", "fragment", "compute")
+        if isinstance(data.get(st), str) and data[st].strip()
+    ]
+    if explicit_stages:
+        for st, val in explicit_stages:
+            raw_edges.append(RawEdge(
+                src_node_idx=None,
+                kind="JSON_CONFIGURES_SHADER",
+                raw_target=val,
+                receiver=st,
+                receiver_type_hint="",
+                line=key_lines.get(st, 1),
+                meta={
+                    "stage": st,
+                    "raw_ref": val,
+                    "has_push_constants": has_push_constants,
+                    "has_manual_ubos": has_manual_ubos,
+                },
+            ))
+    elif "shaders" in parts_low and any(
+        k in data for k in ("samplers", "UBOs", "uniforms", "PushConstants", "ManualUBOs", "attributes", "blend", "defines")
+    ):
+        # Implicit same-dir shader config (e.g. basic/blit/blit.json -> blit.vsh, blit.fsh)
+        stem = os.path.splitext(os.path.basename(rp_norm))[0]
+        if stem:
+            for st in ("vertex", "fragment", "compute"):
+                raw_edges.append(RawEdge(
+                    src_node_idx=None,
+                    kind="JSON_CONFIGURES_SHADER",
+                    raw_target=stem,
+                    receiver=st,
+                    receiver_type_hint="",
+                    line=1,
+                    meta={
+                        "stage": st,
+                        "raw_ref": stem,
+                        "implicit": True,
+                        "has_push_constants": has_push_constants,
+                        "has_manual_ubos": has_manual_ubos,
+                    },
+                ))
+
+
+def _extract_generic_ts(src: bytes, text: str, lang: str, root: Any, matches: list[Any], nodes: list[RawNode], imports: list[RawImport], raw_edges: list[RawEdge], rel_path: str = "") -> str:
+    """Extractor for C#, Kotlin, Rust, Go, Lua, JSON."""
+    all_caps: dict[str, list[Any]] = collections.defaultdict(list)
+    for _, cap_map in matches:
+        for cname, nlist in cap_map.items():
+            all_caps[cname].extend(nlist)
+
+    pkg = ""
+    if lang == "json":
+        # Extract top-level keys + Shader JSON_CONFIGURES_SHADER & Mixin MIXIN_REGISTERS edges
+        key_lines: dict[str, int] = {}
+        for pn in all_caps["pair"]:
+            if pn.parent and pn.parent.parent and pn.parent.parent.type == "document":
+                kn = pn.child_by_field_name("key")
+                if not kn:
+                    continue
+                kname = _node_text(src, kn).strip().strip('"')
+                ln = pn.start_point[0] + 1
+                key_lines[kname] = ln
+                nodes.append(RawNode(
+                    temp_idx=len(nodes),
+                    kind="key",
+                    name=kname,
+                    qualname=kname,
+                    parent_idx=None,
+                    signature=_clean_ws(_node_text(src, pn), 120),
+                    return_type="",
+                    modifiers="",
+                    start_line=ln,
+                    end_line=pn.end_point[0] + 1,
+                    start_byte=pn.start_byte,
+                    end_byte=pn.end_byte,
+                    body_sha1=_extract_body_sha1(src, pn.start_byte, pn.end_byte),
+                ))
+        _extract_json_semantic_edges(text, rel_path, key_lines, raw_edges)
+        return pkg
+
+    local_types: dict[int, dict[str, str]] = {}
+    local_var_names: dict[int, set[str]] = collections.defaultdict(set)
+    class_field_names: dict[int, set[str]] = collections.defaultdict(set)
+    class_field_names_by_cls: dict[str, set[str]] = collections.defaultdict(set)
+    class_field_types: dict[int, dict[str, str]] = {}
+    go_method_recv: dict[int, tuple[str, str]] = {}
+
+    for pn in all_caps["pkg"] + all_caps["ns_def"]:
+        txt = _node_text(src, pn)
+        m = re.search(r"(?:package|namespace)\s+([A-Za-z0-9_.$]+)", txt)
+        if m:
+            pkg = m.group(1)
+
+    for in_node in all_caps["imp"]:
+        txt = _node_text(src, in_node).strip().rstrip(";")
+        ln = in_node.start_point[0] + 1
+        raw_i = re.sub(r"^(?:using|import|use)\s+", "", txt).strip().strip('"')
+        if raw_i:
+            imp_nm = re.split(r"[./:\\]", raw_i.rstrip("*"))[-1]
+            imports.append(RawImport(raw_i, imp_nm, "", 1 if "*" in raw_i else 0, 0, ln))
+
+    # Types & impls
+    for tn in sorted(all_caps["type_def"] + all_caps["impl_def"], key=lambda n: n.start_byte):
+        nm_n = tn.child_by_field_name("name") or tn.child_by_field_name("type")
+        if not nm_n:
+            # Kotlin / C# fallback: first identifier child
+            for ch in tn.children:
+                if ch.type in ("identifier", "type_identifier", "simple_identifier"):
+                    nm_n = ch
+                    break
+        if not nm_n:
+            continue
+        name = _normalize_type_name(_node_text(src, nm_n)) or _node_text(src, nm_n).strip()
+        if not name:
+            continue
+        parent = _find_enclosing_node(nodes, tn.start_byte, container_only=True)
+        qual = f"{parent.qualname}.{name}" if parent else (f"{pkg}.{name}" if pkg else name)
+        kind = "impl" if tn.type == "impl_item" else (
+            "interface" if "interface" in tn.type else (
+                "trait" if "trait" in tn.type else (
+                    "enum" if "enum" in tn.type else (
+                        "struct" if "struct" in tn.type else "class"
+                    )
+                )
+            )
+        )
+        rn = RawNode(
+            temp_idx=len(nodes),
+            kind=kind,
+            name=name,
+            qualname=qual,
+            parent_idx=parent.temp_idx if parent else None,
+            signature=_clean_ws(_node_text(src, tn).split("{", 1)[0], 160),
+            return_type=name,
+            modifiers="",
+            start_line=tn.start_point[0] + 1,
+            end_line=tn.end_point[0] + 1,
+            start_byte=tn.start_byte,
+            end_byte=tn.end_byte,
+            body_sha1=_extract_body_sha1(src, tn.start_byte, tn.end_byte),
+        )
+        nodes.append(rn)
+        if tn.type == "impl_item":
+            tr_n = tn.child_by_field_name("trait")
+            if tr_n:
+                tr_nm = _normalize_type_name(_node_text(src, tr_n))
+                if tr_nm:
+                    raw_edges.append(RawEdge(rn.temp_idx, "IMPLEMENTS", tr_nm, "", "", tn.start_point[0] + 1))
+        else:
+            for ch in tn.children:
+                if ch.type in ("base_list", "delegation_specifiers"):
+                    btxt = _node_text(src, ch).lstrip(":")
+                    for part in re.split(r",(?![^<>()]*[>)])", btxt):
+                        bnm = _normalize_type_name(part.split("(")[0])
+                        if bnm:
+                            raw_edges.append(RawEdge(rn.temp_idx, "INHERITS", bnm, "", "", ch.start_point[0] + 1))
+
+    # Functions, methods, macros
+    for fn in sorted(all_caps["fn_def"] + all_caps["ctor_def"] + all_caps["macro_def"], key=lambda n: n.start_byte):
+        nm_n = fn.child_by_field_name("name")
+        if not nm_n:
+            for ch in fn.children:
+                if ch.type in ("identifier", "simple_identifier", "field_identifier"):
+                    nm_n = ch
+                    break
+        if not nm_n:
+            continue
+        raw_nm = _node_text(src, nm_n).strip()
+        name = re.split(r"[:.]", raw_nm)[-1]
+        parent = _find_enclosing_node(nodes, fn.start_byte, container_only=True)
+        # Go method receiver `(a *A)`
+        go_recv_var, go_recv_type = "", ""
+        if lang == "go" and fn.type == "method_declaration":
+            recv_n = fn.child_by_field_name("receiver")
+            if recv_n:
+                for pdecl in recv_n.children:
+                    if pdecl.type == "parameter_declaration":
+                        rn_id = pdecl.child_by_field_name("name")
+                        rn_ty = pdecl.child_by_field_name("type")
+                        if rn_id and rn_ty:
+                            go_recv_var = _node_text(src, rn_id).strip()
+                            go_recv_type = _normalize_type_name(_node_text(src, rn_ty))
+                            break
+        qual = f"{parent.qualname}.{name}" if parent else (f"{go_recv_type}.{name}" if go_recv_type else (raw_nm if raw_nm else name))
+        ret_n = fn.child_by_field_name("return_type") or fn.child_by_field_name("type") or fn.child_by_field_name("result")
+        ret_type = _normalize_type_name(_node_text(src, ret_n)) if ret_n else ""
+        kind = "macro" if fn.type == "macro_definition" else ("constructor" if fn.type == "constructor_declaration" else ("method" if (parent or go_recv_type) else "function"))
+        fn_rn = RawNode(
+            temp_idx=len(nodes),
+            kind=kind,
+            name=name,
+            qualname=qual,
+            parent_idx=parent.temp_idx if parent else None,
+            signature=_clean_ws(_node_text(src, fn).split("{", 1)[0], 160),
+            return_type=ret_type,
+            modifiers="",
+            start_line=fn.start_point[0] + 1,
+            end_line=fn.end_point[0] + 1,
+            start_byte=fn.start_byte,
+            end_byte=fn.end_byte,
+            body_sha1=_extract_body_sha1(src, fn.start_byte, fn.end_byte),
+        )
+        nodes.append(fn_rn)
+        if go_recv_var and go_recv_type:
+            go_method_recv[fn_rn.temp_idx] = (go_recv_var, go_recv_type)
+            local_types.setdefault(fn_rn.temp_idx, {})[go_recv_var] = go_recv_type
+
+    # Fields / properties (C#, Kotlin, Rust, Go)
+    for fd in all_caps["field_def"]:
+        parent = _find_enclosing_node(nodes, fd.start_byte, container_only=True)
+        nm_n = fd.child_by_field_name("name")
+        ty_n = fd.child_by_field_name("type")
+        if not nm_n:
+            for ch in fd.children:
+                if ch.type == "variable_declaration":
+                    for vc in ch.children:
+                        if vc.type == "variable_declarator":
+                            nm_n = vc.child_by_field_name("name") or (vc.children[0] if vc.children else None)
+                            break
+                        if vc.type in ("identifier", "simple_identifier") and nm_n is None:
+                            nm_n = vc
+                        elif vc.type in ("user_type", "nullable_type") and ty_n is None:
+                            ty_n = vc
+        if parent and nm_n:
+            fname = _node_text(src, nm_n).strip()
+            ftype = _normalize_type_name(_node_text(src, ty_n)) if ty_n else ""
+            if fname:
+                class_field_names[parent.temp_idx].add(fname)
+                class_field_names_by_cls[parent.name].add(fname)
+                if ftype:
+                    class_field_types.setdefault(parent.temp_idx, {})[fname] = ftype
+                nodes.append(RawNode(
+                    temp_idx=len(nodes),
+                    kind="field",
+                    name=fname,
+                    qualname=f"{parent.qualname}.{fname}",
+                    parent_idx=parent.temp_idx,
+                    signature=_clean_ws(_node_text(src, fd), 120),
+                    return_type=ftype,
+                    modifiers="",
+                    start_line=fd.start_point[0] + 1,
+                    end_line=fd.end_point[0] + 1,
+                    start_byte=fd.start_byte,
+                    end_byte=fd.end_byte,
+                    body_sha1=_extract_body_sha1(src, fd.start_byte, fd.end_byte),
+                ))
+
+    # C# local vars & params
+    for pn in all_caps["param_var"]:
+        enc = _find_enclosing_node(nodes, pn.start_byte)
+        if not enc:
+            continue
+        nm_n = pn.child_by_field_name("name")
+        ty_n = pn.child_by_field_name("type")
+        if nm_n:
+            vnm = _node_text(src, nm_n).strip()
+            local_var_names[enc.temp_idx].add(vnm)
+            if ty_n:
+                tnm = _normalize_type_name(_node_text(src, ty_n))
+                if tnm:
+                    local_types.setdefault(enc.temp_idx, {})[vnm] = tnm
+
+    for lv in all_caps["local_var"]:
+        enc = _find_enclosing_node(nodes, lv.start_byte)
+        if not enc:
+            continue
+        for ch in lv.children:
+            if ch.type == "variable_declaration":
+                ty_n = ch.child_by_field_name("type")
+                tnm = _normalize_type_name(_node_text(src, ty_n)) if ty_n else ""
+                for vc in ch.children:
+                    if vc.type == "variable_declarator":
+                        nm_n = vc.child_by_field_name("name") or (vc.children[0] if vc.children else None)
+                        if nm_n:
+                            vnm = _node_text(src, nm_n).strip()
+                            local_var_names[enc.temp_idx].add(vnm)
+                            if tnm and tnm != "var":
+                                local_types.setdefault(enc.temp_idx, {})[vnm] = tnm
+
+    # Field Writes & Resets (C#, Rust, Go, Kotlin)
+    for an in all_caps["assign"]:
+        enc = _find_enclosing_node(nodes, an.start_byte)
+        if enc is None:
+            continue
+        enc_idx = enc.temp_idx
+        cls_idx = enc.parent_idx if enc.kind in ("method", "constructor", "function") else (enc_idx if enc.kind in ("class", "struct", "impl") else None)
+        cls_nm = nodes[cls_idx].name if cls_idx is not None else go_method_recv.get(enc_idx, ("", ""))[1]
+        left = an.child_by_field_name("left")
+        right = an.child_by_field_name("right")
+        op_n = an.child_by_field_name("operator")
+        op_txt = "+=" if an.type == "compound_assignment_expr" else (_node_text(src, op_n).strip() if op_n else "=")
+        if not left:
+            continue
+        # Go assignment_statement wraps LHS/RHS in expression_list
+        pairs: list[tuple[Any, Any]] = []
+        if left.type == "expression_list":
+            l_items = [c for c in left.children if c.is_named]
+            r_items = [c for c in right.children if c.is_named] if (right and right.type == "expression_list") else ([right] if right else [])
+            for idx_p, li in enumerate(l_items):
+                ri = r_items[idx_p] if idx_p < len(r_items) else None
+                pairs.append((li, ri))
+        else:
+            pairs.append((left, right))
+
+        for lnode, rnode in pairs:
+            lhs_txt = _clean_ws(_node_text(src, lnode), 120)
+            rhs_txt = _clean_ws(_node_text(src, rnode), 120) if rnode else ""
+            fname = ""
+            recv = ""
+            hint = ""
+            if re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)$", lhs_txt):
+                recv, fname = lhs_txt.split(".", 1)
+                if recv in ("this", "self"):
+                    if cls_nm:
+                        hint = cls_nm
+                elif lang == "go" and enc_idx in go_method_recv and recv == go_method_recv[enc_idx][0]:
+                    hint = go_method_recv[enc_idx][1]
+                else:
+                    hint = local_types.get(enc_idx, {}).get(recv, "")
+                    if not hint and cls_idx is not None:
+                        hint = class_field_types.get(cls_idx, {}).get(recv, "")
+            elif re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", lhs_txt):
+                known_flds = class_field_names.get(cls_idx, set()) if cls_idx is not None else class_field_names_by_cls.get(cls_nm, set())
+                if lhs_txt in known_flds and lhs_txt not in local_var_names.get(enc_idx, set()):
+                    fname = lhs_txt
+                    recv = "this"
+                    if cls_nm:
+                        hint = cls_nm
+            if fname:
+                ekind = "RESETS_FIELD" if _is_reset_rhs(rhs_txt, op_txt) else "WRITES_FIELD"
+                raw_edges.append(RawEdge(
+                    src_node_idx=enc_idx,
+                    kind=ekind,
+                    raw_target=fname,
+                    receiver=recv,
+                    receiver_type_hint=hint,
+                    line=an.start_point[0] + 1,
+                    meta={"rhs_preview": rhs_txt, "lhs": lhs_txt},
+                ))
+
+    # Calls
+    for cn in all_caps["call"]:
+        fn_n = cn.child_by_field_name("function") or cn.child_by_field_name("name") or (cn.children[0] if cn.children else None)
+        if not fn_n:
+            continue
+        ftxt = _clean_ws(_node_text(src, fn_n), 120)
+        if not ftxt:
+            continue
+        if lang == "lua" and ftxt == "require":
+            m = _QUOTED_STR_RE.search(_node_text(src, cn).replace("'", '"'))
+            if m:
+                imports.append(RawImport(m.group(1), m.group(1).split(".")[-1], "", 0, 0, cn.start_point[0] + 1))
+            continue
+        sep_match = re.match(r"^(.+?)(?:\.|::|:)([A-Za-z_][A-Za-z0-9_]*)$", ftxt)
+        if sep_match:
+            recv, callee = sep_match.group(1).strip(), sep_match.group(2).strip()
+        elif re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", ftxt):
+            recv, callee = "", ftxt
+        else:
+            continue
+        enc = _find_enclosing_node(nodes, cn.start_byte)
+        enc_idx = enc.temp_idx if enc else None
+        cls_idx = enc.parent_idx if (enc and enc.kind in ("method", "constructor", "function")) else None
+        if recv and (callee in _COLLECTION_RESET_METHODS or callee in _COLLECTION_MUTATE_METHODS):
+            cls_nm = nodes[cls_idx].name if cls_idx is not None else go_method_recv.get(enc_idx, ("", ""))[1]
+            known_flds = class_field_names.get(cls_idx, set()) if cls_idx is not None else class_field_names_by_cls.get(cls_nm, set())
+            _extract_collection_field_mutation(
+                callee, recv, enc_idx, cls_idx,
+                known_flds,
+                local_var_names.get(enc_idx, set()) if enc_idx is not None else set(),
+                local_types.get(enc_idx, {}) if enc_idx is not None else {},
+                class_field_types.get(cls_idx, {}) if cls_idx is not None else {},
+                cn.start_point[0] + 1, raw_edges,
+            )
+        raw_edges.append(RawEdge(enc_idx, "CALLS", callee, recv, "", cn.start_point[0] + 1))
+
+    for nc in all_caps["new_call"]:
+        ty_n = nc.child_by_field_name("type")
+        if ty_n:
+            tnm = _normalize_type_name(_node_text(src, ty_n))
+            if tnm:
+                enc = _find_enclosing_node(nodes, nc.start_byte)
+                raw_edges.append(RawEdge(enc.temp_idx if enc else None, "CALLS", tnm, "", "", nc.start_point[0] + 1, meta={"is_new": True}))
+
+    return pkg
+
+
+def _extract_file_fallback(abs_path: str, rel_path: str, norm_path: str, lang: str, mtime_ns: int, size_bytes: int, raw: bytes) -> ParsedFile:
+    """Seamless zero-dependency fallback using ace_outliner.py if Tree-sitter grammar unavailable."""
+    t0 = time.perf_counter()
+    text = _decode_bytes(raw)
+    csha1 = hashlib.sha1(raw).hexdigest()[:16]
+    nodes: list[RawNode] = []
+    imports: list[RawImport] = []
+    raw_edges: list[RawEdge] = []
+    try:
+        res, _ = ace_outliner.outline_file(abs_path)
+        lines = text.splitlines()
+        for sym in res.symbols:
+            s_idx = max(0, sym.start_line - 1)
+            e_idx = min(len(lines), max(sym.end_line, sym.start_line))
+            body = "\n".join(lines[s_idx:e_idx])
+            nodes.append(RawNode(
+                temp_idx=len(nodes),
+                kind=sym.kind,
+                name=sym.name,
+                qualname=sym.qualname,
+                parent_idx=None,
+                signature=sym.signature,
+                return_type="",
+                modifiers="",
+                start_line=sym.start_line,
+                end_line=sym.end_line,
+                start_byte=0,
+                end_byte=0,
+                body_sha1=ace_common.sha1_text_normalized(body),
+            ))
+    except Exception:
+        pass
+    # Basic GLSL / C #include extraction in fallback mode (comment-stripped!)
+    if lang in ("glsl", "c", "cpp"):
+        stripped = _strip_c_comments_preserve_lines(text)
+        for m in _GLSL_INCLUDE_RE.finditer(stripped):
+            delim_kind = "angle" if m.group(1) == "<" else "quote"
+            raw_p = m.group(2).strip()
+            if not raw_p:
+                continue
+            ln = stripped.count("\n", 0, m.start()) + 1
+            imports.append(RawImport(raw_p, os.path.basename(raw_p), delim_kind, 0, 0, ln))
+    elif lang == "json":
+        _extract_json_semantic_edges(text, rel_path, {}, raw_edges)
+    return ParsedFile(
+        abs_path=abs_path,
+        rel_path=rel_path,
+        norm_path=norm_path,
+        lang=lang,
+        mtime_ns=mtime_ns,
+        size_bytes=size_bytes,
+        content_sha1=csha1,
+        package_or_ns="",
+        is_test=_is_test_file(rel_path, text[:4000]),
+        parse_ms=(time.perf_counter() - t0) * 1000.0,
+        error_count=0,
+        nodes=nodes,
+        imports=imports,
+        raw_edges=raw_edges,
+    )
+
+
+def parse_file_to_graph(abs_path: str, rel_path: str, norm_path: str, lang: str, mtime_ns: int, size_bytes: int) -> Optional[ParsedFile]:
+    """Parse one source file using C-level Tree-sitter QueryCursor, degrading smoothly to ace_outliner."""
+    try:
+        with open(abs_path, "rb") as fh:
+            raw = fh.read(MAX_FILE_BYTES + 1)
+    except OSError:
+        return None
+    if len(raw) > MAX_FILE_BYTES or b"\x00" in raw[:4096]:
+        return None
+
+    ts_lang, ts_query = _get_ts_lang_and_query(lang)
+    if ts_lang is None or ts_query is None:
+        return _extract_file_fallback(abs_path, rel_path, norm_path, lang, mtime_ns, size_bytes, raw)
+
+    t0 = time.perf_counter()
+    text = _decode_bytes(raw)
+    src = text.encode("utf-8", errors="replace")
+    csha1 = hashlib.sha1(raw).hexdigest()[:16]
+    import tree_sitter as ts
+    parser = _get_ts_parser(lang, ts_lang)
+    tree = parser.parse(src)
+    root = tree.root_node
+    err_cnt = 1 if root.has_error else 0
+
+    cur = ts.QueryCursor(ts_query)
+    matches = cur.matches(root)
+
+    nodes: list[RawNode] = []
+    imports: list[RawImport] = []
+    raw_edges: list[RawEdge] = []
+    pkg = ""
+
+    if lang == "java":
+        pkg = _extract_java(src, text, root, matches, nodes, imports, raw_edges)
+    elif lang == "python":
+        pkg = _extract_python(src, text, root, matches, nodes, imports, raw_edges)
+    elif lang in ("c", "cpp"):
+        pkg = _extract_c_cpp(src, text, lang, root, matches, nodes, imports, raw_edges)
+    elif lang == "glsl":
+        pkg = _extract_glsl(src, text, root, matches, nodes, imports, raw_edges)
+    elif lang in ("typescript", "tsx", "javascript"):
+        pkg = _extract_ts_js(src, text, lang, root, matches, nodes, imports, raw_edges)
+    else:
+        pkg = _extract_generic_ts(src, text, lang, root, matches, nodes, imports, raw_edges, rel_path=rel_path)
+
+    return ParsedFile(
+        abs_path=abs_path,
+        rel_path=rel_path,
+        norm_path=norm_path,
+        lang=lang,
+        mtime_ns=mtime_ns,
+        size_bytes=size_bytes,
+        content_sha1=csha1,
+        package_or_ns=pkg,
+        is_test=_is_test_file(rel_path, text[:4000]),
+        parse_ms=(time.perf_counter() - t0) * 1000.0,
+        error_count=err_cnt,
+        nodes=nodes,
+        imports=imports,
+        raw_edges=raw_edges,
+    )
+
+
+# -------------------- Layer-2 Opt-In clangd Bridge --------------------
+class _ClangdBridge:
+    """Strictly opt-in, zero-pollution clangd JSON-RPC bridge (--background-index=0, 90s idle kill)."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._proc: Optional[subprocess.Popen[bytes]] = None
+        self._cc_dir: str = ""
+        self._req_id = 0
+        self._last_used = 0.0
+        self._opened_uris: set[str] = set()
+        self._reaper_started = False
+        atexit.register(self.close)
+
+    @staticmethod
+    def find_clangd_bin() -> Optional[str]:
+        found = shutil.which("clangd")
+        if found:
+            return found
+        serena_dir = Path.home() / ".serena" / "language_servers" / "static" / "ClangdLanguageServer"
+        if serena_dir.is_dir():
+            for p in serena_dir.rglob("clangd.exe"):
+                return str(p)
+        return None
+
+    @staticmethod
+    def find_compile_commands_dir(repo_root: str) -> Optional[str]:
+        root_p = Path(repo_root)
+        if (root_p / "compile_commands.json").is_file():
+            return str(root_p)
+        try:
+            for entry in os.scandir(repo_root):
+                if entry.is_dir(follow_symlinks=False):
+                    nm = entry.name.lower()
+                    if nm.startswith("build") or nm.startswith("cmake-build") or nm == "out":
+                        cc = Path(entry.path) / "compile_commands.json"
+                        if cc.is_file():
+                            return entry.path
+        except OSError:
+            pass
+        return None
+
+    def _start_reaper(self) -> None:
+        if self._reaper_started:
+            return
+        self._reaper_started = True
+
+        def _loop() -> None:
+            while True:
+                time.sleep(15.0)
+                with self._lock:
+                    if self._proc is not None and (time.time() - self._last_used) > 90.0:
+                        self._close_unlocked()
+
+        th = threading.Thread(target=_loop, name="ace-clangd-reaper", daemon=True)
+        th.start()
+
+    def _send(self, payload: dict[str, Any]) -> None:
+        assert self._proc is not None and self._proc.stdin is not None
+        body = json.dumps(payload).encode("utf-8")
+        hdr = f"Content-Length: {len(body)}\r\n\r\n".encode("ascii")
+        self._proc.stdin.write(hdr + body)
+        self._proc.stdin.flush()
+
+    def _recv_until(self, target_id: int, timeout_s: float = 6.0) -> Optional[dict[str, Any]]:
+        assert self._proc is not None and self._proc.stdout is not None
+        deadline = time.time() + timeout_s
+        out: list[Optional[dict[str, Any]]] = [None]
+
+        def _reader() -> None:
+            assert self._proc is not None and self._proc.stdout is not None
+            stdout = self._proc.stdout
+            while time.time() < deadline:
+                clen = 0
+                while True:
+                    line = stdout.readline()
+                    if not line:
+                        return
+                    if line in (b"\r\n", b"\n"):
+                        break
+                    if line.lower().startswith(b"content-length:"):
+                        try:
+                            clen = int(line.split(b":", 1)[1].strip())
+                        except ValueError:
+                            clen = 0
+                if clen <= 0:
+                    continue
+                body = stdout.read(clen)
+                if not body:
+                    return
+                try:
+                    msg = json.loads(body.decode("utf-8", errors="replace"))
+                except Exception:
+                    continue
+                if msg.get("id") == target_id:
+                    out[0] = msg
+                    return
+
+        th = threading.Thread(target=_reader, daemon=True)
+        th.start()
+        th.join(timeout=timeout_s)
+        return out[0]
+
+    def _ensure_started(self, clangd_bin: str, cc_dir: str) -> bool:
+        if self._proc is not None and self._proc.poll() is None and self._cc_dir == cc_dir:
+            self._last_used = time.time()
+            return True
+        self._close_unlocked()
+        flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+        try:
+            self._proc = subprocess.Popen(
+                [
+                    clangd_bin,
+                    "--background-index=0",
+                    "--pch-storage=memory",
+                    f"--compile-commands-dir={cc_dir}",
+                    "--log=error",
+                ],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                creationflags=flags,
+            )
+            self._cc_dir = cc_dir
+            self._opened_uris.clear()
+            self._req_id += 1
+            init_id = self._req_id
+            self._send({
+                "jsonrpc": "2.0",
+                "id": init_id,
+                "method": "initialize",
+                "params": {
+                    "processId": os.getpid(),
+                    "rootUri": Path(cc_dir).resolve().as_uri(),
+                    "capabilities": {},
+                },
+            })
+            resp = self._recv_until(init_id, timeout_s=6.0)
+            if not resp:
+                self._close_unlocked()
+                return False
+            self._send({"jsonrpc": "2.0", "method": "initialized", "params": {}})
+            self._last_used = time.time()
+            self._start_reaper()
+            return True
+        except Exception:
+            self._close_unlocked()
+            return False
+
+    def _close_unlocked(self) -> None:
+        if self._proc is not None:
+            try:
+                if self._proc.poll() is None:
+                    self._proc.terminate()
+                    try:
+                        self._proc.wait(timeout=1.5)
+                    except subprocess.TimeoutExpired:
+                        self._proc.kill()
+            except Exception:
+                pass
+            self._proc = None
+            self._cc_dir = ""
+            self._opened_uris.clear()
+
+    def close(self) -> None:
+        with self._lock:
+            self._close_unlocked()
+
+    def enrich_symbol(self, repo_root: str, file_path: str, line_1: int, symbol_name: str) -> tuple[Optional[dict[str, Any]], str]:
+        cc_dir = self.find_compile_commands_dir(repo_root)
+        if not cc_dir:
+            return None, "clangd skipped: no compile_commands.json"
+        cbin = self.find_clangd_bin()
+        if not cbin:
+            return None, "clangd skipped: clangd binary not found"
+        if not os.path.isfile(file_path):
+            return None, "clangd skipped: file missing"
+
+        try:
+            text = _decode_bytes(Path(file_path).read_bytes())
+        except OSError as exc:
+            return None, f"clangd skipped: {exc}"
+
+        lines = text.splitlines()
+        ln_idx = max(0, min(line_1 - 1, len(lines) - 1)) if lines else 0
+        col = lines[ln_idx].find(symbol_name) if lines else 0
+        if col < 0:
+            col = 0
+        uri = Path(file_path).resolve().as_uri()
+
+        with self._lock:
+            if not self._ensure_started(cbin, cc_dir):
+                return None, "clangd skipped: initialize failed"
+            try:
+                if uri not in self._opened_uris:
+                    self._send({
+                        "jsonrpc": "2.0",
+                        "method": "textDocument/didOpen",
+                        "params": {
+                            "textDocument": {
+                                "uri": uri,
+                                "languageId": "cpp",
+                                "version": 1,
+                                "text": text,
+                            }
+                        },
+                    })
+                    self._opened_uris.add(uri)
+
+                self._req_id += 1
+                hov_id = self._req_id
+                self._send({
+                    "jsonrpc": "2.0",
+                    "id": hov_id,
+                    "method": "textDocument/hover",
+                    "params": {
+                        "textDocument": {"uri": uri},
+                        "position": {"line": ln_idx, "character": col},
+                    },
+                })
+                hov_resp = self._recv_until(hov_id, timeout_s=6.0)
+
+                self._req_id += 1
+                def_id = self._req_id
+                self._send({
+                    "jsonrpc": "2.0",
+                    "id": def_id,
+                    "method": "textDocument/definition",
+                    "params": {
+                        "textDocument": {"uri": uri},
+                        "position": {"line": ln_idx, "character": col},
+                    },
+                })
+                def_resp = self._recv_until(def_id, timeout_s=6.0)
+                self._last_used = time.time()
+
+                info: dict[str, Any] = {}
+                if hov_resp and isinstance(hov_resp.get("result"), dict):
+                    contents = hov_resp["result"].get("contents")
+                    if isinstance(contents, dict) and contents.get("value"):
+                        info["hover"] = str(contents["value"])[:600]
+                    elif isinstance(contents, str):
+                        info["hover"] = contents[:600]
+                if def_resp and def_resp.get("result"):
+                    res = def_resp["result"]
+                    locs = res if isinstance(res, list) else [res]
+                    parsed_locs: list[str] = []
+                    for loc in locs[:4]:
+                        if isinstance(loc, dict) and loc.get("uri"):
+                            u = unquote(loc["uri"].replace("file:///", ""))
+                            rng = loc.get("range", {}).get("start", {})
+                            parsed_locs.append(f"{u}:L{int(rng.get('line', 0)) + 1}")
+                    if parsed_locs:
+                        info["definitions"] = parsed_locs
+                if info:
+                    return info, f"clangd enriched via {cc_dir}"
+                return None, "clangd returned no hover/definition for symbol"
+            except Exception as exc:
+                self._close_unlocked()
+                return None, f"clangd skipped: {exc}"
+
+
+_CLANGD_BRIDGE = _ClangdBridge()
+
+
+# -------------------- Core Graph Engine --------------------
+class AceGraphEngine:
+    """Persistent Tree-sitter + SQLite WAL Semantic Code Graph Engine (ACE v6.0)."""
+
+    def __init__(
+        self,
+        cache_dir: str | Path | None = None,
+        state_db_path: str | Path | None = None,
+    ) -> None:
+        self.cache_dir = Path(cache_dir) if cache_dir else ace_common.ACE_CACHE_DIR
+        self.state_db_path = Path(state_db_path) if state_db_path else ace_common.ACE_STATE_DB
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        # Lightweight per-db in-memory hot-sync timestamps (avoid subprocess spam in burst turns)
+        self._mem_sync_meta: dict[str, dict[str, float]] = {}
+
+    def db_path_for(self, root_dir: str) -> tuple[str, str, Path]:
+        repo_id, canon_root = ace_common.ace_repo_id(root_dir)
+        return repo_id, canon_root, self.cache_dir / f"graph_{repo_id}.db"
+
+    def _open_db(self, db_path: Path) -> sqlite3.Connection:
+        con = ace_common.open_sqlite_wal(db_path, init_wal=True, timeout=10.0)
+        try:
+            con.execute("CREATE TABLE IF NOT EXISTS repo_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            row = con.execute("SELECT value FROM repo_meta WHERE key='schema_version'").fetchone()
+            grow = con.execute("SELECT value FROM repo_meta WHERE key='graph_schema_version'").fetchone()
+            if not row or row[0] != SCHEMA_VERSION or not grow or grow[0] != GRAPH_SCHEMA_VERSION:
+                con.execute("BEGIN IMMEDIATE")
+                try:
+                    row2 = con.execute("SELECT value FROM repo_meta WHERE key='schema_version'").fetchone()
+                    grow2 = con.execute("SELECT value FROM repo_meta WHERE key='graph_schema_version'").fetchone()
+                    if not row2 or row2[0] != SCHEMA_VERSION or not grow2 or grow2[0] != GRAPH_SCHEMA_VERSION:
+                        self._create_schema(con)
+                    con.execute("COMMIT")
+                except Exception:
+                    try:
+                        con.execute("ROLLBACK")
+                    except Exception:
+                        pass
+                    raise
+            return con
+        except Exception:
+            con.close()
+            raise
+
+    def _open_db_ro(self, db_path: Path) -> sqlite3.Connection:
+        uri = db_path.resolve().as_uri() + "?mode=ro"
+        con = sqlite3.connect(uri, uri=True, timeout=5.0)
+        con.execute("PRAGMA busy_timeout=5000")
+        con.execute("PRAGMA query_only=ON")
+        return con
+
+    @staticmethod
+    def _create_schema(con: sqlite3.Connection) -> None:
+        # Drop triggers & tables cleanly if migrating schema
+        for stmt in (
+            "DROP TRIGGER IF EXISTS nodes_ai",
+            "DROP TRIGGER IF EXISTS nodes_ad",
+            "DROP TRIGGER IF EXISTS nodes_au",
+            "DROP TABLE IF EXISTS nodes_fts",
+            "DROP TABLE IF EXISTS file_metrics",
+            "DROP TABLE IF EXISTS unresolved_refs",
+            "DROP TABLE IF EXISTS edges",
+            "DROP TABLE IF EXISTS imports",
+            "DROP TABLE IF EXISTS nodes",
+            "DROP TABLE IF EXISTS files",
+        ):
+            con.execute(stmt)
+
+        ddl_stmts = [
+            """CREATE TABLE files (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                rel_path TEXT UNIQUE NOT NULL,
+                norm_path TEXT UNIQUE NOT NULL,
+                lang TEXT NOT NULL,
+                mtime_ns INTEGER NOT NULL,
+                size_bytes INTEGER NOT NULL,
+                content_sha1 TEXT NOT NULL DEFAULT '',
+                indexed_at_ns INTEGER NOT NULL DEFAULT 0,
+                package_or_ns TEXT NOT NULL DEFAULT '',
+                is_test INTEGER NOT NULL DEFAULT 0,
+                parse_ms REAL NOT NULL DEFAULT 0.0,
+                error_count INTEGER NOT NULL DEFAULT 0
+            )""",
+            """CREATE TABLE nodes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+                kind TEXT NOT NULL,
+                name TEXT NOT NULL,
+                qualname TEXT NOT NULL,
+                parent_node_id INTEGER,
+                signature TEXT NOT NULL DEFAULT '',
+                return_type TEXT NOT NULL DEFAULT '',
+                modifiers TEXT NOT NULL DEFAULT '',
+                start_line INTEGER NOT NULL,
+                end_line INTEGER NOT NULL,
+                body_sha1 TEXT NOT NULL DEFAULT '',
+                meta_json TEXT NOT NULL DEFAULT '{}'
+            )""",
+            """CREATE VIRTUAL TABLE nodes_fts USING fts5(
+                name, qualname, signature,
+                content='nodes', content_rowid='id', tokenize='unicode61'
+            )""",
+            """CREATE TRIGGER nodes_ai AFTER INSERT ON nodes BEGIN
+                INSERT INTO nodes_fts(rowid, name, qualname, signature)
+                VALUES (new.id, new.name, new.qualname, new.signature);
+            END""",
+            """CREATE TRIGGER nodes_ad AFTER DELETE ON nodes BEGIN
+                INSERT INTO nodes_fts(nodes_fts, rowid, name, qualname, signature)
+                VALUES ('delete', old.id, old.name, old.qualname, old.signature);
+            END""",
+            """CREATE TRIGGER nodes_au AFTER UPDATE ON nodes BEGIN
+                INSERT INTO nodes_fts(nodes_fts, rowid, name, qualname, signature)
+                VALUES ('delete', old.id, old.name, old.qualname, old.signature);
+                INSERT INTO nodes_fts(rowid, name, qualname, signature)
+                VALUES (new.id, new.name, new.qualname, new.signature);
+            END""",
+            """CREATE TABLE edges (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                src_node_id INTEGER REFERENCES nodes(id) ON DELETE CASCADE,
+                src_file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+                dst_node_id INTEGER REFERENCES nodes(id) ON DELETE SET NULL,
+                dst_file_id INTEGER REFERENCES files(id) ON DELETE SET NULL,
+                kind TEXT NOT NULL,
+                raw_target TEXT NOT NULL,
+                receiver TEXT NOT NULL DEFAULT '',
+                receiver_type_hint TEXT NOT NULL DEFAULT '',
+                line INTEGER NOT NULL DEFAULT 0,
+                confidence REAL NOT NULL DEFAULT 0.0,
+                resolution_mode TEXT NOT NULL DEFAULT 'static_ast_only',
+                meta_json TEXT NOT NULL DEFAULT '{}'
+            )""",
+            """CREATE TABLE imports (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+                raw_import TEXT NOT NULL,
+                imported_name TEXT NOT NULL DEFAULT '',
+                alias TEXT NOT NULL DEFAULT '',
+                is_wildcard INTEGER NOT NULL DEFAULT 0,
+                is_static INTEGER NOT NULL DEFAULT 0,
+                resolved_file_id INTEGER REFERENCES files(id) ON DELETE SET NULL,
+                line INTEGER NOT NULL DEFAULT 0
+            )""",
+            """CREATE TABLE unresolved_refs (
+                src_file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+                raw_target TEXT NOT NULL,
+                PRIMARY KEY (src_file_id, raw_target)
+            )""",
+            """CREATE TABLE file_metrics (
+                file_id INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE,
+                pagerank REAL NOT NULL DEFAULT 0.0,
+                in_deg INTEGER NOT NULL DEFAULT 0,
+                out_deg INTEGER NOT NULL DEFAULT 0,
+                churn_30d INTEGER NOT NULL DEFAULT 0
+            )""",
+            "CREATE INDEX idx_nodes_name ON nodes(name)",
+            "CREATE INDEX idx_nodes_qualname ON nodes(qualname)",
+            "CREATE INDEX idx_nodes_file ON nodes(file_id)",
+            "CREATE INDEX idx_edges_src ON edges(src_node_id)",
+            "CREATE INDEX idx_edges_src_file ON edges(src_file_id)",
+            "CREATE INDEX idx_edges_dst_file ON edges(dst_file_id)",
+            "CREATE INDEX idx_edges_kind_dst_file ON edges(kind, dst_file_id)",
+            "CREATE INDEX idx_edges_dst_node_conf ON edges(dst_node_id, confidence)",
+            "CREATE INDEX idx_edges_kind_raw ON edges(kind, raw_target)",
+            "CREATE INDEX idx_imports_file ON imports(file_id)",
+            "CREATE INDEX idx_imports_resolved ON imports(resolved_file_id)",
+            "CREATE INDEX idx_unresolved_target ON unresolved_refs(raw_target)",
+        ]
+        for stmt in ddl_stmts:
+            con.execute(stmt)
+        con.execute("INSERT OR REPLACE INTO repo_meta(key, value) VALUES ('schema_version', ?)", (SCHEMA_VERSION,))
+        con.execute("INSERT OR REPLACE INTO repo_meta(key, value) VALUES ('graph_schema_version', ?)", (GRAPH_SCHEMA_VERSION,))
+        con.execute("INSERT OR REPLACE INTO repo_meta(key, value) VALUES ('cold_built', '0')")
+
+    # -------------------- Dirty Discovery & Scanning --------------------
+    def _load_recent_mutations(self, since_ns: int, repo_root_norm: str) -> list[str]:
+        if not self.state_db_path.is_file():
+            return []
+        prefix = repo_root_norm + os.sep
+        try:
+            uri = self.state_db_path.resolve().as_uri() + "?mode=ro"
+            con = sqlite3.connect(uri, uri=True, timeout=2.0)
+            try:
+                rows = con.execute(
+                    "SELECT norm_path FROM file_mutations WHERE mutated_at_ns > ?",
+                    (int(since_ns),),
+                ).fetchall()
+                out: list[str] = []
+                for (np,) in rows:
+                    npl = ace_common.norm_path_key(np)
+                    if npl == repo_root_norm or npl.startswith(prefix):
+                        out.append(npl)
+                return out
+            finally:
+                con.close()
+        except Exception:
+            return []
+
+    @staticmethod
+    def _scan_workspace_files(repo_root: str) -> dict[str, tuple[str, str, str, int, int]]:
+        """Filtered os.scandir skipping SKIP_DIRS, NTFS junctions, and inode cycles.
+        Returns {norm_path: (abs_path, rel_path, lang, mtime_ns, size_bytes)}.
+        """
+        found: dict[str, tuple[str, str, str, int, int]] = {}
+        always_skip_lower = {d.lower() for d in ALWAYS_SKIP_DIRS}
+        build_skip_lower = {d.lower() for d in BUILD_ROOT_SKIP_DIRS}
+        visited_dirs: set[tuple[int, int]] = set()
+        try:
+            rst = os.stat(repo_root)
+            if rst.st_ino != 0:
+                visited_dirs.add((rst.st_dev, rst.st_ino))
+        except OSError:
+            return found
+
+        stack = [repo_root]
+        while stack:
+            cur_dir = stack.pop()
+            rel_dir = os.path.relpath(cur_dir, repo_root).replace("\\", "/").lower()
+            in_src = "src" in rel_dir.split("/") if rel_dir not in (".", "") else False
+            try:
+                with os.scandir(cur_dir) as it:
+                    for entry in it:
+                        try:
+                            if getattr(entry, "is_junction", lambda: False)():
+                                continue
+                            if entry.is_dir(follow_symlinks=False):
+                                ename_l = entry.name.lower()
+                                # Skip build/target/dist/out/bin/obj ONLY outside src/ (preserves src/.../render/target/*!)
+                                is_skipped = (ename_l in always_skip_lower) or ((not in_src) and (ename_l in build_skip_lower))
+                                if not is_skipped:
+                                    dst = os.stat(entry.path)
+                                    dk = (dst.st_dev, dst.st_ino)
+                                    if dst.st_ino == 0 or dk not in visited_dirs:
+                                        if dst.st_ino != 0:
+                                            visited_dirs.add(dk)
+                                        stack.append(entry.path)
+                                continue
+                            if not entry.is_file(follow_symlinks=False):
+                                continue
+                            st = entry.stat(follow_symlinks=False)
+                        except OSError:
+                            continue
+                        rel = os.path.relpath(entry.path, repo_root).replace("\\", "/")
+                        lang = _should_index_file(rel, st.st_size)
+                        if not lang:
+                            continue
+                        np = ace_common.norm_path_key(entry.path)
+                        found[np] = (entry.path, rel, lang, st.st_mtime_ns, st.st_size)
+            except OSError:
+                continue
+        return found
+
+    @staticmethod
+    def _git_status_dirty(repo_root: str) -> Optional[list[str]]:
+        """Run `git status --porcelain -uall` safely without blocking or window popups."""
+        flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+        try:
+            proc = subprocess.run(
+                ["git", "-C", repo_root, "status", "--porcelain", "-uall", "-z"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                timeout=5.0,
+                creationflags=flags,
+            )
+            if proc.returncode != 0:
+                return None
+            raw = proc.stdout.decode("utf-8", errors="replace")
+            paths: list[str] = []
+            parts = raw.split("\x00")
+            i = 0
+            while i < len(parts):
+                item = parts[i]
+                i += 1
+                if len(item) < 4:
+                    continue
+                status = item[:2]
+                rel = item[3:]
+                paths.append(os.path.abspath(os.path.join(repo_root, rel)))
+                if status[0] in ("R", "C") and i < len(parts):
+                    old_rel = parts[i]
+                    i += 1
+                    paths.append(os.path.abspath(os.path.join(repo_root, old_rel)))
+            return paths
+        except Exception:
+            return None
+
+    @staticmethod
+    def _git_head_sha(repo_root: str) -> str:
+        flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+        try:
+            proc = subprocess.run(
+                ["git", "-C", repo_root, "rev-parse", "HEAD"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                timeout=3.0,
+                creationflags=flags,
+            )
+            return proc.stdout.decode("utf-8", errors="replace").strip() if proc.returncode == 0 else ""
+        except Exception:
+            return ""
+
+    @staticmethod
+    def _git_diff_files(repo_root: str, old_sha: str, new_sha: str) -> Optional[list[str]]:
+        if not old_sha or not new_sha or old_sha == new_sha:
+            return []
+        flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+        try:
+            proc = subprocess.run(
+                ["git", "-C", repo_root, "diff", "--name-only", old_sha, new_sha],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                timeout=4.0,
+                creationflags=flags,
+            )
+            if proc.returncode != 0:
+                return None
+            out = [
+                os.path.abspath(os.path.join(repo_root, ln.strip()))
+                for ln in proc.stdout.decode("utf-8", errors="replace").splitlines()
+                if ln.strip()
+            ]
+            return out
+        except Exception:
+            return None
+
+    # -------------------- Resolution Engine (Strict 3-Rule Guard + 2-Pass Chained) --------------------
+    @staticmethod
+    def _build_file_lookup_indexes(con: sqlite3.Connection) -> dict[str, Any]:
+        """Lightweight file-path index (1 row per file, NOT per node — stays O(F) small & fast)."""
+        rows = con.execute("SELECT id, rel_path, norm_path, lang, package_or_ns, is_test FROM files").fetchall()
+        by_id: dict[int, tuple[str, str, str, str, int]] = {}
+        by_rel_lower: dict[str, int] = {}
+        by_basename_lower: dict[str, list[int]] = collections.defaultdict(list)
+        by_stem_lower: dict[str, list[int]] = collections.defaultdict(list)
+        by_pkg: dict[str, list[int]] = collections.defaultdict(list)
+        shader_files: dict[int, str] = {}
+        for fid, rel, np, lang, pkg, is_t in rows:
+            by_id[fid] = (rel, np, lang, pkg, is_t)
+            rl = rel.lower()
+            by_rel_lower[rl] = fid
+            base = os.path.basename(rl)
+            by_basename_lower[base].append(fid)
+            stem = os.path.splitext(base)[0]
+            by_stem_lower[stem].append(fid)
+            if pkg:
+                by_pkg[pkg].append(fid)
+            if lang == "glsl":
+                shader_files[fid] = rel
+        return {
+            "by_id": by_id,
+            "by_rel_lower": by_rel_lower,
+            "by_basename_lower": by_basename_lower,
+            "by_stem_lower": by_stem_lower,
+            "by_pkg": by_pkg,
+            "shader_files": shader_files,
+        }
+
+    @staticmethod
+    def _resolve_single_import(
+        src_rel: str,
+        src_lang: str,
+        raw_imp: str,
+        fidx: dict[str, Any],
+    ) -> Optional[int]:
+        """Resolve an import/include statement to a workspace file_id."""
+        by_rel = fidx["by_rel_lower"]
+        by_base = fidx["by_basename_lower"]
+        by_stem = fidx["by_stem_lower"]
+        src_dir = os.path.dirname(src_rel).replace("\\", "/")
+        ri = raw_imp.strip().replace("\\", "/")
+        if not ri:
+            return None
+
+        # 1. GLSL pack-root-relative `#include "/lib/..."` (nearest shaders/ ancestor -> file-rel -> repo root)
+        if src_lang == "glsl":
+            if ri.startswith("/"):
+                sub = ri.lstrip("/").lower()
+                # Walk up from src_dir to nearest ancestor named "shaders"
+                parts = src_dir.split("/") if src_dir else []
+                for idx in range(len(parts) - 1, -1, -1):
+                    if parts[idx].lower() == "shaders":
+                        cand = "/".join(parts[: idx + 1]).lower() + "/" + sub
+                        if cand in by_rel:
+                            return by_rel[cand]
+                # Try sibling shaders/ or parent shaderpack root
+                for idx in range(len(parts), 0, -1):
+                    cand = "/".join(parts[:idx]).lower() + "/" + sub
+                    if cand in by_rel:
+                        return by_rel[cand]
+                # Repo root
+                if sub in by_rel:
+                    return by_rel[sub]
+            else:
+                # Relative to current file first
+                joined = os.path.normpath(os.path.join(src_dir, ri)).replace("\\", "/").lstrip("./").lower()
+                if joined in by_rel:
+                    return by_rel[joined]
+                # Nearest shaders/ ancestor (and shaders/include/ for Vulkan/GLSL projects!)
+                parts = src_dir.split("/") if src_dir else []
+                for idx in range(len(parts) - 1, -1, -1):
+                    if parts[idx].lower() == "shaders":
+                        s_base = "/".join(parts[: idx + 1]).lower()
+                        for cand in (s_base + "/" + ri.lower(), s_base + "/include/" + ri.lower()):
+                            if cand in by_rel:
+                                return by_rel[cand]
+            # Suffix fallback among shaders in same top folder
+            ri_low = "/" + ri.lstrip("/").lower()
+            top = src_rel.split("/", 1)[0].lower() if "/" in src_rel else ""
+            cands = [fid for fid, srel in fidx["shader_files"].items() if ("/" + srel.lower()).endswith(ri_low)]
+            if len(cands) == 1:
+                return cands[0]
+            if cands and top:
+                same_pack = [fid for fid in cands if fidx["shader_files"][fid].lower().startswith(top + "/")]
+                if same_pack:
+                    return same_pack[0]
+            return None
+
+        # 2. C / C++ `#include`
+        if src_lang in ("c", "cpp"):
+            joined = os.path.normpath(os.path.join(src_dir, ri)).replace("\\", "/").lstrip("./").lower()
+            if joined in by_rel:
+                return by_rel[joined]
+            ri_l = ri.lower()
+            if ri_l in by_rel:
+                return by_rel[ri_l]
+            for prefix in ("include/", "src/", "ggml/include/", "ggml/src/", "common/"):
+                if (prefix + ri_l) in by_rel:
+                    return by_rel[prefix + ri_l]
+            base = os.path.basename(ri_l)
+            cands = by_base.get(base, [])
+            if len(cands) == 1:
+                return cands[0]
+            if cands:
+                suf = "/" + ri_l
+                suf_hits = [fid for fid in cands if ("/" + fidx["by_id"][fid][0].lower()).endswith(suf)]
+                if len(suf_hits) == 1:
+                    return suf_hits[0]
+            return None
+
+        # 3. Java / Kotlin
+        if src_lang in ("java", "kotlin"):
+            clean = ri[:-2] if ri.endswith(".*") else ri
+            parts = clean.split(".")
+            # Try exact path suffix `a/b/ClassName.java` (or parent class for static import)
+            for trim in (0, 1):
+                if len(parts) - trim < 1:
+                    continue
+                sub = "/".join(parts[: len(parts) - trim]).lower()
+                for ext in (".java", ".kt"):
+                    suf = "/" + sub + ext
+                    stem = parts[len(parts) - trim - 1].lower()
+                    for fid in by_stem.get(stem, []):
+                        rlow = "/" + fidx["by_id"][fid][0].lower()
+                        if rlow.endswith(suf):
+                            return fid
+            return None
+
+        # 4. Python
+        if src_lang == "python":
+            dots = len(ri) - len(ri.lstrip("."))
+            mod_part = ri.lstrip(".")
+            if dots > 0:
+                base_dir = src_dir
+                for _ in range(dots - 1):
+                    base_dir = os.path.dirname(base_dir)
+                segs = mod_part.split(".") if mod_part else []
+                for trim in (0, 1):
+                    if trim and not segs:
+                        continue
+                    rel_try = "/".join([base_dir] + segs[: len(segs) - trim]).strip("/").lower()
+                    for cand in (rel_try + ".py", rel_try + "/__init__.py"):
+                        if cand in by_rel:
+                            return by_rel[cand]
+                return None
+            segs = mod_part.split(".")
+            for trim in (0, 1):
+                if len(segs) - trim < 1:
+                    continue
+                sub = "/".join(segs[: len(segs) - trim]).lower()
+                for cand in (sub + ".py", sub + "/__init__.py"):
+                    if cand in by_rel:
+                        return by_rel[cand]
+                stem = segs[len(segs) - trim - 1].lower()
+                for fid in by_stem.get(stem, []):
+                    rl = "/" + fidx["by_id"][fid][0].lower()
+                    if rl.endswith("/" + sub + ".py") or rl.endswith("/" + sub + "/__init__.py"):
+                        return fid
+            return None
+
+        # 5. TypeScript / JavaScript
+        if src_lang in ("typescript", "tsx", "javascript"):
+            if ri.startswith("."):
+                base = os.path.normpath(os.path.join(src_dir, ri)).replace("\\", "/").lstrip("./").lower()
+                # Strip .js/.mjs in TS ESM imports
+                base_no_ext = re.sub(r"\.(?:js|mjs|cjs|jsx)$", "", base)
+                for b in (base, base_no_ext):
+                    if b in by_rel:
+                        return by_rel[b]
+                    for ext in (".ts", ".tsx", ".js", ".jsx", ".mts", ".mjs", "/index.ts", "/index.tsx", "/index.js"):
+                        if (b + ext) in by_rel:
+                            return by_rel[b + ext]
+            return None
+
+        # 6. Generic suffix match (C#, Rust, Go, Lua)
+        clean = ri.replace("::", "/").replace(".", "/").lower()
+        stem = os.path.basename(clean)
+        for fid in by_stem.get(stem, []):
+            rl = fidx["by_id"][fid][0].lower()
+            if clean in rl:
+                return fid
+        return None
+
+    @staticmethod
+    def _fetch_nodes_by_names(con: sqlite3.Connection, names: set[str]) -> dict[str, list[tuple[int, int, str, str, str, Optional[int], str, str]]]:
+        """O(k) SQLite-indexed fetch via idx_nodes_name (NEVER SELECT * FROM nodes!)."""
+        out: dict[str, list[tuple[int, int, str, str, str, Optional[int], str, str]]] = collections.defaultdict(list)
+        if not names:
+            return out
+        name_list = list(names)
+        for i in range(0, len(name_list), 500):
+            chunk = name_list[i: i + 500]
+            qmarks = ",".join("?" for _ in chunk)
+            rows = con.execute(
+                f"SELECT id, file_id, kind, name, qualname, parent_node_id, return_type, meta_json "
+                f"FROM nodes WHERE name IN ({qmarks})",
+                chunk,
+            ).fetchall()
+            for r in rows:
+                out[r[3]].append(r)
+        return out
+
+    @staticmethod
+    def _resolve_files_edges(
+        con: sqlite3.Connection,
+        parsed_by_fid: dict[int, tuple[ParsedFile, dict[int, int]]],
+        fidx: dict[str, Any],
+    ) -> None:
+        """O(k) edge resolver with Strict 3-Rule Receiver Guard + 2-Pass Chained Propagation."""
+        if not parsed_by_fid:
+            return
+
+        # 1. Resolve imports for these files first
+        imp_info_by_fid: dict[int, dict[str, Any]] = {}
+        for fid, (pf, _) in parsed_by_fid.items():
+            resolved_fids: set[int] = set()
+            external_names: set[str] = set()
+            alias_to_fid: dict[str, int] = {}
+            imp_rows = con.execute(
+                "SELECT id, raw_import, imported_name, alias, is_wildcard, is_static FROM imports WHERE file_id=?",
+                (fid,),
+            ).fetchall()
+            updates: list[tuple[Optional[int], int]] = []
+            for imp_id, raw_imp, imp_nm, alias, is_wc, is_st in imp_rows:
+                rfid = AceGraphEngine._resolve_single_import(pf.rel_path, pf.lang, raw_imp, fidx)
+                updates.append((rfid, imp_id))
+                if rfid is not None:
+                    resolved_fids.add(rfid)
+                    if alias and pf.lang not in ("glsl", "c", "cpp"):
+                        alias_to_fid[alias] = rfid
+                    if imp_nm and imp_nm != "*":
+                        alias_to_fid[imp_nm] = rfid
+                    base_stem = os.path.splitext(os.path.basename(fidx["by_id"][rfid][0]))[0]
+                    alias_to_fid[base_stem] = rfid
+                else:
+                    if alias and pf.lang not in ("glsl", "c", "cpp"):
+                        external_names.add(alias)
+                    if imp_nm and imp_nm != "*":
+                        external_names.add(imp_nm)
+                    first_seg = raw_imp.split(".")[0].split("/")[0]
+                    if first_seg:
+                        external_names.add(first_seg)
+            if updates:
+                con.executemany("UPDATE imports SET resolved_file_id=? WHERE id=?", updates)
+
+            # Transitive #include depth-2 for C/C++/GLSL
+            if pf.lang in ("c", "cpp", "glsl") and resolved_fids:
+                qmarks = ",".join("?" for _ in resolved_fids)
+                t_rows = con.execute(
+                    f"SELECT DISTINCT resolved_file_id FROM imports WHERE file_id IN ({qmarks}) AND resolved_file_id IS NOT NULL",
+                    list(resolved_fids),
+                ).fetchall()
+                for (tfid,) in t_rows:
+                    resolved_fids.add(tfid)
+
+            imp_info_by_fid[fid] = {
+                "resolved_fids": resolved_fids,
+                "external_names": external_names,
+                "alias_to_fid": alias_to_fid,
+            }
+
+        # 2. Collect ALL candidate target symbol names needed for O(k) indexed lookup
+        needed_names: set[str] = set()
+        for fid, (pf, _) in parsed_by_fid.items():
+            for rn in pf.nodes:
+                needed_names.add(rn.name)
+                if rn.return_type:
+                    needed_names.add(rn.return_type)
+                for mt in rn.meta.get("mixin_targets", []):
+                    needed_names.add(mt)
+            for re_edge in pf.raw_edges:
+                needed_names.add(re_edge.raw_target)
+                if re_edge.kind == "MIXIN_REGISTERS" and "." in re_edge.raw_target:
+                    needed_names.add(re_edge.raw_target.split(".")[-1])
+                if re_edge.receiver_type_hint:
+                    needed_names.add(re_edge.receiver_type_hint)
+                if re_edge.receiver:
+                    # Extract chain tokens (e.g. Initializer.CONFIG -> Initializer, CONFIG; getLookHelper() -> getLookHelper)
+                    for seg in re.split(r"(?:->|\.|::)", re_edge.receiver):
+                        clean_seg = seg.split("(")[0].strip("*& ")
+                        if clean_seg and clean_seg not in ("this", "self", "super", "cls"):
+                            needed_names.add(clean_seg)
+
+        # Fetch indexed nodes for Pass 1
+        nodes_by_name = AceGraphEngine._fetch_nodes_by_names(con, needed_names)
+
+        # Pass 2: collect return_type targets discovered from Pass 1 nodes (for 2-pass chained propagation!)
+        pass2_types: set[str] = set()
+        for nlist in nodes_by_name.values():
+            for r in nlist:
+                rt = r[6]
+                if rt and rt not in needed_names and rt not in EXTERNAL_COMMON_TYPES:
+                    pass2_types.add(rt)
+        if pass2_types:
+            extra_nodes = AceGraphEngine._fetch_nodes_by_names(con, pass2_types)
+            for k, v in extra_nodes.items():
+                nodes_by_name[k].extend(v)
+
+        # Build fast lookup maps from fetched candidate nodes
+        type_kinds = {"class", "interface", "enum", "record", "struct", "trait", "namespace", "mixin", "object", "impl"}
+        # workspace_types_by_name: name -> list[(node_id, file_id, qualname)]
+        ws_types: dict[str, list[tuple[int, int, str]]] = collections.defaultdict(list)
+        # members_by_parent_id: parent_node_id -> {name: list[node_row]}
+        # Also fetch parent-name mapping for members already loaded!
+        parent_ids_needed: set[int] = set()
+        for nlist in nodes_by_name.values():
+            for r in nlist:
+                if r[2] in type_kinds:
+                    ws_types[r[3]].append((r[0], r[1], r[4]))
+                if r[5] is not None:
+                    parent_ids_needed.add(r[5])
+
+        # Load parent type names & INHERITS edges for referenced classes (O(k)!)
+        type_id_to_name: dict[int, str] = {}
+        type_id_to_file: dict[int, int] = {}
+        for tname, tlist in ws_types.items():
+            for tid, tfid, _ in tlist:
+                type_id_to_name[tid] = tname
+                type_id_to_file[tid] = tfid
+        missing_pids = [pid for pid in parent_ids_needed if pid not in type_id_to_name]
+        for i in range(0, len(missing_pids), 500):
+            chunk = missing_pids[i: i + 500]
+            qm = ",".join("?" for _ in chunk)
+            for tid, tfid, tnm in con.execute(f"SELECT id, file_id, name FROM nodes WHERE id IN ({qm})", chunk):
+                type_id_to_name[tid] = tnm
+                type_id_to_file[tid] = tfid
+
+        # Map (class_name, member_name) -> list[node_row]
+        members_by_cls: dict[tuple[str, str], list[tuple[int, int, str, str, str, Optional[int], str, str]]] = collections.defaultdict(list)
+        for nm, nlist in nodes_by_name.items():
+            for r in nlist:
+                pid = r[5]
+                if pid is not None and pid in type_id_to_name:
+                    members_by_cls[(type_id_to_name[pid], nm)].append(r)
+                elif "::" in r[4]:
+                    cls_part = r[4].rsplit("::", 1)[0].split("::")[-1]
+                    members_by_cls[(cls_part, nm)].append(r)
+
+        # Build local inheritance map from current parsed files + DB for super/inherited resolution
+        inherits_by_cls: dict[str, set[str]] = collections.defaultdict(set)
+        for fid, (pf, _) in parsed_by_fid.items():
+            for re_e in pf.raw_edges:
+                if re_e.kind in ("INHERITS", "IMPLEMENTS") and re_e.src_node_idx is not None:
+                    inherits_by_cls[pf.nodes[re_e.src_node_idx].name].add(re_e.raw_target)
+        # Also pull existing DB INHERITS for any type names in ws_types
+        all_tids = list(type_id_to_name.keys())
+        for i in range(0, len(all_tids), 500):
+            chunk = all_tids[i: i + 500]
+            qm = ",".join("?" for _ in chunk)
+            for snid, rtgt in con.execute(
+                f"SELECT src_node_id, raw_target FROM edges WHERE src_node_id IN ({qm}) AND kind IN ('INHERITS','IMPLEMENTS')",
+                chunk,
+            ):
+                cnm = type_id_to_name.get(snid)
+                if cnm:
+                    inherits_by_cls[cnm].add(rtgt)
+
+        # Sibling mixins targeting same target class (for @Shadow resolution!)
+        mixins_by_target: dict[str, set[str]] = collections.defaultdict(set)
+        for fid, (pf, _) in parsed_by_fid.items():
+            for rn in pf.nodes:
+                for mt in rn.meta.get("mixin_targets", []):
+                    mixins_by_target[mt].add(rn.name)
+
+        def _is_shadow(node_row: tuple[Any, ...]) -> bool:
+            return '"shadow": true' in node_row[7]
+
+        def _is_decl(node_row: tuple[Any, ...]) -> bool:
+            return '"is_decl": true' in node_row[7]
+
+        def _pick_best(
+            cands: list[tuple[Any, ...]],
+            prefer_fids: set[int],
+            src_pkg: str,
+            call_arity: Optional[int] = None,
+            prefer_field: bool = False,
+        ) -> tuple[Any, ...]:
+            if len(cands) == 1:
+                return cands[0]
+
+            arity_needle = f'"arity": {call_arity}' if call_arity is not None else ""
+
+            def _score(r: tuple[Any, ...]) -> tuple[int, int, int, int, int, int]:
+                # Prefer matching arity (GLSL overloads), field kind if requested, non-shadow, non-decl, imported/same file, same package
+                ar_hit = 1 if (arity_needle and arity_needle in r[7]) else 0
+                fld_hit = 1 if (prefer_field and r[2] == "field") else 0
+                ns = 0 if _is_shadow(r) else 1
+                nd = 0 if _is_decl(r) else 1
+                pf_hit = 1 if r[1] in prefer_fids else 0
+                pkg_hit = 1 if (src_pkg and fidx["by_id"].get(r[1], ("", "", "", "", 0))[3] == src_pkg) else 0
+                return (ar_hit, fld_hit, ns, nd, pf_hit, pkg_hit)
+
+            return max(cands, key=_score)
+
+        def _find_member_in_hierarchy(
+            cls_name: str,
+            mem_name: str,
+            include_self: bool,
+            prefer_fids: set[int],
+            src_pkg: str,
+            prefer_field: bool = False,
+        ) -> Optional[tuple[Any, ...]]:
+            visited: set[str] = set()
+            q: collections.deque[str] = collections.deque()
+            if include_self:
+                q.append(cls_name)
+            else:
+                for b in inherits_by_cls.get(cls_name, ()):
+                    q.append(b)
+            while q:
+                cur = q.popleft()
+                if cur in visited:
+                    continue
+                visited.add(cur)
+                hits = [r for r in members_by_cls.get((cur, mem_name), []) if not _is_shadow(r)]
+                if prefer_field:
+                    fld_only = [r for r in hits if r[2] == "field"]
+                    if fld_only:
+                        return _pick_best(fld_only, prefer_fids, src_pkg, prefer_field=True)
+                if hits:
+                    return _pick_best(hits, prefer_fids, src_pkg, prefer_field=prefer_field)
+                for b in inherits_by_cls.get(cur, ()):
+                    if b not in visited:
+                        q.append(b)
+            return None
+
+        # Precompute fast shader path lookup for JSON_CONFIGURES_SHADER resolution
+        shader_by_rel_lower: dict[str, int] = {srel.lower(): sfid for sfid, srel in fidx["shader_files"].items()}
+        stage_exts_map: dict[str, tuple[str, ...]] = {
+            "vertex": (".vsh", ".vert", ".glsl"),
+            "fragment": (".fsh", ".frag", ".glsl"),
+            "compute": (".comp", ".glsl"),
+        }
+
+        def _resolve_json_shader_file(json_rel: str, stage: str, raw_ref: str, implicit: bool) -> Optional[int]:
+            clean = raw_ref.split(":", 1)[-1].strip().replace("\\", "/").lstrip("/")
+            if not clean:
+                return None
+            exts = stage_exts_map.get(stage, (".vsh", ".fsh", ".comp", ".glsl"))
+            jdir = os.path.dirname(json_rel).replace("\\", "/")
+            jdir_l = jdir.lower()
+            clean_l = clean.lower()
+            base_l = os.path.basename(clean_l)
+            has_ext = os.path.splitext(base_l)[1] in SHADER_EXTS
+
+            if implicit:
+                for ext in exts:
+                    cand = f"{jdir_l}/{clean_l}{ext}" if jdir_l else f"{clean_l}{ext}"
+                    if cand in shader_by_rel_lower:
+                        return shader_by_rel_lower[cand]
+                return None
+
+            # Locate nearest shaders/ ancestor
+            parts = jdir.split("/") if jdir else []
+            sroot_l = ""
+            for idx_p in range(len(parts) - 1, -1, -1):
+                if parts[idx_p].lower() == "shaders":
+                    sroot_l = "/".join(parts[: idx_p + 1]).lower()
+                    break
+
+            cands: list[str] = []
+            if has_ext:
+                if jdir_l:
+                    cands.append(f"{jdir_l}/{clean_l}")
+                if sroot_l:
+                    cands.append(f"{sroot_l}/{clean_l}")
+                cands.append(clean_l)
+            else:
+                for ext in exts:
+                    if jdir_l:
+                        cands.append(f"{jdir_l}/{clean_l}{ext}")
+                        cands.append(f"{jdir_l}/{base_l}{ext}")
+                    if sroot_l:
+                        cands.append(f"{sroot_l}/{clean_l}{ext}")
+                        cands.append(f"{sroot_l}/{clean_l}/{base_l}{ext}")
+                        cands.append(f"{sroot_l}/core/{clean_l}/{base_l}{ext}")
+                        cands.append(f"{sroot_l}/basic/{clean_l}/{base_l}{ext}")
+                        cands.append(f"{sroot_l}/core/{base_l}/{base_l}{ext}")
+                        cands.append(f"{sroot_l}/basic/{base_l}/{base_l}{ext}")
+                        cands.append(f"{sroot_l}/include/{clean_l}{ext}")
+
+            for c in cands:
+                if c in shader_by_rel_lower:
+                    return shader_by_rel_lower[c]
+
+            # Suffix fallback among workspace shader files
+            suffixes = [f"/{clean_l}"] if has_ext else [f"/{clean_l}{e}" for e in exts] + [f"/{base_l}{e}" for e in exts]
+            for suf in suffixes:
+                hits = [sfid for srl, sfid in shader_by_rel_lower.items() if ("/" + srl).endswith(suf)]
+                if len(hits) == 1:
+                    return hits[0]
+                if hits and sroot_l:
+                    in_root = [sfid for sfid in hits if fidx["shader_files"][sfid].lower().startswith(sroot_l + "/")]
+                    if in_root:
+                        return in_root[0]
+                if hits:
+                    return hits[0]
+            return None
+
+        # 3. Resolve edges for each file and batch-insert
+        edges_to_insert: list[tuple[Any, ...]] = []
+        unresolved_to_insert: list[tuple[int, str]] = []
+
+        for fid, (pf, idx_to_nid) in parsed_by_fid.items():
+            imp_info = imp_info_by_fid[fid]
+            resolved_fids: set[int] = imp_info["resolved_fids"]
+            ext_names: set[str] = imp_info["external_names"]
+            alias_to_fid: dict[str, int] = imp_info["alias_to_fid"]
+            prefer_fids = resolved_fids | {fid}
+            pkg_fids = set(fidx["by_pkg"].get(pf.package_or_ns, [])) if pf.package_or_ns else set()
+
+            # Build per-file map of class temp_idx -> (class_name, mixin_targets)
+            cls_info_local: dict[int, tuple[str, list[str]]] = {}
+            for rn in pf.nodes:
+                if rn.kind in type_kinds:
+                    cls_info_local[rn.temp_idx] = (rn.name, list(rn.meta.get("mixin_targets", [])))
+
+            # Map C/C++ header decl <-> cpp def partners (`DECL_DEF`)
+            if pf.lang in ("c", "cpp"):
+                for rn in pf.nodes:
+                    if rn.kind in ("function", "method") and not rn.meta.get("is_decl", False):
+                        snid = idx_to_nid.get(rn.temp_idx)
+                        has_scope = "::" in rn.qualname
+                        for cand in nodes_by_name.get(rn.name, []):
+                            if cand[1] != fid and _is_decl(cand):
+                                if has_scope:
+                                    match_ok = (cand[4] == rn.qualname)
+                                else:
+                                    match_ok = ("::" not in cand[4] and cand[3] == rn.name)
+                                if match_ok:
+                                    edges_to_insert.append((
+                                        snid, fid, cand[0], cand[1], "DECL_DEF", rn.qualname, "", "",
+                                        rn.start_line, 0.99, "ast_decl_def", "{}",
+                                    ))
+
+            # Link test files (`TESTS` edges to imported/called non-test files)
+            test_linked_fids: set[int] = set()
+            if pf.is_test:
+                for rfid in resolved_fids:
+                    info = fidx["by_id"].get(rfid)
+                    if info and not info[4]:
+                        test_linked_fids.add(rfid)
+
+            for re_e in pf.raw_edges:
+                snid = idx_to_nid.get(re_e.src_node_idx) if re_e.src_node_idx is not None else None
+                kind = re_e.kind
+                tgt = re_e.raw_target
+                recv = re_e.receiver
+                hint = re_e.receiver_type_hint
+                meta_j = json.dumps(re_e.meta, ensure_ascii=False) if re_e.meta else "{}"
+
+                # Domain edges that are ALWAYS retained (even for external targets like vanilla MC classes!)
+                if kind == "MIXIN_TARGETS":
+                    dst_nid, dst_fid = None, None
+                    if recv and tgt:
+                        # Mixin hook targeting Class.method
+                        hit = _find_member_in_hierarchy(recv, tgt, True, prefer_fids, pf.package_or_ns)
+                        if hit:
+                            dst_nid, dst_fid = hit[0], hit[1]
+                        elif recv in ws_types:
+                            dst_nid, dst_fid = ws_types[recv][0][0], ws_types[recv][0][1]
+                    elif tgt in ws_types:
+                        dst_nid, dst_fid = ws_types[tgt][0][0], ws_types[tgt][0][1]
+                    edges_to_insert.append((
+                        snid, fid, dst_nid, dst_fid, "MIXIN_TARGETS", tgt, recv, hint,
+                        re_e.line, 0.96 if dst_nid else 0.90, "ast_mixin_exact", meta_j,
+                    ))
+                    continue
+
+                if kind == "SHADER_BINDS":
+                    dst_fid = None
+                    if re_e.meta.get("role") == "ref":
+                        tl = tgt.lower()
+                        for sfid, srel in fidx["shader_files"].items():
+                            srl = srel.lower()
+                            if srl.endswith(tl) or os.path.basename(srl) == os.path.basename(tl):
+                                dst_fid = sfid
+                                break
+                        # Only keep ref edges that actually matched a workspace shader or look like shader paths
+                        if dst_fid is None and not tl.endswith((".glsl", ".vsh", ".fsh", ".comp", ".vert", ".frag", ".spv")):
+                            continue
+                    edges_to_insert.append((
+                        snid, fid, None, dst_fid, "SHADER_BINDS", tgt, recv, hint,
+                        re_e.line, 0.95 if dst_fid else 0.92, "ast_shader_ref" if re_e.meta.get("role") == "ref" else "ast_shader_decl", meta_j,
+                    ))
+                    continue
+
+                if kind == "JSON_CONFIGURES_SHADER":
+                    stage = str(re_e.meta.get("stage") or recv or "fragment")
+                    is_implicit = bool(re_e.meta.get("implicit", False))
+                    dst_fid = _resolve_json_shader_file(pf.rel_path, stage, tgt, is_implicit)
+                    if is_implicit and dst_fid is None:
+                        continue
+                    edges_to_insert.append((
+                        None, fid, None, dst_fid, "JSON_CONFIGURES_SHADER", tgt, stage, "",
+                        re_e.line, 0.98 if dst_fid is not None else 0.72, "ast_json_shader", meta_j,
+                    ))
+                    continue
+
+                if kind == "MIXIN_REGISTERS":
+                    dst_nid, dst_fid = None, None
+                    simple_cls = recv or tgt.split(".")[-1]
+                    dot_fqn_low = tgt.lower()
+                    fqn_raw = str(re_e.meta.get("fqn") or tgt)
+                    outer_rel_suf = "/" + fqn_raw.split("$")[0].replace(".", "/").lower() + ".java"
+                    cands = [r for r in nodes_by_name.get(simple_cls, []) if r[2] in ("mixin", "class", "interface", "enum", "record")]
+                    if cands:
+                        best_m = None
+                        for r in cands:
+                            if r[4].lower() == dot_fqn_low:
+                                best_m = r
+                                break
+                        if best_m is None:
+                            for r in cands:
+                                if r[4].lower().endswith("." + dot_fqn_low):
+                                    best_m = r
+                                    break
+                        if best_m is None:
+                            for r in cands:
+                                if ("/" + fidx["by_id"].get(r[1], ("", "", "", "", 0))[0].lower()).endswith(outer_rel_suf):
+                                    best_m = r
+                                    break
+                        if best_m is None and len(cands) == 1:
+                            best_m = cands[0]
+                        if best_m is not None:
+                            dst_nid, dst_fid = best_m[0], best_m[1]
+                    edges_to_insert.append((
+                        None, fid, dst_nid, dst_fid, "MIXIN_REGISTERS", tgt, simple_cls, hint,
+                        re_e.line, 0.98 if dst_nid is not None else 0.85, "ast_mixin_json", meta_j,
+                    ))
+                    continue
+
+                if kind in ("INHERITS", "IMPLEMENTS"):
+                    dst_nid, dst_fid = None, None
+                    if tgt in ws_types:
+                        # Prefer imported/same-file/same-pkg type
+                        best_t = max(
+                            ws_types[tgt],
+                            key=lambda x: (1 if x[1] in prefer_fids else 0, 1 if x[1] in pkg_fids else 0),
+                        )
+                        dst_nid, dst_fid = best_t[0], best_t[1]
+                    edges_to_insert.append((
+                        snid, fid, dst_nid, dst_fid, kind, tgt, recv, hint,
+                        re_e.line, 0.97 if dst_nid else 0.85, "ast_hierarchy", meta_j,
+                    ))
+                    continue
+
+                # ---- Enclosing class context (shared by WRITES_FIELD/RESETS_FIELD and CALLS) ----
+                enc_rn = pf.nodes[re_e.src_node_idx] if re_e.src_node_idx is not None else None
+                enclosing_cls_name = ""
+                enclosing_mixin_targets: list[str] = []
+                if enc_rn is not None:
+                    if enc_rn.temp_idx in cls_info_local:
+                        enclosing_cls_name, enclosing_mixin_targets = cls_info_local[enc_rn.temp_idx]
+                    elif enc_rn.parent_idx is not None and enc_rn.parent_idx in cls_info_local:
+                        enclosing_cls_name, enclosing_mixin_targets = cls_info_local[enc_rn.parent_idx]
+
+                if kind in ("WRITES_FIELD", "RESETS_FIELD"):
+                    f_row: Optional[tuple[Any, ...]] = None
+                    own_recv = recv in ("", "this", "self", "cls", enclosing_cls_name)
+                    if own_recv and enclosing_cls_name:
+                        f_row = _find_member_in_hierarchy(enclosing_cls_name, tgt, True, prefer_fids, pf.package_or_ns, prefer_field=True)
+                        if f_row is None and enclosing_mixin_targets:
+                            for mt in enclosing_mixin_targets:
+                                f_row = _find_member_in_hierarchy(mt, tgt, True, prefer_fids, pf.package_or_ns, prefer_field=True)
+                                if f_row is not None:
+                                    break
+                    if f_row is None and hint and hint in ws_types:
+                        f_row = _find_member_in_hierarchy(hint, tgt, True, prefer_fids, pf.package_or_ns, prefer_field=True)
+                    if f_row is None and recv:
+                        clean_r = recv.split("::")[-1].strip()
+                        if clean_r in ws_types:
+                            f_row = _find_member_in_hierarchy(clean_r, tgt, True, prefer_fids, pf.package_or_ns, prefer_field=True)
+                        elif clean_r in alias_to_fid:
+                            afid = alias_to_fid[clean_r]
+                            ahits = [r for r in nodes_by_name.get(tgt, []) if r[1] == afid and r[2] in ("field", "constant")]
+                            if ahits:
+                                f_row = _pick_best(ahits, prefer_fids, pf.package_or_ns, prefer_field=True)
+                    if f_row is not None:
+                        edges_to_insert.append((
+                            snid, fid, f_row[0], f_row[1], kind, tgt, recv, hint,
+                            re_e.line, 0.96, "ast_field_write", meta_j,
+                        ))
+                    elif own_recv or (hint and hint in ws_types) or (recv and recv.split("::")[-1].strip() in ws_types):
+                        # Keep self/this/workspace-typed field mutations even for inherited external/shadow fields
+                        fallback_dfid = fid if own_recv else None
+                        edges_to_insert.append((
+                            snid, fid, None, fallback_dfid, kind, tgt, recv, hint,
+                            re_e.line, 0.82, "ast_field_write_unlinked", meta_j,
+                        ))
+                    continue
+
+                # ---- CALLS resolution with Strict 3-Rule Receiver Guard + 2-Pass Chained Propagation ----
+                call_arity: Optional[int] = re_e.meta.get("arity") if (pf.lang == "glsl" and "arity" in re_e.meta) else None
+
+                resolved_row: Optional[tuple[Any, ...]] = None
+                conf = 0.0
+                rmode = ""
+                blocked_external = False
+
+                # Special rule: `super` receiver MUST NEVER match enclosing class itself!
+                if recv in ("super", "super()"):
+                    if enclosing_cls_name:
+                        resolved_row = _find_member_in_hierarchy(enclosing_cls_name, tgt, False, prefer_fids, pf.package_or_ns)
+                        if resolved_row:
+                            conf, rmode = 0.94, "ast_super_inherited"
+                        else:
+                            blocked_external = True
+                    else:
+                        blocked_external = True
+
+                # Rule: Mixin @Shadow redirection + Same-class / Same-file
+                if not resolved_row and not blocked_external and recv in ("", "this", "self", "cls", enclosing_cls_name):
+                    # Check if calling a @Shadow method inside a @Mixin class -> redirect to target class or sibling mixin!
+                    if enclosing_mixin_targets:
+                        is_local_shadow = any(
+                            n.name == tgt and n.meta.get("shadow")
+                            for n in pf.nodes
+                            if n.parent_idx == (enc_rn.parent_idx if enc_rn and enc_rn.kind in ("method", "constructor") else (enc_rn.temp_idx if enc_rn else -1))
+                        )
+                        is_local_real = any(
+                            n.name == tgt and not n.meta.get("shadow") and n.kind in ("method", "function")
+                            for n in pf.nodes
+                            if n.parent_idx == (enc_rn.parent_idx if enc_rn and enc_rn.kind in ("method", "constructor") else (enc_rn.temp_idx if enc_rn else -1))
+                        )
+                        if is_local_shadow or not is_local_real:
+                            for mt in enclosing_mixin_targets:
+                                hit = _find_member_in_hierarchy(mt, tgt, True, prefer_fids, pf.package_or_ns)
+                                if hit:
+                                    resolved_row = hit
+                                    conf, rmode = 0.95, "ast_mixin_shadow"
+                                    break
+                                # Check sibling mixins targeting same class
+                                for sib in mixins_by_target.get(mt, ()):
+                                    if sib != enclosing_cls_name:
+                                        sib_hits = [r for r in members_by_cls.get((sib, tgt), []) if not _is_shadow(r)]
+                                        if sib_hits:
+                                            resolved_row = _pick_best(sib_hits, prefer_fids, pf.package_or_ns)
+                                            conf, rmode = 0.92, "ast_mixin_sibling"
+                                            break
+                                if resolved_row:
+                                    break
+
+                    if not resolved_row and enclosing_cls_name:
+                        hit = _find_member_in_hierarchy(enclosing_cls_name, tgt, True, prefer_fids, pf.package_or_ns)
+                        if hit:
+                            resolved_row = hit
+                            conf = 0.98 if hit[1] == fid else 0.94
+                            rmode = "ast_same_class" if hit[1] == fid else "ast_inherited"
+
+                    if not resolved_row and recv == "":
+                        # Same-file top-level symbol
+                        same_f = [r for r in nodes_by_name.get(tgt, []) if r[1] == fid and not _is_shadow(r)]
+                        if same_f:
+                            resolved_row = _pick_best(same_f, prefer_fids, pf.package_or_ns, call_arity=call_arity)
+                            conf, rmode = 0.96, "ast_same_file"
+
+                # Guard A: Known receiver type hint
+                if not resolved_row and not blocked_external and hint:
+                    if hint in ws_types:
+                        hit = _find_member_in_hierarchy(hint, tgt, True, prefer_fids, pf.package_or_ns)
+                        if hit:
+                            resolved_row = hit
+                            conf, rmode = 0.95, "ast_receiver_typed"
+                        else:
+                            blocked_external = True
+                    else:
+                        # Guard A: External known type -> NEVER fall back!
+                        blocked_external = True
+
+                # 2-Pass Chained Receiver Propagation (`Initializer.CONFIG.writeChecked()`, `this.getLookHelper().readFromNBT()`)
+                if not resolved_row and not blocked_external and recv and ("." in recv or "->" in recv or "(" in recv):
+                    segs = [s.strip() for s in re.split(r"(?:->|\.)", recv) if s.strip()]
+                    cur_type = ""
+                    for seg in segs:
+                        if seg in ("this", "self"):
+                            cur_type = enclosing_cls_name
+                            continue
+                        is_call_seg = "(" in seg
+                        seg_nm = seg.split("(")[0].strip("*& ")
+                        if not seg_nm:
+                            cur_type = ""
+                            break
+                        if not cur_type:
+                            if seg_nm in ws_types:
+                                cur_type = seg_nm
+                            elif seg_nm in EXTERNAL_COMMON_RECEIVERS or seg_nm in ext_names:
+                                blocked_external = True
+                                cur_type = ""
+                                break
+                            elif is_call_seg:
+                                # Bare method/function call at chain start e.g. getLookHelper().readFromNBT()
+                                cands = [r for r in nodes_by_name.get(seg_nm, []) if r[6] and not _is_shadow(r)]
+                                if enclosing_cls_name:
+                                    cls_c = [r for r in members_by_cls.get((enclosing_cls_name, seg_nm), []) if r[6]]
+                                    if cls_c:
+                                        cands = cls_c
+                                if cands:
+                                    best_c = _pick_best(cands, prefer_fids, pf.package_or_ns)
+                                    cur_type = best_c[6]
+                                else:
+                                    cur_type = ""
+                                    break
+                            else:
+                                cur_type = ""
+                                break
+                        else:
+                            # Look up field/method `seg_nm` on `cur_type`
+                            hit = _find_member_in_hierarchy(cur_type, seg_nm, True, prefer_fids, pf.package_or_ns)
+                            if hit and hit[6]:
+                                cur_type = hit[6]
+                            else:
+                                cur_type = ""
+                                break
+                    if cur_type:
+                        if cur_type in ws_types:
+                            hit = _find_member_in_hierarchy(cur_type, tgt, True, prefer_fids, pf.package_or_ns)
+                            if hit:
+                                resolved_row = hit
+                                conf, rmode = 0.92, "ast_chained_typed"
+                        elif cur_type in EXTERNAL_COMMON_TYPES:
+                            blocked_external = True
+
+                # Guard B: External Import / Stdlib Receiver
+                if not resolved_row and not blocked_external and recv:
+                    base_recv = re.split(r"(?:->|\.|::)", recv)[0].split("(")[0].strip("*& ")
+                    if base_recv in EXTERNAL_COMMON_RECEIVERS or base_recv in ext_names or base_recv.endswith(("_RE", "_PATTERN", "_RX")):
+                        blocked_external = True
+
+                # Explicit static class / module / import-alias receiver (`ace_common.ace_repo_id()`, `ClassName.staticFn()`)
+                if not resolved_row and not blocked_external and recv:
+                    clean_recv = recv.split("::")[-1].strip()
+                    if clean_recv in ws_types:
+                        hit = _find_member_in_hierarchy(clean_recv, tgt, True, prefer_fids, pf.package_or_ns)
+                        if hit:
+                            resolved_row = hit
+                            conf, rmode = 0.95, "ast_imported_exact"
+                    elif clean_recv in alias_to_fid:
+                        afid = alias_to_fid[clean_recv]
+                        ahits = [r for r in nodes_by_name.get(tgt, []) if r[1] == afid and not _is_shadow(r)]
+                        if ahits:
+                            resolved_row = _pick_best(ahits, prefer_fids, pf.package_or_ns)
+                            conf, rmode = 0.94, "ast_imported_exact"
+
+                # Bare call (`recv == ""`): direct imports -> same package -> unique workspace match (excluding builtins!)
+                if not resolved_row and not blocked_external and recv == "":
+                    imp_hits = [r for r in nodes_by_name.get(tgt, []) if r[1] in resolved_fids and not _is_shadow(r)]
+                    if imp_hits:
+                        resolved_row = _pick_best(imp_hits, prefer_fids, pf.package_or_ns, call_arity=call_arity)
+                        conf = 0.94 if not re_e.meta.get("ref_kind") else 0.82
+                        rmode = "ast_imported_exact" if not re_e.meta.get("ref_kind") else f"ast_{re_e.meta['ref_kind']}_ref"
+                    elif pkg_fids:
+                        pkg_hits = [r for r in nodes_by_name.get(tgt, []) if r[1] in pkg_fids and not _is_shadow(r)]
+                        if pkg_hits:
+                            resolved_row = _pick_best(pkg_hits, prefer_fids, pf.package_or_ns, call_arity=call_arity)
+                            conf = 0.88 if not re_e.meta.get("ref_kind") else 0.80
+                            rmode = "ast_same_package" if not re_e.meta.get("ref_kind") else f"ast_{re_e.meta['ref_kind']}_ref"
+                    if not resolved_row and tgt not in EXTERNAL_BUILTIN_FUNCS and len(tgt) >= 3:
+                        # Same-language-family unique workspace symbol (crucial for C/C++ cross-header & callbacks)
+                        lang_fam = {"c", "cpp"} if pf.lang in ("c", "cpp") else {pf.lang}
+                        ws_cands = [
+                            r for r in nodes_by_name.get(tgt, [])
+                            if not _is_shadow(r)
+                            and fidx["by_id"].get(r[1], ("", "", "", "", 0))[2] in lang_fam
+                            and r[2] in ("function", "method", "class", "struct", "macro", "constructor", "mixin")
+                        ]
+                        # For C/C++, header decl + cpp def of the same qualname count as 1 logical symbol!
+                        unique_quals = {r[4] for r in ws_cands}
+                        if len(unique_quals) == 1 and ws_cands:
+                            resolved_row = _pick_best(ws_cands, prefer_fids, pf.package_or_ns, call_arity=call_arity)
+                            conf = 0.84 if not re_e.meta.get("ref_kind") else 0.78
+                            rmode = "ast_unique_bare" if not re_e.meta.get("ref_kind") else f"ast_{re_e.meta['ref_kind']}_ref"
+
+                # Guard C: Unimported cross-package non-empty untyped receiver -> BLOCK (do NOT pollute!)
+                if resolved_row is not None:
+                    # C/C++ decl->def promotion: if call matched a header prototype, link directly to unique .cpp definition!
+                    if pf.lang in ("c", "cpp") and _is_decl(resolved_row):
+                        defs = [
+                            r for r in nodes_by_name.get(resolved_row[3], [])
+                            if not _is_decl(r) and r[4] == resolved_row[4]
+                        ]
+                        if len(defs) == 1:
+                            resolved_row = defs[0]
+                    dst_nid, dst_fid = resolved_row[0], resolved_row[1]
+                    edges_to_insert.append((
+                        snid, fid, dst_nid, dst_fid, "CALLS", tgt, recv, hint,
+                        re_e.line, conf, rmode, meta_j,
+                    ))
+                    if pf.is_test and dst_fid != fid:
+                        dinfo = fidx["by_id"].get(dst_fid)
+                        if dinfo and not dinfo[4]:
+                            test_linked_fids.add(dst_fid)
+                else:
+                    # Bounded unresolved_refs insertion (Rule 2): NEVER store stdlib/common external calls!
+                    if (
+                        not blocked_external
+                        and not re_e.meta.get("ref_kind")
+                        and len(tgt) >= 3
+                        and tgt not in EXTERNAL_BUILTIN_FUNCS
+                        and (recv == "" or recv in ("this", "self") or recv in ws_types or recv in alias_to_fid)
+                    ):
+                        unresolved_to_insert.append((fid, tgt))
+
+            # Emit TESTS edges for test files
+            for tfid in test_linked_fids:
+                trel = fidx["by_id"][tfid][0]
+                edges_to_insert.append((
+                    None, fid, None, tfid, "TESTS", trel, "", "",
+                    1, 0.90, "ast_test_link", "{}",
+                ))
+
+        if edges_to_insert:
+            con.executemany(
+                "INSERT INTO edges(src_node_id, src_file_id, dst_node_id, dst_file_id, kind, raw_target, receiver, receiver_type_hint, line, confidence, resolution_mode, meta_json) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                edges_to_insert,
+            )
+        if unresolved_to_insert:
+            con.executemany(
+                "INSERT OR IGNORE INTO unresolved_refs(src_file_id, raw_target) VALUES (?, ?)",
+                unresolved_to_insert,
+            )
+
+    @staticmethod
+    def _insert_parsed_file_rows(con: sqlite3.Connection, pf: ParsedFile, now_ns: int, existing_fid: Optional[int] = None) -> tuple[int, dict[int, int]]:
+        """Insert/update file metadata and insert its nodes & imports (NO INSERT OR REPLACE!)."""
+        if existing_fid is not None:
+            fid = existing_fid
+            con.execute(
+                "UPDATE files SET rel_path=?, lang=?, mtime_ns=?, size_bytes=?, content_sha1=?, indexed_at_ns=?, package_or_ns=?, is_test=?, parse_ms=?, error_count=? WHERE id=?",
+                (pf.rel_path, pf.lang, pf.mtime_ns, pf.size_bytes, pf.content_sha1, now_ns, pf.package_or_ns, pf.is_test, pf.parse_ms, pf.error_count, fid),
+            )
+            # Delete outgoing edges, imports, unresolved_refs, and nodes (triggers update nodes_fts; incoming edges get dst_node_id=NULL while keeping dst_file_id=fid!)
+            con.execute("DELETE FROM edges WHERE src_file_id=?", (fid,))
+            con.execute("DELETE FROM imports WHERE file_id=?", (fid,))
+            con.execute("DELETE FROM unresolved_refs WHERE src_file_id=?", (fid,))
+            con.execute("DELETE FROM nodes WHERE file_id=?", (fid,))
+        else:
+            cur = con.execute(
+                "INSERT INTO files(rel_path, norm_path, lang, mtime_ns, size_bytes, content_sha1, indexed_at_ns, package_or_ns, is_test, parse_ms, error_count) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (pf.rel_path, pf.norm_path, pf.lang, pf.mtime_ns, pf.size_bytes, pf.content_sha1, now_ns, pf.package_or_ns, pf.is_test, pf.parse_ms, pf.error_count),
+            )
+            fid = int(cur.lastrowid)
+
+        idx_to_nid: dict[int, int] = {}
+        for rn in pf.nodes:
+            parent_nid = idx_to_nid.get(rn.parent_idx) if rn.parent_idx is not None else None
+            cur = con.execute(
+                "INSERT INTO nodes(file_id, kind, name, qualname, parent_node_id, signature, return_type, modifiers, start_line, end_line, body_sha1, meta_json) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    fid, rn.kind, rn.name, rn.qualname, parent_nid, rn.signature,
+                    rn.return_type, rn.modifiers, rn.start_line, rn.end_line,
+                    rn.body_sha1, json.dumps(rn.meta, ensure_ascii=False) if rn.meta else "{}",
+                ),
+            )
+            idx_to_nid[rn.temp_idx] = int(cur.lastrowid)
+
+        if pf.imports:
+            con.executemany(
+                "INSERT INTO imports(file_id, raw_import, imported_name, alias, is_wildcard, is_static, resolved_file_id, line) "
+                "VALUES (?, ?, ?, ?, ?, ?, NULL, ?)",
+                [(fid, im.raw_import, im.imported_name, im.alias, im.is_wildcard, im.is_static, im.line) for im in pf.imports],
+            )
+        return fid, idx_to_nid
+
+    @staticmethod
+    def _compute_file_metrics(con: sqlite3.Connection, repo_root: str, is_git: bool) -> None:
+        """Compute file-level PageRank (15 iters), in/out degrees, and optional 30d git churn."""
+        fids = [r[0] for r in con.execute("SELECT id FROM files").fetchall()]
+        n = len(fids)
+        if n == 0:
+            return
+        adj: dict[int, set[int]] = {fid: set() for fid in fids}
+        in_deg: dict[int, int] = {fid: 0 for fid in fids}
+        for s, d in con.execute("SELECT DISTINCT src_file_id, dst_file_id FROM edges WHERE dst_file_id IS NOT NULL AND src_file_id != dst_file_id"):
+            if s in adj and d in adj:
+                adj[s].add(d)
+        for s, d in con.execute("SELECT DISTINCT file_id, resolved_file_id FROM imports WHERE resolved_file_id IS NOT NULL AND file_id != resolved_file_id"):
+            if s in adj and d in adj:
+                adj[s].add(d)
+        for s, dsts in adj.items():
+            for d in dsts:
+                in_deg[d] += 1
+
+        # 15-iteration damped PageRank
+        damping = 0.85
+        pr = {fid: 1.0 / n for fid in fids}
+        for _ in range(15):
+            new_pr = {fid: (1.0 - damping) / n for fid in fids}
+            sink = sum(pr[fid] for fid in fids if not adj[fid])
+            sink_share = damping * sink / n
+            for fid in fids:
+                new_pr[fid] += sink_share
+            for s, dsts in adj.items():
+                if dsts:
+                    share = damping * pr[s] / len(dsts)
+                    for d in dsts:
+                        new_pr[d] += share
+            pr = new_pr
+
+        # Optional fast 30-day git churn
+        churn_by_rel: dict[str, int] = collections.Counter()
+        if is_git:
+            flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+            try:
+                proc = subprocess.run(
+                    ["git", "-C", repo_root, "log", "--since=30 days ago", "--name-only", "--pretty=format:"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    timeout=3.0,
+                    creationflags=flags,
+                )
+                if proc.returncode == 0:
+                    for ln in proc.stdout.decode("utf-8", errors="replace").splitlines():
+                        p = ln.strip().replace("\\", "/")
+                        if p:
+                            churn_by_rel[p.lower()] += 1
+            except Exception:
+                pass
+
+        rel_by_fid = {r[0]: r[1].lower() for r in con.execute("SELECT id, rel_path FROM files").fetchall()}
+        con.execute("DELETE FROM file_metrics")
+        con.executemany(
+            "INSERT INTO file_metrics(file_id, pagerank, in_deg, out_deg, churn_30d) VALUES (?, ?, ?, ?, ?)",
+            [(fid, round(pr[fid] * n, 4), in_deg[fid], len(adj[fid]), churn_by_rel.get(rel_by_fid.get(fid, ""), 0)) for fid in fids],
+        )
+
+    # -------------------- 4-Rule O(k) Incremental Sync --------------------
+    def sync(self, root_dir: str, force_sync: bool = False, focus_paths: list[str] | None = None) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        repo_id, repo_root, db_path = self.db_path_for(root_dir)
+        is_git = ace_common.find_git_root_fast(repo_root) is not None
+        db_key = str(db_path)
+
+        with _get_db_lock(db_path):
+            con = self._open_db(db_path)
+            try:
+                meta_map = dict(con.execute("SELECT key, value FROM repo_meta").fetchall())
+                cold_built = meta_map.get("cold_built") == "1"
+                now_ts = time.time()
+                now_ns = time.time_ns()
+
+                if not cold_built:
+                    # ---- COLD BUILD (4-thread GIL-releasing Tree-sitter QueryCursor!) ----
+                    disk_files = self._scan_workspace_files(repo_root)
+                    items = list(disk_files.values())
+                    parsed: list[ParsedFile] = []
+                    # Pre-warm Tree-sitter on main thread before spawning worker pool (zero race!)
+                    ace_common.load_venv_treesitter()
+                    if len(items) >= 16:
+                        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+                            futs = [
+                                ex.submit(parse_file_to_graph, ap, rp, ace_common.norm_path_key(ap), lg, mt, sz)
+                                for ap, rp, lg, mt, sz in items
+                            ]
+                            for fut in futs:
+                                pf = fut.result()
+                                if pf is not None:
+                                    parsed.append(pf)
+                    else:
+                        for ap, rp, lg, mt, sz in items:
+                            pf = parse_file_to_graph(ap, rp, ace_common.norm_path_key(ap), lg, mt, sz)
+                            if pf is not None:
+                                parsed.append(pf)
+
+                    con.execute("BEGIN IMMEDIATE")
+                    try:
+                        parsed_by_fid: dict[int, tuple[ParsedFile, dict[int, int]]] = {}
+                        for pf in parsed:
+                            fid, idx_map = self._insert_parsed_file_rows(con, pf, now_ns, None)
+                            parsed_by_fid[fid] = (pf, idx_map)
+                        fidx = self._build_file_lookup_indexes(con)
+                        self._resolve_files_edges(con, parsed_by_fid, fidx)
+                        self._compute_file_metrics(con, repo_root, is_git)
+                        head_sha = self._git_head_sha(repo_root) if is_git else ""
+                        con.executemany(
+                            "INSERT OR REPLACE INTO repo_meta(key, value) VALUES (?, ?)",
+                            [
+                                ("cold_built", "1"),
+                                ("repo_id", repo_id),
+                                ("repo_root", repo_root),
+                                ("is_git", "1" if is_git else "0"),
+                                ("last_sync_ns", str(now_ns)),
+                                ("last_full_scan_ts", str(now_ts)),
+                                ("last_git_check_ts", str(now_ts)),
+                                ("last_head_sha", head_sha),
+                                ("grammars", ",".join(sorted(_TS_LANGS.keys()))),
+                            ],
+                        )
+                        con.execute("COMMIT")
+                    except Exception:
+                        try:
+                            con.execute("ROLLBACK")
+                        except Exception:
+                            pass
+                        raise
+
+                    self._mem_sync_meta[db_key] = {"last_full_scan_ts": now_ts, "last_git_check_ts": now_ts}
+                    ace_common.prune_repo_caches(cache_dir=self.cache_dir, protect_repo_ids={repo_id})
+                    return {
+                        "mode": "cold_build",
+                        "files_parsed": len(parsed),
+                        "files_deleted": 0,
+                        "revived": 0,
+                        "cascaded": 0,
+                        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                        "db_path": str(db_path),
+                    }
+
+                # ---- HOT / INCREMENTAL O(k) SYNC (4-Rule Strategy) ----
+                last_sync_ns = int(meta_map.get("last_sync_ns", "0") or "0")
+                mem_m = self._mem_sync_meta.get(db_key, {})
+                last_full_ts = max(float(meta_map.get("last_full_scan_ts", "0") or "0"), mem_m.get("last_full_scan_ts", 0.0))
+                last_git_ts = max(float(meta_map.get("last_git_check_ts", "0") or "0"), mem_m.get("last_git_check_ts", 0.0))
+
+                candidate_norms: set[str] = set()
+                full_disk_map: Optional[dict[str, tuple[str, str, str, int, int]]] = None
+                did_full_scan = False
+                did_git_check = False
+
+                # Rule 1a: ace_state.db file_mutations since last_sync_ns (<1 ms)
+                mutated = self._load_recent_mutations(last_sync_ns, ace_common.norm_path_key(repo_root))
+                candidate_norms.update(mutated)
+
+                # Rule 1b: explicitly stat focus_paths (<0.5 ms)
+                if focus_paths:
+                    rr_key = ace_common.norm_path_key(repo_root)
+                    for fp in focus_paths:
+                        if not fp:
+                            continue
+                        ap = os.path.abspath(fp)
+                        np = ace_common.norm_path_key(ap)
+                        if np == rr_key or np.startswith(rr_key + os.sep):
+                            if os.path.isfile(ap) or not os.path.exists(ap):
+                                candidate_norms.add(np)
+
+                # Rule 1c: Git repo dirty discovery (git status --porcelain -uall + HEAD change)
+                new_head_sha = meta_map.get("last_head_sha", "")
+                if is_git:
+                    if force_sync or (now_ts - last_git_ts) > GIT_STATUS_TTL_SEC:
+                        did_git_check = True
+                        cur_head = self._git_head_sha(repo_root)
+                        if cur_head and cur_head != new_head_sha:
+                            diff_paths = self._git_diff_files(repo_root, new_head_sha, cur_head)
+                            if diff_paths is None:
+                                full_disk_map = self._scan_workspace_files(repo_root)
+                                did_full_scan = True
+                            else:
+                                for dp in diff_paths:
+                                    candidate_norms.add(ace_common.norm_path_key(dp))
+                            new_head_sha = cur_head
+                        if not did_full_scan:
+                            dirty = self._git_status_dirty(repo_root)
+                            if dirty is not None:
+                                for dp in dirty:
+                                    candidate_norms.add(ace_common.norm_path_key(dp))
+                else:
+                    # Rule 1d: Non-Git repo 30s full-scan TTL
+                    if force_sync or (now_ts - last_full_ts) > FULL_SCAN_TTL_SEC:
+                        full_disk_map = self._scan_workspace_files(repo_root)
+                        did_full_scan = True
+
+                # Classify changed / added / deleted files
+                to_parse: list[tuple[str, str, str, str, int, int, Optional[int]]] = []
+                to_delete_fids: list[int] = []
+
+                if did_full_scan and full_disk_map is not None:
+                    db_files = {
+                        r[1]: (r[0], r[2], r[3])
+                        for r in con.execute("SELECT id, norm_path, mtime_ns, size_bytes FROM files").fetchall()
+                    }
+                    for np, (ap, rp, lg, mt, sz) in full_disk_map.items():
+                        prev = db_files.get(np)
+                        if prev is None:
+                            to_parse.append((ap, rp, np, lg, mt, sz, None))
+                        elif prev[1] != mt or prev[2] != sz or np in mutated:
+                            to_parse.append((ap, rp, np, lg, mt, sz, prev[0]))
+                    for np, (fid, _, _) in db_files.items():
+                        if np not in full_disk_map:
+                            to_delete_fids.append(fid)
+                elif candidate_norms:
+                    c_list = list(candidate_norms)
+                    existing_map: dict[str, tuple[int, int, int]] = {}
+                    for i in range(0, len(c_list), 500):
+                        chunk = c_list[i: i + 500]
+                        qm = ",".join("?" for _ in chunk)
+                        for fid, np, mt, sz in con.execute(
+                            f"SELECT id, norm_path, mtime_ns, size_bytes FROM files WHERE norm_path IN ({qm})",
+                            chunk,
+                        ):
+                            existing_map[np] = (fid, mt, sz)
+                    for np in candidate_norms:
+                        prev = existing_map.get(np)
+                        if not os.path.isfile(np):
+                            if prev is not None:
+                                to_delete_fids.append(prev[0])
+                            continue
+                        try:
+                            st = os.stat(np)
+                        except OSError:
+                            continue
+                        rel = os.path.relpath(np, repo_root).replace("\\", "/")
+                        lg = _should_index_file(rel, st.st_size)
+                        if not lg:
+                            if prev is not None:
+                                to_delete_fids.append(prev[0])
+                            continue
+                        if prev is None:
+                            to_parse.append((np, rel, np, lg, st.st_mtime_ns, st.st_size, None))
+                        elif prev[1] != st.st_mtime_ns or prev[2] != st.st_size or np in mutated:
+                            to_parse.append((np, rel, np, lg, st.st_mtime_ns, st.st_size, prev[0]))
+
+                # One-time backfill for legacy GLSL imports missing persisted delimiter alias ('quote'|'angle')
+                legacy_glsl = con.execute(
+                    "SELECT DISTINCT f.id, f.rel_path, f.norm_path, f.lang "
+                    "FROM imports i JOIN files f ON f.id = i.file_id "
+                    "WHERE f.lang='glsl' AND (i.alias IS NULL OR i.alias='')"
+                ).fetchall()
+                if legacy_glsl:
+                    queued_fids = {item[6] for item in to_parse if item[6] is not None} | set(to_delete_fids)
+                    for lfid, lrel, lnp, llg in legacy_glsl:
+                        fid_i = int(lfid)
+                        if fid_i in queued_fids:
+                            continue
+                        ap_cand = os.path.join(repo_root, str(lrel).replace("/", os.sep))
+                        if not os.path.isfile(ap_cand):
+                            continue
+                        try:
+                            lst = os.stat(ap_cand)
+                        except OSError:
+                            continue
+                        to_parse.append((ap_cand, str(lrel), str(lnp), str(llg), lst.st_mtime_ns, lst.st_size, fid_i))
+                        queued_fids.add(fid_i)
+
+                # Fast exit when nothing changed (<2-8 ms!)
+                if not to_parse and not to_delete_fids:
+                    if did_full_scan or did_git_check:
+                        self._mem_sync_meta[db_key] = {
+                            "last_full_scan_ts": now_ts if did_full_scan else last_full_ts,
+                            "last_git_check_ts": now_ts if did_git_check else last_git_ts,
+                        }
+                        if did_full_scan:
+                            con.execute("INSERT OR REPLACE INTO repo_meta(key, value) VALUES ('last_full_scan_ts', ?)", (str(now_ts),))
+                        if did_git_check:
+                            con.execute("INSERT OR REPLACE INTO repo_meta(key, value) VALUES ('last_git_check_ts', ?)", (str(now_ts),))
+                            if new_head_sha:
+                                con.execute("INSERT OR REPLACE INTO repo_meta(key, value) VALUES ('last_head_sha', ?)", (new_head_sha,))
+                    return {
+                        "mode": "hot_noop",
+                        "files_parsed": 0,
+                        "files_deleted": 0,
+                        "revived": 0,
+                        "cascaded": 0,
+                        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                        "db_path": str(db_path),
+                    }
+
+                # Parse changed/added files (1 thread for small k, 4 threads for bulk edits)
+                parsed_updates: list[tuple[ParsedFile, Optional[int]]] = []
+                if len(to_parse) >= 16:
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+                        futs = [
+                            (ex.submit(parse_file_to_graph, ap, rp, np, lg, mt, sz), efid)
+                            for ap, rp, np, lg, mt, sz, efid in to_parse
+                        ]
+                        for fut, efid in futs:
+                            pf = fut.result()
+                            if pf is not None:
+                                parsed_updates.append((pf, efid))
+                else:
+                    for ap, rp, np, lg, mt, sz, efid in to_parse:
+                        pf = parse_file_to_graph(ap, rp, np, lg, mt, sz)
+                        if pf is not None:
+                            parsed_updates.append((pf, efid))
+
+                # Snapshot old symbols & return_types BEFORE mutating DB (for Rules 2 & 3!)
+                changed_existing_fids = [efid for _, efid in parsed_updates if efid is not None]
+                old_names_by_fid: dict[int, set[str]] = collections.defaultdict(set)
+                old_rt_by_fid: dict[int, dict[str, tuple[int, str]]] = collections.defaultdict(dict)
+                if changed_existing_fids:
+                    qm = ",".join("?" for _ in changed_existing_fids)
+                    for nid, fid, nm, qnm, rtype in con.execute(
+                        f"SELECT id, file_id, name, qualname, return_type FROM nodes WHERE file_id IN ({qm})",
+                        changed_existing_fids,
+                    ):
+                        old_names_by_fid[fid].add(nm)
+                        old_rt_by_fid[fid][qnm] = (nid, rtype)
+
+                # Compute added/renamed symbol names (Rule 2) & changed return_type node IDs (Rule 3)
+                added_or_renamed_names: set[str] = set()
+                changed_rt_nids: set[int] = set()
+                changed_pkgs: set[str] = set()
+                for pf, efid in parsed_updates:
+                    if pf.package_or_ns:
+                        changed_pkgs.add(pf.package_or_ns)
+                    old_nms = old_names_by_fid.get(efid, set()) if efid is not None else set()
+                    old_rts = old_rt_by_fid.get(efid, {}) if efid is not None else {}
+                    for rn in pf.nodes:
+                        if rn.name not in old_nms and len(rn.name) >= 3 and rn.name not in EXTERNAL_BUILTIN_FUNCS:
+                            added_or_renamed_names.add(rn.name)
+                        if efid is not None and rn.qualname in old_rts:
+                            old_nid, old_rt = old_rts[rn.qualname]
+                            if old_rt != rn.return_type:
+                                changed_rt_nids.add(old_nid)
+
+                # Rule 2: Bounded unresolved_refs revival (<= 25 caller files, prioritizing same-pkg/importing)
+                revive_fids: list[int] = []
+                if added_or_renamed_names:
+                    nm_list = list(added_or_renamed_names)[:200]
+                    qm = ",".join("?" for _ in nm_list)
+                    rev_rows = con.execute(
+                        f"SELECT DISTINCT u.src_file_id, f.package_or_ns "
+                        f"FROM unresolved_refs u JOIN files f ON f.id = u.src_file_id "
+                        f"WHERE u.raw_target IN ({qm})",
+                        nm_list,
+                    ).fetchall()
+                    # Prioritize same-package files first
+                    rev_rows.sort(key=lambda r: (0 if r[1] in changed_pkgs else 1, r[0]))
+                    skip_fids = set(changed_existing_fids) | set(to_delete_fids)
+                    for sfid, _ in rev_rows:
+                        if sfid not in skip_fids:
+                            revive_fids.append(sfid)
+                            if len(revive_fids) >= MAX_REVIVE_FILES:
+                                break
+
+                # Rule 3: Return-type diff cascade (<= 25 incoming caller files)
+                cascade_fids: list[int] = []
+                if changed_rt_nids:
+                    nid_list = list(changed_rt_nids)[:200]
+                    qm = ",".join("?" for _ in nid_list)
+                    cas_rows = con.execute(
+                        f"SELECT DISTINCT src_file_id FROM edges WHERE dst_node_id IN ({qm}) LIMIT {MAX_CASCADE_FILES * 2}",
+                        nid_list,
+                    ).fetchall()
+                    skip_fids = set(changed_existing_fids) | set(to_delete_fids) | set(revive_fids)
+                    for (sfid,) in cas_rows:
+                        if sfid not in skip_fids:
+                            cascade_fids.append(sfid)
+                            if len(cascade_fids) >= MAX_CASCADE_FILES:
+                                break
+
+                # Re-parse bounded revive + cascade caller files so their edges re-resolve accurately!
+                extra_fids = revive_fids + cascade_fids
+                extra_parsed: list[tuple[ParsedFile, int]] = []
+                if extra_fids:
+                    qm = ",".join("?" for _ in extra_fids)
+                    for fid, rel, np, lg, mt, sz in con.execute(
+                        f"SELECT id, rel_path, norm_path, lang, mtime_ns, size_bytes FROM files WHERE id IN ({qm})",
+                        extra_fids,
+                    ):
+                        if os.path.isfile(np):
+                            pf = parse_file_to_graph(np, rel, np, lg, mt, sz)
+                            if pf is not None:
+                                extra_parsed.append((pf, fid))
+
+                con.execute("BEGIN IMMEDIATE")
+                try:
+                    # Delete removed files (ON DELETE CASCADE cleans nodes/edges/imports/unresolved_refs/metrics; ON DELETE SET NULL cleans dangling dsts!)
+                    if to_delete_fids:
+                        qm = ",".join("?" for _ in to_delete_fids)
+                        con.execute(f"DELETE FROM files WHERE id IN ({qm})", to_delete_fids)
+
+                    # Snapshot incoming edge target identities BEFORE DELETE FROM nodes sets dst_node_id=NULL
+                    # (preserves callers on files with overloaded / same-short-name methods like Alpha.render & Beta.render!)
+                    pre_edit_fids = [efid for _, efid in parsed_updates if efid is not None]
+                    saved_incoming: dict[int, list[tuple[int, str, str, str]]] = collections.defaultdict(list)
+                    if pre_edit_fids:
+                        qm_e = ",".join("?" for _ in pre_edit_fids)
+                        for eid, dfid, old_qn, old_kind, old_nm in con.execute(
+                            f"SELECT e.id, e.dst_file_id, n.qualname, n.kind, n.name "
+                            f"FROM edges e JOIN nodes n ON e.dst_node_id = n.id "
+                            f"WHERE e.dst_file_id IN ({qm_e})",
+                            pre_edit_fids,
+                        ).fetchall():
+                            saved_incoming[int(dfid)].append((int(eid), str(old_qn or ""), str(old_kind or ""), str(old_nm or "")))
+
+                    parsed_by_fid: dict[int, tuple[ParsedFile, dict[int, int]]] = {}
+                    edited_fids: list[int] = []
+                    for pf, efid in parsed_updates:
+                        fid, idx_map = self._insert_parsed_file_rows(con, pf, now_ns, efid)
+                        parsed_by_fid[fid] = (pf, idx_map)
+                        if efid is not None:
+                            edited_fids.append(fid)
+                    for pf, efid in extra_parsed:
+                        fid, idx_map = self._insert_parsed_file_rows(con, pf, now_ns, efid)
+                        parsed_by_fid[fid] = (pf, idx_map)
+
+                    # Re-attach incoming edges on edited files using exact (qualname, kind) -> qualname -> unique short name!
+                    if edited_fids:
+                        for efid in edited_fids:
+                            new_nodes = con.execute(
+                                "SELECT id, name, qualname, kind FROM nodes WHERE file_id=?", (efid,)
+                            ).fetchall()
+                            by_qn_kind: dict[tuple[str, str], list[int]] = collections.defaultdict(list)
+                            by_qn: dict[str, list[int]] = collections.defaultdict(list)
+                            by_nm: dict[str, list[int]] = collections.defaultdict(list)
+                            for nid, nm, qn, kd in new_nodes:
+                                by_nm[nm].append(nid)
+                                if qn:
+                                    by_qn[qn].append(nid)
+                                    by_qn_kind[(qn, kd)].append(nid)
+
+                            remap: list[tuple[int, int]] = []
+                            remapped_eids: set[int] = set()
+                            for eid, old_qn, old_kind, old_nm in saved_incoming.get(efid, ()):
+                                new_nid: Optional[int] = None
+                                if old_qn:
+                                    c1 = by_qn_kind.get((old_qn, old_kind))
+                                    if c1 and len(c1) == 1:
+                                        new_nid = c1[0]
+                                    else:
+                                        c2 = by_qn.get(old_qn)
+                                        if c2 and len(c2) == 1:
+                                            new_nid = c2[0]
+                                if new_nid is None and old_nm:
+                                    c3 = by_nm.get(old_nm)
+                                    if c3 and len(c3) == 1:
+                                        new_nid = c3[0]
+                                if new_nid is not None:
+                                    remap.append((new_nid, eid))
+                                    remapped_eids.add(eid)
+
+                            orphan_in = con.execute(
+                                "SELECT id, raw_target FROM edges WHERE dst_file_id=? AND dst_node_id IS NULL",
+                                (efid,),
+                            ).fetchall()
+                            for eid, rtgt in orphan_in:
+                                if eid in remapped_eids:
+                                    continue
+                                cands = by_qn.get(rtgt) or by_nm.get(rtgt)
+                                if cands and len(cands) == 1:
+                                    remap.append((cands[0], eid))
+                            if remap:
+                                con.executemany("UPDATE edges SET dst_node_id=? WHERE id=?", remap)
+
+                    fidx = self._build_file_lookup_indexes(con)
+                    self._resolve_files_edges(con, parsed_by_fid, fidx)
+
+                    # Recompute metrics cheaply on full scan or significant changes
+                    if did_full_scan or len(parsed_updates) + len(to_delete_fids) >= 5:
+                        self._compute_file_metrics(con, repo_root, is_git)
+
+                    meta_updates = [("last_sync_ns", str(now_ns))]
+                    if did_full_scan:
+                        meta_updates.append(("last_full_scan_ts", str(now_ts)))
+                    if did_git_check:
+                        meta_updates.append(("last_git_check_ts", str(now_ts)))
+                        if new_head_sha:
+                            meta_updates.append(("last_head_sha", new_head_sha))
+                    con.executemany("INSERT OR REPLACE INTO repo_meta(key, value) VALUES (?, ?)", meta_updates)
+                    con.execute("COMMIT")
+                except Exception:
+                    try:
+                        con.execute("ROLLBACK")
+                    except Exception:
+                        pass
+                    raise
+
+                # Rule 4: incremental vacuum after deletes
+                if to_delete_fids or changed_existing_fids:
+                    ace_common.maybe_incremental_vacuum(con, 200)
+
+                self._mem_sync_meta[db_key] = {
+                    "last_full_scan_ts": now_ts if did_full_scan else last_full_ts,
+                    "last_git_check_ts": now_ts if did_git_check else last_git_ts,
+                }
+                return {
+                    "mode": "incremental_ok",
+                    "files_parsed": len(parsed_updates),
+                    "files_deleted": len(to_delete_fids),
+                    "revived": len(revive_fids),
+                    "cascaded": len(cascade_fids),
+                    "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                    "db_path": str(db_path),
+                }
+            finally:
+                con.close()
+
+    # -------------------- Layer-2 Repo Knowledge Cross-Join --------------------
+    def _query_repo_knowledge(
+        self,
+        repo_id: str,
+        repo_root: str,
+        query: str = "",
+        rel_paths: set[str] | None = None,
+        symbol_names: set[str] | None = None,
+        limit: int = 8,
+    ) -> list[dict[str, Any]]:
+        """Read fresh/stale Layer-2 anchored repo_knowledge from ace_state.db (strictly read-only!)."""
+        if not self.state_db_path.is_file():
+            return []
+        try:
+            uri = self.state_db_path.resolve().as_uri() + "?mode=ro"
+            con = sqlite3.connect(uri, uri=True, timeout=2.0)
+        except Exception:
+            return []
+        try:
+            tbl = con.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='repo_knowledge'"
+            ).fetchone()
+            if not tbl:
+                return []
+
+            rows = con.execute(
+                "SELECT id, key, kind, value, updated_at, verified_at FROM repo_knowledge WHERE repo_id=? ORDER BY updated_at DESC LIMIT 200",
+                (repo_id,),
+            ).fetchall()
+            if not rows:
+                return []
+
+            # Fetch anchors for matched entries
+            entry_ids = [r[0] for r in rows]
+            qm = ",".join("?" for _ in entry_ids)
+            anchors_by_eid: dict[int, list[tuple[str, str, str, str, int, int]]] = collections.defaultdict(list)
+            for eid, rp, np, snm, bsha, mt, sz in con.execute(
+                f"SELECT entry_id, rel_path, norm_path, symbol_name, body_sha1, file_mtime_ns, file_size FROM repo_knowledge_anchors WHERE entry_id IN ({qm})",
+                entry_ids,
+            ):
+                anchors_by_eid[eid].append((rp, np, snm, bsha, mt, sz))
+
+            # Optional FTS5 relevance score
+            fts_rank: dict[int, float] = {}
+            q_toks = re.findall(r"[A-Za-z0-9_]{2,}", query or "")
+            if q_toks:
+                fts_q = " OR ".join(f'"{t}"' for t in q_toks[:8])
+                try:
+                    for eid, bm in con.execute(
+                        "SELECT k.id, bm25(repo_knowledge_fts) FROM repo_knowledge_fts f "
+                        "JOIN repo_knowledge k ON k.id = f.rowid "
+                        "WHERE k.repo_id=? AND repo_knowledge_fts MATCH ? LIMIT 40",
+                        (repo_id, fts_q),
+                    ):
+                        fts_rank[eid] = max(0.1, 5.0 - float(bm))
+                except Exception:
+                    pass
+
+            rp_lows = {p.replace("\\", "/").lower() for p in (rel_paths or set())}
+            sym_lows = {s.lower() for s in (symbol_names or set())}
+            scored: list[tuple[float, dict[str, Any]]] = []
+            for eid, key, kind, val, upd, ver in rows:
+                ancs = anchors_by_eid.get(eid, [])
+                # Check anchor relevance & live freshness (symbol-granular body_sha1!)
+                anchor_hit = False
+                stale_reasons: list[str] = []
+                for rp, np, snm, bsha, mt, sz in ancs:
+                    rpl = rp.replace("\\", "/").lower()
+                    if rpl in rp_lows or (snm and snm.lower() in sym_lows):
+                        anchor_hit = True
+                    # Live staleness check
+                    abs_a = np if os.path.isabs(np) else os.path.join(repo_root, rp)
+                    if not os.path.isfile(abs_a):
+                        stale_reasons.append(f"missing:{rp}")
+                    elif snm and bsha:
+                        cur_sha, found = ace_outliner.compute_symbol_body_sha1(abs_a, snm)
+                        if not found or cur_sha != bsha:
+                            stale_reasons.append(f"changed:{rp}::{snm}")
+                    else:
+                        try:
+                            st = os.stat(abs_a)
+                            if (mt and st.st_mtime_ns != mt) or (sz >= 0 and st.st_size != sz):
+                                stale_reasons.append(f"modified:{rp}")
+                        except OSError:
+                            stale_reasons.append(f"missing:{rp}")
+
+                base_score = 0.0
+                if anchor_hit:
+                    base_score += 4.0
+                if eid in fts_rank:
+                    base_score += fts_rank[eid]
+                if not query and not rp_lows and not sym_lows:
+                    base_score = 1.0  # general map summary
+                if base_score <= 0.0:
+                    continue
+                is_stale = bool(stale_reasons)
+                mult = 0.35 if is_stale else 1.0
+                scored.append((
+                    base_score * mult,
+                    {
+                        "key": key,
+                        "kind": kind,
+                        "value": val,
+                        "stale": is_stale,
+                        "stale_reasons": stale_reasons[:2],
+                        "anchors": [f"{rp}::{snm}" if snm else rp for rp, _, snm, _, _, _ in ancs[:3]],
+                    },
+                ))
+            scored.sort(key=lambda x: x[0], reverse=True)
+            return [x[1] for x in scored[:limit]]
+        except Exception:
+            return []
+        finally:
+            con.close()
+
+    # -------------------- Symbol Target Resolver --------------------
+    @staticmethod
+    def _resolve_target_nodes(
+        con: sqlite3.Connection,
+        target: str,
+        path_hint: str = "",
+        repo_root: str = "",
+    ) -> tuple[list[tuple[Any, ...]], Optional[tuple[int, str, str, str]]]:
+        """Resolve target string (symbol, Class.method, path::sym, or rel_path) into node rows + optional file row."""
+        t = (target or "").strip()
+        p_hint = (path_hint or "").strip()
+
+        # Parse `rel/path.ext::symbol`
+        if "::" in t:
+            left, right = t.split("::", 1)
+            if "/" in left or "\\" in left or os.path.splitext(left)[1].lower() in EXT_TO_LANG:
+                p_hint = left.strip()
+                t = right.strip()
+
+        # Normalize path_hint to relative lowercase suffix
+        p_rel_low = ""
+        if p_hint:
+            if os.path.isabs(p_hint) and repo_root:
+                try:
+                    p_rel_low = os.path.relpath(p_hint, repo_root).replace("\\", "/").lower()
+                except ValueError:
+                    p_rel_low = p_hint.replace("\\", "/").lower()
+            else:
+                p_rel_low = p_hint.replace("\\", "/").lstrip("./").lower()
+
+        # Check if target itself is a file path (or target is empty with path_hint)
+        file_cand = p_rel_low if not t else t.replace("\\", "/").lstrip("./").lower()
+        file_row = None
+        if file_cand and ("/" in file_cand or os.path.splitext(file_cand)[1].lower() in EXT_TO_LANG):
+            f_rows = con.execute(
+                "SELECT id, rel_path, norm_path, lang FROM files WHERE lower(rel_path) = ? OR lower(rel_path) LIKE ? LIMIT 5",
+                (file_cand, "%/" + file_cand),
+            ).fetchall()
+            if f_rows:
+                file_row = f_rows[0]
+                if not t or t.replace("\\", "/").lstrip("./").lower() == file_cand:
+                    return [], file_row
+
+        if not t:
+            return [], file_row
+
+        cols = "n.id, n.file_id, n.kind, n.name, n.qualname, n.signature, n.return_type, n.modifiers, n.start_line, n.end_line, n.body_sha1, n.meta_json, f.rel_path, f.norm_path, f.lang"
+
+        def _filter_path(rows: list[tuple[Any, ...]]) -> list[tuple[Any, ...]]:
+            if not p_rel_low or not rows:
+                return rows
+            matched = [r for r in rows if r[12].lower() == p_rel_low or r[12].lower().endswith("/" + p_rel_low) or p_rel_low in r[12].lower()]
+            return matched if matched else rows
+
+        # 1. Exact qualname
+        rows = con.execute(f"SELECT {cols} FROM nodes n JOIN files f ON f.id = n.file_id WHERE n.qualname = ? LIMIT 20", (t,)).fetchall()
+        if not rows:
+            rows = con.execute(f"SELECT {cols} FROM nodes n JOIN files f ON f.id = n.file_id WHERE lower(n.qualname) = lower(?) LIMIT 20", (t,)).fetchall()
+        if rows:
+            return _filter_path(rows), file_row
+
+        # 2. Exact short name (or Class.method / Class::method suffix)
+        if "." in t or "::" in t:
+            short = re.split(r"(?:::|\.)", t)[-1]
+            rows = con.execute(
+                f"SELECT {cols} FROM nodes n JOIN files f ON f.id = n.file_id WHERE n.name = ? AND (lower(n.qualname) LIKE lower(?) OR lower(n.qualname) LIKE lower(?)) LIMIT 20",
+                (short, "%" + t, "%" + t.replace(".", "::")),
+            ).fetchall()
+            if rows:
+                return _filter_path(rows), file_row
+
+        rows = con.execute(f"SELECT {cols} FROM nodes n JOIN files f ON f.id = n.file_id WHERE n.name = ? LIMIT 30", (t,)).fetchall()
+        if not rows:
+            rows = con.execute(f"SELECT {cols} FROM nodes n JOIN files f ON f.id = n.file_id WHERE lower(n.name) = lower(?) LIMIT 30", (t,)).fetchall()
+        if rows:
+            return _filter_path(rows), file_row
+
+        # 3. FTS5 search fallback
+        fts_toks = re.findall(r"[A-Za-z0-9_]+", t)
+        if fts_toks:
+            fts_q = " ".join(f'"{tok}"*' for tok in fts_toks[:5])
+            try:
+                rows = con.execute(
+                    f"SELECT {cols} FROM nodes_fts nf JOIN nodes n ON n.id = nf.rowid JOIN files f ON f.id = n.file_id "
+                    f"WHERE nodes_fts MATCH ? LIMIT 20",
+                    (fts_q,),
+                ).fetchall()
+                if rows:
+                    return _filter_path(rows), file_row
+            except sqlite3.OperationalError:
+                pass
+        return [], file_row
+
+    @staticmethod
+    def _expand_cpp_decl_def_partners(con: sqlite3.Connection, primary_nodes: list[tuple[Any, ...]]) -> tuple[tuple[Any, ...], list[tuple[Any, ...]]]:
+        """Unify C/C++ .h declaration and .cpp definition so dossier/impact show definition + ALL callers!"""
+        cols = "n.id, n.file_id, n.kind, n.name, n.qualname, n.signature, n.return_type, n.modifiers, n.start_line, n.end_line, n.body_sha1, n.meta_json, f.rel_path, f.norm_path, f.lang"
+
+        def _rank_primary(r: tuple[Any, ...]) -> tuple[int, int, int]:
+            is_decl = '"is_decl": true' in r[11]
+            is_shadow = '"shadow": true' in r[11]
+            span = max(0, int(r[9]) - int(r[8]))
+            return (0 if is_shadow else 1, 0 if is_decl else 1, span)
+
+        primary = max(primary_nodes, key=_rank_primary)
+        partners_by_id: dict[int, tuple[Any, ...]] = {r[0]: r for r in primary_nodes}
+
+        if primary[14] in ("c", "cpp") and primary[2] in ("function", "method", "constructor"):
+            # Pull matching .h decl / .cpp def with same qualname or name
+            extra = con.execute(
+                f"SELECT {cols} FROM nodes n JOIN files f ON f.id = n.file_id "
+                f"WHERE n.name = ? AND f.lang IN ('c','cpp') AND n.kind IN ('function','method','constructor') LIMIT 20",
+                (primary[3],),
+            ).fetchall()
+            for r in extra:
+                if r[4] == primary[4] or r[3] == primary[3]:
+                    partners_by_id[r[0]] = r
+            # Re-select primary favoring .cpp definition over .h prototype!
+            primary = max(partners_by_id.values(), key=_rank_primary)
+        return primary, list(partners_by_id.values())
+
+    # -------------------- ACTION 1: dossier --------------------
+    def dossier(
+        self,
+        root_dir: str,
+        target: str = "",
+        path: Optional[str] = None,
+        lsp: bool = False,
+        limit: int = 25,
+        force_sync: bool = False,
+    ) -> str:
+        t0 = time.perf_counter()
+        limit = max(1, min(int(limit), 50))
+        focus = [path] if path else None
+        sync_stats = self.sync(root_dir, force_sync=force_sync, focus_paths=focus)
+        repo_id, repo_root, db_path = self.db_path_for(root_dir)
+
+        con = self._open_db_ro(db_path)
+        try:
+            matched_nodes, file_row = self._resolve_target_nodes(con, target, path or "", repo_root)
+
+            # File-level dossier when targeting a file directly
+            if not matched_nodes and file_row is not None:
+                fid, rel, norm_p, lang = file_row
+                out = self._build_file_dossier(con, repo_id, repo_root, fid, rel, norm_p, lang, limit, sync_stats, t0)
+                return out
+
+            if not matched_nodes:
+                return (
+                    f"NOT FOUND: target='{target}' (path='{path or ''}') in {repo_root}\n"
+                    f"resolution_mode=static_ast_only | {PROVENANCE_NOTE}\n"
+                    f"Tip: try mcp_ace_graph(action='query', ops=[{{'op':'find','target':'...'}}]) or mcp_ace_grep."
+                )
+
+            primary, partners = self._expand_cpp_decl_def_partners(con, matched_nodes)
+            p_id, p_fid, p_kind, p_name, p_qual, p_sig, p_ret, p_mod, p_sline, p_eline, p_sha1, p_meta_j, p_rel, p_norm, p_lang = primary
+            partner_ids = [r[0] for r in partners]
+            partner_fids = list({r[1] for r in partners})
+            partner_rels = {r[12] for r in partners}
+
+            # Optional Layer-2 clangd enrichment
+            res_mode = "static_ast_only"
+            lsp_info: Optional[dict[str, Any]] = None
+            lsp_note = ""
+            if lsp:
+                if p_lang in ("c", "cpp"):
+                    lsp_info, lsp_note = _CLANGD_BRIDGE.enrich_symbol(repo_root, p_norm, p_sline, p_name)
+                    if lsp_info:
+                        res_mode = "lsp_enriched"
+                else:
+                    lsp_note = f"lsp skipped: opt-in Layer-2 clangd only supports C/C++ (file lang={p_lang})"
+
+            parts: list[str] = []
+            parts.append(
+                f"=== ACE GRAPH DOSSIER: {p_qual} [{p_kind}] ===\n"
+                f"file={p_rel}:L{p_sline}-{p_eline} lang={p_lang} body_sha1={p_sha1} sync={sync_stats['mode']}({sync_stats['elapsed_ms']}ms)\n"
+                f"resolution_mode={res_mode} | {PROVENANCE_NOTE}"
+            )
+            if lsp_note:
+                parts.append(f"lsp_note={lsp_note}")
+            if p_mod:
+                parts.append(f"modifiers={p_mod}")
+            if p_ret:
+                parts.append(f"return_type={p_ret}")
+
+            # C/C++ .h <-> .cpp partner locations (declarations/definitions unified!)
+            other_partners = [r for r in partners if r[0] != p_id]
+            if other_partners:
+                p_strs = [
+                    f"{r[12]}:L{r[8]}-{r[9]}({'decl' if '\"is_decl\": true' in r[11] else 'def'})"
+                    for r in other_partners[:6]
+                ]
+                parts.append("partners=" + ", ".join(p_strs))
+
+            if lsp_info:
+                if lsp_info.get("definitions"):
+                    parts.append("lsp_definitions=" + ", ".join(lsp_info["definitions"]))
+                if lsp_info.get("hover"):
+                    parts.append("lsp_hover=" + _clean_ws(lsp_info["hover"], 260))
+
+            # Body slice (strict 80-line cap with explicit truncated=true notice!)
+            abs_src = p_norm if os.path.isabs(p_norm) else os.path.join(repo_root, p_rel)
+            if os.path.isfile(abs_src):
+                try:
+                    raw_txt = _decode_bytes(Path(abs_src).read_bytes())
+                    all_lines = raw_txt.splitlines()
+                    s_idx = max(0, p_sline - 1)
+                    e_idx = min(len(all_lines), max(p_eline, p_sline))
+                    total_span = e_idx - s_idx
+                    if total_span > DOSSIER_BODY_MAX_LINES:
+                        show_end = s_idx + DOSSIER_BODY_MAX_LINES
+                        body_lines = [f"L{ln}: {all_lines[ln - 1]}" for ln in range(s_idx + 1, show_end + 1)]
+                        trunc_banner = (
+                            f"truncated=true (showing L{s_idx + 1}-{show_end} of L{p_sline}-{p_eline}; "
+                            f"call mcp_ace_read(path='{p_rel}', mode='lines', start={show_end + 1}, end={min(p_eline, show_end + DOSSIER_BODY_MAX_LINES)}) for remainder)"
+                        )
+                    else:
+                        body_lines = [f"L{ln}: {all_lines[ln - 1]}" for ln in range(s_idx + 1, e_idx + 1)]
+                        trunc_banner = f"truncated=false (L{p_sline}-{p_eline}, {total_span} lines)"
+                    parts.append(f"\n--- BODY ({trunc_banner}) ---\n" + "\n".join(body_lines))
+                except OSError:
+                    parts.append(f"\n--- SIGNATURE ---\n{p_sig}")
+            else:
+                parts.append(f"\n--- SIGNATURE ---\n{p_sig}")
+
+            # Incoming Callers + Mixin Hooks + Field Writers across ALL partner IDs
+            qm_p = ",".join("?" for _ in partner_ids)
+            callers = con.execute(
+                f"SELECT DISTINCT sf.rel_path, e.line, COALESCE(sn.qualname, '<file>'), e.kind, e.resolution_mode, e.confidence "
+                f"FROM edges e "
+                f"JOIN files sf ON sf.id = e.src_file_id "
+                f"LEFT JOIN nodes sn ON sn.id = e.src_node_id "
+                f"WHERE e.dst_node_id IN ({qm_p}) AND e.kind IN ('CALLS','MIXIN_TARGETS','MIXIN_REGISTERS','SHADER_BINDS','WRITES_FIELD','RESETS_FIELD') "
+                f"ORDER BY e.confidence DESC, sf.rel_path, e.line LIMIT ?",
+                partner_ids + [limit],
+            ).fetchall()
+            # Also match external-style MIXIN_TARGETS targeting this symbol's class/method by raw_target
+            mixin_in = con.execute(
+                "SELECT DISTINCT sf.rel_path, e.line, COALESCE(sn.qualname, '<file>'), e.raw_target, e.receiver, e.meta_json "
+                "FROM edges e JOIN files sf ON sf.id = e.src_file_id LEFT JOIN nodes sn ON sn.id = e.src_node_id "
+                "WHERE e.kind = 'MIXIN_TARGETS' AND (e.dst_node_id IN (" + qm_p + ") OR e.raw_target = ? OR e.receiver = ?) LIMIT 20",
+                partner_ids + [p_name, p_name],
+            ).fetchall()
+
+            parts.append(f"\n--- CALLERS ({len(callers)}) ---")
+            if callers:
+                for rel, ln, src_q, ek, emode, econf in callers:
+                    parts.append(f"  {rel}:L{ln}  {src_q}  [{ek} {emode} conf={econf:.2f}]")
+            else:
+                parts.append("  (none resolved in static AST graph)")
+
+            # Outgoing Callees
+            callees = con.execute(
+                f"SELECT DISTINCT COALESCE(df.rel_path, '<external>'), COALESCE(dn.start_line, 0), "
+                f"COALESCE(dn.qualname, CASE WHEN e.receiver != '' THEN e.receiver || '.' || e.raw_target ELSE e.raw_target END), "
+                f"e.kind, e.resolution_mode, e.confidence, e.line "
+                f"FROM edges e "
+                f"LEFT JOIN nodes dn ON dn.id = e.dst_node_id "
+                f"LEFT JOIN files df ON df.id = e.dst_file_id "
+                f"WHERE e.src_node_id IN ({qm_p}) AND e.kind IN ('CALLS','MIXIN_TARGETS','SHADER_BINDS') "
+                f"ORDER BY e.confidence DESC, e.line LIMIT ?",
+                partner_ids + [limit],
+            ).fetchall()
+            parts.append(f"\n--- CALLEES ({len(callees)}) ---")
+            if callees:
+                for drel, dln, dqual, ek, emode, econf, sln in callees:
+                    loc = f"{drel}:L{dln}" if dln else drel
+                    parts.append(f"  L{sln} -> {dqual}  ({loc}) [{ek} {emode} conf={econf:.2f}]")
+            else:
+                parts.append("  (none)")
+
+            # Hierarchy & Members
+            parents_h = con.execute(
+                f"SELECT e.kind, e.raw_target, COALESCE(df.rel_path, '<external>') FROM edges e "
+                f"LEFT JOIN files df ON df.id = e.dst_file_id "
+                f"WHERE e.src_node_id IN ({qm_p}) AND e.kind IN ('INHERITS','IMPLEMENTS') LIMIT 15",
+                partner_ids,
+            ).fetchall()
+            children_h = con.execute(
+                f"SELECT e.kind, sn.qualname, sf.rel_path, sn.start_line FROM edges e "
+                f"JOIN nodes sn ON sn.id = e.src_node_id JOIN files sf ON sf.id = e.src_file_id "
+                f"WHERE (e.dst_node_id IN ({qm_p}) OR (e.dst_node_id IS NULL AND e.raw_target = ?)) "
+                f"AND e.kind IN ('INHERITS','IMPLEMENTS') LIMIT 20",
+                partner_ids + [p_name],
+            ).fetchall()
+            members = con.execute(
+                "SELECT kind, name, return_type, start_line, end_line, modifiers FROM nodes WHERE parent_node_id = ? ORDER BY start_line LIMIT 30",
+                (p_id,),
+            ).fetchall()
+            if parents_h or children_h or members:
+                parts.append("\n--- HIERARCHY & MEMBERS ---")
+                for ek, rt, dr in parents_h:
+                    parts.append(f"  {ek}: {rt} ({dr})")
+                for ek, sq, sr, sln in children_h:
+                    parts.append(f"  sub-{ek}: {sq} ({sr}:L{sln})")
+                for mk, mn, mrt, msl, mel, mmod in members[:20]:
+                    rt_s = f" -> {mrt}" if mrt else ""
+                    mod_s = f" [{mmod}]" if mmod else ""
+                    parts.append(f"  member L{msl}-{mel} [{mk}] {mn}{rt_s}{mod_s}")
+
+            # File Imports
+            imps = con.execute(
+                "SELECT i.raw_import, COALESCE(rf.rel_path, '') FROM imports i "
+                "LEFT JOIN files rf ON rf.id = i.resolved_file_id WHERE i.file_id = ? ORDER BY i.line LIMIT 20",
+                (p_fid,),
+            ).fetchall()
+            if imps:
+                parts.append(f"\n--- IMPORTS ({len(imps)}) ---")
+                for ri, rr in imps:
+                    parts.append(f"  {ri}" + (f" -> {rr}" if rr else ""))
+
+            # Mixins & Shaders
+            shaders_f = con.execute(
+                "SELECT e.raw_target, e.line, COALESCE(df.rel_path, ''), e.resolution_mode FROM edges e "
+                "LEFT JOIN files df ON df.id = e.dst_file_id WHERE (e.src_file_id = ? OR e.dst_file_id = ?) AND e.kind = 'SHADER_BINDS' LIMIT 20",
+                (p_fid, p_fid),
+            ).fetchall()
+            if mixin_in or shaders_f:
+                parts.append("\n--- MIXINS & SHADERS ---")
+                for mrel, mln, msrc, mtgt, mrecv, mmeta in mixin_in[:15]:
+                    parts.append(f"  [MIXIN] {mrel}:L{mln} {msrc} -> {mrecv}.{mtgt} {mmeta}")
+                for stgt, sln, sdst, smode in shaders_f[:15]:
+                    parts.append(f"  [SHADER] L{sln} {stgt}" + (f" -> {sdst}" if sdst else "") + f" [{smode}]")
+
+            # Mapped Tests
+            qm_f = ",".join("?" for _ in partner_fids)
+            tests = con.execute(
+                f"SELECT DISTINCT tf.rel_path FROM edges e JOIN files tf ON tf.id = e.src_file_id "
+                f"WHERE e.dst_file_id IN ({qm_f}) AND (e.kind = 'TESTS' OR tf.is_test = 1) LIMIT 15",
+                partner_fids,
+            ).fetchall()
+            if tests:
+                parts.append("\n--- MAPPED TESTS ---")
+                for (tr,) in tests:
+                    parts.append(f"  {tr}")
+
+            # Matching Fresh Layer-2 repo_knowledge invariants from ace_state.db
+            rk_entries = self._query_repo_knowledge(
+                repo_id, repo_root, query=p_name, rel_paths=partner_rels, symbol_names={p_name, p_qual}, limit=6
+            )
+            if rk_entries:
+                parts.append(f"\n--- REPO KNOWLEDGE ({len(rk_entries)}) ---")
+                for rk in rk_entries:
+                    tag = "[STALE] " if rk["stale"] else "[FRESH] "
+                    anc_s = ", ".join(rk["anchors"])
+                    parts.append(f"  {tag}[{rk['kind']}] {rk['key']}: {rk['value']} (anchors: {anc_s})")
+
+            dur_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            parts.append(f"\n[dossier_ms={dur_ms}]")
+            out = "\n".join(parts)
+            if len(out) > 10_000:
+                out = out[:9850] + "\n... [dossier output clamped at 10,000 chars; narrow with mcp_ace_read or query]"
+            return out
+        finally:
+            con.close()
+
+    def _build_file_dossier(
+        self,
+        con: sqlite3.Connection,
+        repo_id: str,
+        repo_root: str,
+        fid: int,
+        rel: str,
+        norm_p: str,
+        lang: str,
+        limit: int,
+        sync_stats: dict[str, Any],
+        t0: float,
+    ) -> str:
+        parts = [
+            f"=== ACE GRAPH FILE DOSSIER: {rel} [lang={lang}] ===",
+            f"sync={sync_stats['mode']}({sync_stats['elapsed_ms']}ms)",
+            f"resolution_mode=static_ast_only | {PROVENANCE_NOTE}",
+        ]
+        syms = con.execute(
+            "SELECT kind, qualname, start_line, end_line, return_type, modifiers FROM nodes WHERE file_id=? ORDER BY start_line LIMIT ?",
+            (fid, limit),
+        ).fetchall()
+        parts.append(f"\n--- SYMBOLS ({len(syms)}) ---")
+        for k, q, sl, el, rt, md in syms:
+            rt_s = f" -> {rt}" if rt else ""
+            md_s = f" [{md}]" if md else ""
+            parts.append(f"  L{sl}-{el} [{k}] {q}{rt_s}{md_s}")
+
+        imps = con.execute(
+            "SELECT i.raw_import, COALESCE(rf.rel_path, '') FROM imports i LEFT JOIN files rf ON rf.id = i.resolved_file_id WHERE i.file_id=? ORDER BY i.line LIMIT 25",
+            (fid,),
+        ).fetchall()
+        if imps:
+            parts.append(f"\n--- IMPORTS / INCLUDES ({len(imps)}) ---")
+            for ri, rr in imps:
+                parts.append(f"  {ri}" + (f" -> {rr}" if rr else ""))
+
+        inc_deps = con.execute(
+            "SELECT DISTINCT sf.rel_path, e.kind FROM edges e JOIN files sf ON sf.id = e.src_file_id "
+            "WHERE e.dst_file_id=? AND e.src_file_id != ? LIMIT 25",
+            (fid, fid),
+        ).fetchall()
+        imp_deps = con.execute(
+            "SELECT DISTINCT sf.rel_path FROM imports i JOIN files sf ON sf.id = i.file_id WHERE i.resolved_file_id=? AND i.file_id != ? LIMIT 25",
+            (fid, fid),
+        ).fetchall()
+        if inc_deps or imp_deps:
+            parts.append("\n--- DEPENDENTS ---")
+            seen_d: set[str] = set()
+            for r, k in inc_deps:
+                seen_d.add(r)
+                parts.append(f"  {r} [{k}]")
+            for (r,) in imp_deps:
+                if r not in seen_d:
+                    parts.append(f"  {r} [IMPORTS]")
+
+        sh = con.execute(
+            "SELECT raw_target, line, resolution_mode FROM edges WHERE (src_file_id=? OR dst_file_id=?) AND kind='SHADER_BINDS' LIMIT 20",
+            (fid, fid),
+        ).fetchall()
+        if sh:
+            parts.append(f"\n--- SHADER BINDS ({len(sh)}) ---")
+            for rt, ln, rm in sh:
+                parts.append(f"  L{ln} {rt} [{rm}]")
+
+        rk = self._query_repo_knowledge(repo_id, repo_root, query=os.path.basename(rel), rel_paths={rel}, limit=6)
+        if rk:
+            parts.append(f"\n--- REPO KNOWLEDGE ({len(rk)}) ---")
+            for item in rk:
+                tag = "[STALE] " if item["stale"] else "[FRESH] "
+                parts.append(f"  {tag}[{item['kind']}] {item['key']}: {item['value']}")
+
+        parts.append(f"\n[dossier_ms={round((time.perf_counter() - t0) * 1000.0, 2)}]")
+        return "\n".join(parts)[:10_000]
+
+    # -------------------- ACTION 2: impact (Pure Python Bounded Reverse-BFS) --------------------
+    def impact(
+        self,
+        root_dir: str,
+        target: str = "",
+        path: Optional[str] = None,
+        depth: int = 2,
+        force_sync: bool = False,
+    ) -> str:
+        t0 = time.perf_counter()
+        depth = max(1, min(int(depth), MAX_BFS_DEPTH))
+        focus = [path] if path else None
+        sync_stats = self.sync(root_dir, force_sync=force_sync, focus_paths=focus)
+        _, repo_root, db_path = self.db_path_for(root_dir)
+
+        con = self._open_db_ro(db_path)
+        try:
+            matched_nodes, file_row = self._resolve_target_nodes(con, target, path or "", repo_root)
+            seed_nids: set[int] = set()
+            seed_fids: set[int] = set()
+            seed_names: set[str] = set()
+            label = target or (path or "")
+
+            if matched_nodes:
+                primary, partners = self._expand_cpp_decl_def_partners(con, matched_nodes)
+                label = f"{primary[4]} ({primary[12]})"
+                for r in partners:
+                    seed_nids.add(r[0])
+                    seed_fids.add(r[1])
+                    seed_names.add(r[3])
+            elif file_row is not None:
+                fid, rel, _, _ = file_row
+                label = rel
+                seed_fids.add(fid)
+                for (nid, nm) in con.execute("SELECT id, name FROM nodes WHERE file_id=?", (fid,)):
+                    seed_nids.add(nid)
+                    seed_names.add(nm)
+            else:
+                return (
+                    f"NOT FOUND: impact target='{target}' (path='{path or ''}') in {repo_root}\n"
+                    f"resolution_mode=static_ast_only | {PROVENANCE_NOTE}"
+                )
+
+            # Pure Python Bounded Reverse-BFS (NEVER WITH RECURSIVE UNION ALL!)
+            visited_nodes: dict[int, tuple[int, str, str, int]] = {}  # nid -> (hop, qualname, rel_path, line)
+            visited_files: dict[int, tuple[int, str, set[str]]] = {}  # fid -> (hop, rel_path, kinds)
+            test_files: set[str] = set()
+
+            frontier_nids = set(seed_nids)
+            frontier_fids = set(seed_fids)
+            truncated = False
+
+            # Also seed subclasses/overrides for virtual dispatch expansion (C++ override / Java INHERITS/IMPLEMENTS!)
+            if seed_nids:
+                qm = ",".join("?" for _ in seed_nids)
+                for p_nid, p_fid, p_nm in con.execute(
+                    f"SELECT parent_node_id, file_id, name FROM nodes WHERE id IN ({qm}) AND parent_node_id IS NOT NULL",
+                    list(seed_nids),
+                ):
+                    # Find subclasses of parent class that override p_nm
+                    sub_cls = con.execute(
+                        "SELECT src_node_id FROM edges WHERE dst_node_id=? AND kind IN ('INHERITS','IMPLEMENTS') LIMIT 40",
+                        (p_nid,),
+                    ).fetchall()
+                    for (sub_id,) in sub_cls:
+                        for ov_nid, ov_fid, ov_q, ov_rel, ov_ln in con.execute(
+                            "SELECT n.id, n.file_id, n.qualname, f.rel_path, n.start_line FROM nodes n JOIN files f ON f.id = n.file_id "
+                            "WHERE n.parent_node_id=? AND n.name=?",
+                            (sub_id, p_nm),
+                        ):
+                            frontier_nids.add(ov_nid)
+                            visited_nodes[ov_nid] = (1, f"{ov_q} [override]", ov_rel, ov_ln)
+                            visited_files.setdefault(ov_fid, (1, ov_rel, set()))[2].add("OVERRIDE")
+
+            for hop in range(1, depth + 1):
+                if len(visited_nodes) >= MAX_BFS_NODES or (not frontier_nids and not frontier_fids):
+                    if len(visited_nodes) >= MAX_BFS_NODES:
+                        truncated = True
+                    break
+                next_nids: set[int] = set()
+                next_fids: set[int] = set()
+
+                # 1. Node-level reverse edges: CALLS, INHERITS, IMPLEMENTS, MIXIN_TARGETS, MIXIN_REGISTERS, SHADER_BINDS, WRITES_FIELD, RESETS_FIELD
+                if frontier_nids:
+                    fl = list(frontier_nids)[:120]
+                    qm = ",".join("?" for _ in fl)
+                    rows = con.execute(
+                        f"SELECT e.src_node_id, e.src_file_id, e.kind, e.line, COALESCE(sn.qualname, '<file>'), sf.rel_path, sf.is_test "
+                        f"FROM edges e JOIN files sf ON sf.id = e.src_file_id LEFT JOIN nodes sn ON sn.id = e.src_node_id "
+                        f"WHERE e.dst_node_id IN ({qm}) AND e.kind IN ('CALLS','INHERITS','IMPLEMENTS','MIXIN_TARGETS','MIXIN_REGISTERS','SHADER_BINDS','WRITES_FIELD','RESETS_FIELD') "
+                        f"LIMIT {MAX_BFS_NODES}",
+                        fl,
+                    ).fetchall()
+                    for snid, sfid, ek, ln, sq, srel, is_t in rows:
+                        if is_t:
+                            test_files.add(srel)
+                        if sfid not in seed_fids:
+                            entry = visited_files.setdefault(sfid, (hop, srel, set()))
+                            entry[2].add(ek)
+                            next_fids.add(sfid)
+                        if snid is not None and snid not in seed_nids and snid not in visited_nodes:
+                            visited_nodes[snid] = (hop, f"{sq} [{ek}]", srel, ln)
+                            next_nids.add(snid)
+                            if len(visited_nodes) >= MAX_BFS_NODES:
+                                truncated = True
+                                break
+
+                # 2. Mixin hooks matched by raw target name (hop 1)
+                if hop == 1 and seed_names and not truncated:
+                    snl = list(seed_names)[:20]
+                    qm = ",".join("?" for _ in snl)
+                    for snid, sfid, ln, sq, srel in con.execute(
+                        f"SELECT e.src_node_id, e.src_file_id, e.line, COALESCE(sn.qualname, '<file>'), sf.rel_path "
+                        f"FROM edges e JOIN files sf ON sf.id = e.src_file_id LEFT JOIN nodes sn ON sn.id = e.src_node_id "
+                        f"WHERE e.kind='MIXIN_TARGETS' AND (e.raw_target IN ({qm}) OR e.receiver IN ({qm})) LIMIT 40",
+                        snl + snl,
+                    ):
+                        if sfid not in seed_fids:
+                            visited_files.setdefault(sfid, (hop, srel, set()))[2].add("MIXIN_TARGETS")
+                        if snid is not None and snid not in visited_nodes and snid not in seed_nids:
+                            visited_nodes[snid] = (hop, f"{sq} [MIXIN_TARGETS]", srel, ln)
+                            next_nids.add(snid)
+
+                # 3. File-level reverse edges: SHADER_BINDS, JSON_CONFIGURES_SHADER, MIXIN_REGISTERS, TESTS, and GLSL/C #include imports
+                if frontier_fids and not truncated:
+                    fl = list(frontier_fids)[:80]
+                    qm = ",".join("?" for _ in fl)
+                    for snid, sfid, ek, ln, sq, srel, is_t in con.execute(
+                        f"SELECT e.src_node_id, e.src_file_id, e.kind, e.line, COALESCE(sn.qualname, '<file>'), sf.rel_path, sf.is_test "
+                        f"FROM edges e JOIN files sf ON sf.id = e.src_file_id LEFT JOIN nodes sn ON sn.id = e.src_node_id "
+                        f"WHERE e.dst_file_id IN ({qm}) AND e.kind IN ('SHADER_BINDS','JSON_CONFIGURES_SHADER','MIXIN_REGISTERS','TESTS','MIXIN_TARGETS') LIMIT 120",
+                        fl,
+                    ):
+                        if is_t or ek == "TESTS":
+                            test_files.add(srel)
+                        if sfid not in seed_fids:
+                            visited_files.setdefault(sfid, (hop, srel, set()))[2].add(ek)
+                            next_fids.add(sfid)
+                        if snid is not None and snid not in visited_nodes and snid not in seed_nids and len(visited_nodes) < MAX_BFS_NODES:
+                            visited_nodes[snid] = (hop, f"{sq} [{ek}]", srel, ln)
+                            next_nids.add(snid)
+
+                    # Reverse #include / import edges
+                    for sfid, srel, is_t in con.execute(
+                        f"SELECT DISTINCT f.id, f.rel_path, f.is_test FROM imports i JOIN files f ON f.id = i.file_id "
+                        f"WHERE i.resolved_file_id IN ({qm}) LIMIT 100",
+                        fl,
+                    ):
+                        if is_t:
+                            test_files.add(srel)
+                        if sfid not in seed_fids and sfid not in visited_files:
+                            visited_files[sfid] = (hop, srel, {"IMPORTS"})
+                            next_fids.add(sfid)
+
+                frontier_nids = next_nids
+                frontier_fids = next_fids
+
+            # Collect all TESTS edges targeting ANY impacted file (seed + visited)
+            all_impacted_fids = list(seed_fids | set(visited_files.keys()))[:200]
+            if all_impacted_fids:
+                qm = ",".join("?" for _ in all_impacted_fids)
+                for (trel,) in con.execute(
+                    f"SELECT DISTINCT sf.rel_path FROM edges e JOIN files sf ON sf.id = e.src_file_id "
+                    f"WHERE e.dst_file_id IN ({qm}) AND (e.kind='TESTS' OR sf.is_test=1) LIMIT 40",
+                    all_impacted_fids,
+                ):
+                    test_files.add(trel)
+
+            parts = [
+                f"=== ACE GRAPH IMPACT: {label} (depth={depth}) ===",
+                f"impacted_nodes={len(visited_nodes)} impacted_files={len(visited_files)} test_targets={len(test_files)} truncated={str(truncated).lower()} sync={sync_stats['mode']}({sync_stats['elapsed_ms']}ms)",
+                f"resolution_mode=static_ast_only | {PROVENANCE_NOTE}",
+            ]
+
+            for hop in range(1, depth + 1):
+                hop_nodes = [(rel, ln, desc) for (h, desc, rel, ln) in visited_nodes.values() if h == hop]
+                hop_files = [(rel, sorted(ks)) for (h, rel, ks) in visited_files.values() if h == hop]
+                if hop_nodes or hop_files:
+                    parts.append(f"\n--- HOP {hop} (nodes={len(hop_nodes)}, files={len(hop_files)}) ---")
+                    for rel, ln, desc in sorted(hop_nodes)[:30]:
+                        parts.append(f"  {rel}:L{ln}  {desc}")
+                    if len(hop_nodes) > 30:
+                        parts.append(f"  ... (+{len(hop_nodes) - 30} more nodes at hop {hop})")
+                    shown_rels = {r for r, _, _ in hop_nodes[:30]}
+                    extra_f = [(r, ks) for r, ks in sorted(hop_files) if r not in shown_rels][:15]
+                    for rel, ks in extra_f:
+                        parts.append(f"  [file] {rel} [{','.join(ks)}]")
+
+            parts.append(f"\n--- AFFECTED TESTS ({len(test_files)}) ---")
+            if test_files:
+                for tr in sorted(test_files)[:25]:
+                    parts.append(f"  {tr}")
+            else:
+                parts.append("  (none linked)")
+
+            parts.append(f"\n[impact_ms={round((time.perf_counter() - t0) * 1000.0, 2)}]")
+            out = "\n".join(parts)
+            return out[:10_000]
+        finally:
+            con.close()
+
+    # -------------------- ACTION 3: query (Sandboxed Read-Only Batch DSL) --------------------
+    def query(
+        self,
+        root_dir: str,
+        ops: list[dict[str, Any]],
+        force_sync: bool = False,
+    ) -> str:
+        t0 = time.perf_counter()
+        if not isinstance(ops, list) or not ops:
+            return "ERROR: 'ops' must be a non-empty list of declarative query operations."
+        if len(ops) > QUERY_MAX_OPS:
+            return f"ERROR: max_ops={QUERY_MAX_OPS} exceeded (got {len(ops)})."
+
+        sync_stats = self.sync(root_dir, force_sync=force_sync)
+        _, repo_root, db_path = self.db_path_for(root_dir)
+
+        con = self._open_db_ro(db_path)
+        batch_deadline = time.perf_counter() + QUERY_BATCH_TIMEOUT_SEC
+        op_deadline_ref = [batch_deadline]
+
+        def _progress_cb() -> int:
+            now = time.perf_counter()
+            return 1 if (now > op_deadline_ref[0] or now > batch_deadline) else 0
+
+        con.set_progress_handler(_progress_cb, 5000)
+        try:
+            parts = [
+                f"=== ACE GRAPH BATCH QUERY ({len(ops)} ops) ===",
+                f"repo={repo_root} sync={sync_stats['mode']}({sync_stats['elapsed_ms']}ms)",
+                f"resolution_mode=static_ast_only | {PROVENANCE_NOTE}",
+            ]
+            for idx, spec in enumerate(ops, 1):
+                if not isinstance(spec, dict):
+                    parts.append(f"\n[op {idx}] ERROR: op must be an object")
+                    continue
+                if time.perf_counter() > batch_deadline:
+                    parts.append(f"\n[op {idx}] TIMEOUT: batch budget ({QUERY_BATCH_TIMEOUT_SEC}s) exceeded")
+                    break
+                op_name = str(spec.get("op") or "").strip().lower()
+                tgt = str(spec.get("target") or spec.get("symbol") or "").strip()
+                to_tgt = str(spec.get("to") or "").strip()
+                kind_f = str(spec.get("kind") or "").strip()
+                path_f = str(spec.get("path") or "").strip()
+                lim = max(1, min(int(spec.get("limit") or 20), QUERY_MAX_ROWS_PER_OP))
+                op_deadline_ref[0] = min(batch_deadline, time.perf_counter() + QUERY_OP_TIMEOUT_SEC)
+                try:
+                    res_lines = self._exec_single_query_op(con, repo_root, op_name, tgt, to_tgt, kind_f, path_f, lim, op_deadline_ref[0])
+                    parts.append(f"\n--- OP {idx}: {op_name}({tgt or kind_f or '*'}) ---")
+                    parts.extend(res_lines)
+                except sqlite3.OperationalError as exc:
+                    if "interrupted" in str(exc).lower():
+                        parts.append(f"\n--- OP {idx}: {op_name} ---\n  TIMEOUT: interrupted by 500ms progress guard")
+                    else:
+                        parts.append(f"\n--- OP {idx}: {op_name} ---\n  ERROR: {exc}")
+
+            parts.append(f"\n[query_ms={round((time.perf_counter() - t0) * 1000.0, 2)}]")
+            out = "\n".join(parts)
+            if len(out) > QUERY_MAX_CHARS:
+                out = out[: QUERY_MAX_CHARS - 80] + f"\n... [clamped at max_chars={QUERY_MAX_CHARS}]"
+            return out
+        finally:
+            con.set_progress_handler(None, 0)
+            con.close()
+
+    def _exec_single_query_op(
+        self,
+        con: sqlite3.Connection,
+        repo_root: str,
+        op_name: str,
+        target: str,
+        to_tgt: str,
+        kind_f: str,
+        path_f: str,
+        limit: int,
+        deadline: float,
+    ) -> list[str]:
+        if op_name == "find":
+            if not target and not kind_f and not path_f:
+                return ["  ERROR: find requires target, kind, or path"]
+            conds: list[str] = []
+            params: list[Any] = []
+            use_fts = False
+            fts_q = ""
+            if target:
+                toks = re.findall(r"[A-Za-z0-9_]+", target)
+                if toks:
+                    use_fts = True
+                    fts_q = " ".join(f'"{t}"*' for t in toks[:5])
+            if kind_f:
+                conds.append("n.kind = ?")
+                params.append(kind_f)
+            if path_f:
+                conds.append("lower(f.rel_path) LIKE lower(?)")
+                params.append("%" + path_f.replace("\\", "/") + "%")
+            where_extra = (" AND " + " AND ".join(conds)) if conds else ""
+            if use_fts:
+                rows = con.execute(
+                    f"SELECT n.kind, n.qualname, f.rel_path, n.start_line, n.end_line, n.return_type "
+                    f"FROM nodes_fts nf JOIN nodes n ON n.id = nf.rowid JOIN files f ON f.id = n.file_id "
+                    f"WHERE nodes_fts MATCH ?{where_extra} LIMIT ?",
+                    [fts_q] + params + [limit],
+                ).fetchall()
+            else:
+                where_sql = (" WHERE " + " AND ".join(conds)) if conds else ""
+                rows = con.execute(
+                    f"SELECT n.kind, n.qualname, f.rel_path, n.start_line, n.end_line, n.return_type "
+                    f"FROM nodes n JOIN files f ON f.id = n.file_id{where_sql} LIMIT ?",
+                    params + [limit],
+                ).fetchall()
+            if not rows:
+                return ["  (0 matches)"]
+            return [f"  {r[2]}:L{r[3]}-{r[4]} [{r[0]}] {r[1]}" + (f" -> {r[5]}" if r[5] else "") for r in rows]
+
+        if op_name in ("callers", "callees"):
+            matched, _ = self._resolve_target_nodes(con, target, path_f, repo_root)
+            if not matched:
+                return [f"  (target '{target}' not found)"]
+            _, partners = self._expand_cpp_decl_def_partners(con, matched)
+            pids = [r[0] for r in partners]
+            qm = ",".join("?" for _ in pids)
+            if op_name == "callers":
+                rows = con.execute(
+                    f"SELECT DISTINCT sf.rel_path, e.line, COALESCE(sn.qualname, '<file>'), e.kind, e.resolution_mode, e.confidence "
+                    f"FROM edges e JOIN files sf ON sf.id = e.src_file_id LEFT JOIN nodes sn ON sn.id = e.src_node_id "
+                    f"WHERE e.dst_node_id IN ({qm}) ORDER BY e.confidence DESC LIMIT ?",
+                    pids + [limit],
+                ).fetchall()
+                return [f"  {r[0]}:L{r[1]} {r[2]} [{r[3]} {r[4]} conf={r[5]:.2f}]" for r in rows] or ["  (0 callers)"]
+            rows = con.execute(
+                f"SELECT DISTINCT COALESCE(df.rel_path, '<external>'), COALESCE(dn.start_line, 0), COALESCE(dn.qualname, e.raw_target), e.kind, e.resolution_mode, e.confidence, e.line "
+                f"FROM edges e LEFT JOIN nodes dn ON dn.id = e.dst_node_id LEFT JOIN files df ON df.id = e.dst_file_id "
+                f"WHERE e.src_node_id IN ({qm}) ORDER BY e.confidence DESC LIMIT ?",
+                pids + [limit],
+            ).fetchall()
+            return [f"  L{r[6]} -> {r[2]} ({r[0]}:L{r[1]}) [{r[3]} {r[4]} conf={r[5]:.2f}]" for r in rows] or ["  (0 callees)"]
+
+        if op_name == "path":
+            if not target or not to_tgt:
+                return ["  ERROR: path requires 'target' (source) and 'to' (destination)"]
+            src_m, _ = self._resolve_target_nodes(con, target, "", repo_root)
+            dst_m, _ = self._resolve_target_nodes(con, to_tgt, "", repo_root)
+            if not src_m or not dst_m:
+                return [f"  (could not resolve path endpoints: target='{target}' -> to='{to_tgt}')"]
+            _, src_p = self._expand_cpp_decl_def_partners(con, src_m)
+            _, dst_p = self._expand_cpp_decl_def_partners(con, dst_m)
+            src_ids = {r[0] for r in src_p}
+            dst_ids = {r[0] for r in dst_p}
+            # Pure Python Bounded Forward BFS (max_depth=4, max_nodes=250)
+            parent_map: dict[int, tuple[int, str, int]] = {}
+            visited = set(src_ids)
+            q: collections.deque[tuple[int, int]] = collections.deque((sid, 0) for sid in src_ids)
+            found_id: Optional[int] = None
+            while q and len(visited) < MAX_BFS_NODES and time.perf_counter() < deadline:
+                cur, d = q.popleft()
+                if cur in dst_ids and d > 0:
+                    found_id = cur
+                    break
+                if d >= MAX_BFS_DEPTH:
+                    continue
+                for dn_id, ek, ln in con.execute(
+                    "SELECT DISTINCT dst_node_id, kind, line FROM edges WHERE src_node_id=? AND dst_node_id IS NOT NULL LIMIT 40",
+                    (cur,),
+                ):
+                    if dn_id not in visited:
+                        visited.add(dn_id)
+                        parent_map[dn_id] = (cur, ek, ln)
+                        if dn_id in dst_ids:
+                            found_id = dn_id
+                            break
+                        q.append((dn_id, d + 1))
+                # Also hop across incoming DECL_DEF (header prototype -> .cpp definition)
+                if found_id is None:
+                    for (def_nid,) in con.execute(
+                        "SELECT DISTINCT src_node_id FROM edges WHERE dst_node_id=? AND kind='DECL_DEF' AND src_node_id IS NOT NULL LIMIT 5",
+                        (cur,),
+                    ):
+                        if def_nid not in visited:
+                            visited.add(def_nid)
+                            parent_map[def_nid] = (cur, "DECL_DEF", 0)
+                            if def_nid in dst_ids:
+                                found_id = def_nid
+                                break
+                            q.append((def_nid, d))
+                if found_id is not None:
+                    break
+            if found_id is None:
+                return [f"  (no directed path within depth<={MAX_BFS_DEPTH}, visited={len(visited)})"]
+            chain: list[tuple[int, str, int]] = []
+            cur = found_id
+            while cur in parent_map:
+                prev, ek, ln = parent_map[cur]
+                chain.append((cur, ek, ln))
+                cur = prev
+            chain.reverse()
+            all_ids = [cur] + [c[0] for c in chain]
+            qm = ",".join("?" for _ in all_ids)
+            info = {
+                r[0]: f"{r[1]} ({r[2]}:L{r[3]})"
+                for r in con.execute(f"SELECT n.id, n.qualname, f.rel_path, n.start_line FROM nodes n JOIN files f ON f.id = n.file_id WHERE n.id IN ({qm})", all_ids)
+            }
+            lines = [f"  START: {info.get(cur, cur)}"]
+            for nid, ek, ln in chain:
+                lines.append(f"    --[{ek} @L{ln}]--> {info.get(nid, nid)}")
+            return lines
+
+        if op_name == "hierarchy":
+            matched, _ = self._resolve_target_nodes(con, target, path_f, repo_root)
+            if not matched:
+                return [f"  (type '{target}' not found)"]
+            p = matched[0]
+            lines = [f"  TARGET: {p[4]} [{p[2]}] ({p[12]}:L{p[8]})"]
+            for ek, rt, dr in con.execute(
+                "SELECT e.kind, e.raw_target, COALESCE(df.rel_path, '<external>') FROM edges e LEFT JOIN files df ON df.id=e.dst_file_id "
+                "WHERE e.src_node_id=? AND e.kind IN ('INHERITS','IMPLEMENTS') LIMIT ?",
+                (p[0], limit),
+            ):
+                lines.append(f"  UP   [{ek}] {rt} ({dr})")
+            for ek, sq, sr, sln in con.execute(
+                "SELECT e.kind, sn.qualname, sf.rel_path, sn.start_line FROM edges e JOIN nodes sn ON sn.id=e.src_node_id JOIN files sf ON sf.id=e.src_file_id "
+                "WHERE (e.dst_node_id=? OR (e.dst_node_id IS NULL AND e.raw_target=?)) AND e.kind IN ('INHERITS','IMPLEMENTS') LIMIT ?",
+                (p[0], p[3], limit),
+            ):
+                lines.append(f"  DOWN [{ek}] {sq} ({sr}:L{sln})")
+            return lines
+
+        if op_name == "mixins":
+            if target:
+                rows = con.execute(
+                    "SELECT sf.rel_path, e.line, COALESCE(sn.qualname, '<file>'), e.receiver, e.raw_target, e.meta_json "
+                    "FROM edges e JOIN files sf ON sf.id = e.src_file_id LEFT JOIN nodes sn ON sn.id = e.src_node_id "
+                    "WHERE e.kind='MIXIN_TARGETS' AND (lower(e.raw_target) LIKE lower(?) OR lower(e.receiver) LIKE lower(?) OR lower(COALESCE(sn.qualname,'')) LIKE lower(?)) "
+                    "ORDER BY sf.rel_path, e.line LIMIT ?",
+                    (f"%{target}%", f"%{target}%", f"%{target}%", limit),
+                ).fetchall()
+            else:
+                rows = con.execute(
+                    "SELECT sf.rel_path, e.line, COALESCE(sn.qualname, '<file>'), e.receiver, e.raw_target, e.meta_json "
+                    "FROM edges e JOIN files sf ON sf.id = e.src_file_id LEFT JOIN nodes sn ON sn.id = e.src_node_id "
+                    "WHERE e.kind='MIXIN_TARGETS' ORDER BY sf.rel_path, e.line LIMIT ?",
+                    (limit,),
+                ).fetchall()
+            if not rows:
+                return ["  (0 mixin targets)"]
+            return [
+                f"  {r[0]}:L{r[1]} {r[2]} -> {r[3] + '.' if r[3] else ''}{r[4]} {r[5]}"
+                for r in rows
+            ]
+
+        if op_name == "shaders":
+            if target:
+                rows = con.execute(
+                    "SELECT sf.rel_path, e.line, e.raw_target, COALESCE(df.rel_path, ''), e.resolution_mode "
+                    "FROM edges e JOIN files sf ON sf.id = e.src_file_id LEFT JOIN files df ON df.id = e.dst_file_id "
+                    "WHERE e.kind='SHADER_BINDS' AND (lower(sf.rel_path) LIKE lower(?) OR lower(COALESCE(df.rel_path,'')) LIKE lower(?) OR lower(e.raw_target) LIKE lower(?)) "
+                    "ORDER BY sf.rel_path, e.line LIMIT ?",
+                    (f"%{target}%", f"%{target}%", f"%{target}%", limit),
+                ).fetchall()
+            else:
+                rows = con.execute(
+                    "SELECT sf.rel_path, e.line, e.raw_target, COALESCE(df.rel_path, ''), e.resolution_mode "
+                    "FROM edges e JOIN files sf ON sf.id = e.src_file_id LEFT JOIN files df ON df.id = e.dst_file_id "
+                    "WHERE e.kind='SHADER_BINDS' ORDER BY sf.rel_path, e.line LIMIT ?",
+                    (limit,),
+                ).fetchall()
+            if not rows:
+                return ["  (0 shader bindings)"]
+            return [
+                f"  {r[0]}:L{r[1]} {r[2]}" + (f" -> {r[3]}" if r[3] else "") + f" [{r[4]}]"
+                for r in rows
+            ]
+
+        if op_name == "tests":
+            if target:
+                matched, file_row = self._resolve_target_nodes(con, target, path_f, repo_root)
+                fids = list({r[1] for r in matched}) if matched else ([file_row[0]] if file_row else [])
+                if not fids:
+                    return [f"  (target '{target}' not found)"]
+                qm = ",".join("?" for _ in fids)
+                rows = con.execute(
+                    f"SELECT DISTINCT sf.rel_path FROM edges e JOIN files sf ON sf.id = e.src_file_id "
+                    f"WHERE e.dst_file_id IN ({qm}) AND (e.kind='TESTS' OR sf.is_test=1) LIMIT ?",
+                    fids + [limit],
+                ).fetchall()
+                return [f"  {r[0]}" for r in rows] or ["  (0 linked tests)"]
+            rows = con.execute("SELECT rel_path FROM files WHERE is_test=1 ORDER BY rel_path LIMIT ?", (limit,)).fetchall()
+            return [f"  {r[0]}" for r in rows] or ["  (0 test files detected)"]
+
+        if op_name == "invariant":
+            inv = (target or kind_f or "untested_hubs").strip().lower()
+            if inv == "untested_hubs":
+                rows = con.execute(
+                    "SELECT f.rel_path, m.pagerank, m.in_deg FROM file_metrics m JOIN files f ON f.id = m.file_id "
+                    "WHERE f.is_test=0 AND m.in_deg > 0 "
+                    "AND NOT EXISTS (SELECT 1 FROM edges e WHERE e.kind='TESTS' AND e.dst_file_id = f.id) "
+                    "ORDER BY m.pagerank DESC, m.in_deg DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+                return [f"  {r[0]} (pr={r[1]:.2f}, in_deg={r[2]})" for r in rows] or ["  (none)"]
+            if inv == "duplicate_shader_bindings":
+                rows = con.execute(
+                    "SELECT sf.rel_path, e.raw_target, e.line, e.meta_json FROM edges e JOIN files sf ON sf.id = e.src_file_id "
+                    "WHERE e.kind='SHADER_BINDS' AND e.resolution_mode='ast_shader_decl'"
+                ).fetchall()
+                by_file_slot: dict[tuple[str, int, int], list[tuple[int, str]]] = collections.defaultdict(list)
+                for rel, rt, ln, mj in rows:
+                    try:
+                        m = json.loads(mj)
+                    except Exception:
+                        continue
+                    if "binding" in m:
+                        by_file_slot[(rel, int(m.get("set", 0)), int(m["binding"]))].append((ln, rt))
+                dups = [(k, v) for k, v in by_file_slot.items() if len(v) > 1]
+                return [
+                    f"  {rel} set={s} binding={b}: " + ", ".join(f"L{ln}({rt})" for ln, rt in items)
+                    for (rel, s, b), items in dups[:limit]
+                ] or ["  (0 duplicate shader bindings)"]
+            if inv == "mixin_conflicts":
+                rows = con.execute(
+                    "SELECT e.receiver, e.raw_target, COUNT(DISTINCT e.src_file_id) AS cnt, GROUP_CONCAT(DISTINCT sf.rel_path) "
+                    "FROM edges e JOIN files sf ON sf.id = e.src_file_id "
+                    "WHERE e.kind='MIXIN_TARGETS' AND e.receiver != '' "
+                    "GROUP BY e.receiver, e.raw_target HAVING cnt > 1 ORDER BY cnt DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+                return [f"  {r[0]}.{r[1]} targeted by {r[2]} mixins: {r[3]}" for r in rows] or ["  (0 multi-mixin conflicts)"]
+            if inv == "parse_errors":
+                rows = con.execute("SELECT rel_path, lang FROM files WHERE error_count > 0 ORDER BY rel_path LIMIT ?", (limit,)).fetchall()
+                return [f"  {r[0]} [{r[1]}]" for r in rows] or ["  (0 files with Tree-sitter syntax errors)"]
+            if inv == "orphan_symbols":
+                rows = con.execute(
+                    "SELECT n.kind, n.qualname, f.rel_path, n.start_line FROM nodes n JOIN files f ON f.id = n.file_id "
+                    "WHERE f.is_test=0 AND n.kind IN ('function','class') AND n.name NOT IN ('main','__init__') AND n.name NOT LIKE 'test_%' "
+                    "AND NOT EXISTS (SELECT 1 FROM edges e WHERE e.dst_node_id = n.id) LIMIT ?",
+                    (limit,),
+                ).fetchall()
+                return [f"  {r[2]}:L{r[3]} [{r[0]}] {r[1]}" for r in rows] or ["  (0 orphan symbols)"]
+            return [f"  ERROR: unknown invariant '{inv}' (supported: untested_hubs, duplicate_shader_bindings, mixin_conflicts, parse_errors, orphan_symbols)"]
+
+        return [f"  ERROR: unknown op '{op_name}' (supported: find, callers, callees, path, hierarchy, mixins, shaders, tests, invariant)"]
+
+    # -------------------- ACTION 4: map (Layer-1 Repo World Map + Layer-2 Repo Knowledge) --------------------
+    @staticmethod
+    def _detect_recipes(repo_root: str) -> list[str]:
+        root_p = Path(repo_root)
+        recipes: list[str] = []
+        if (root_p / "gradlew.bat").is_file() or (root_p / "build.gradle").is_file() or (root_p / "build.gradle.kts").is_file():
+            recipes.append("Gradle: .\\gradlew.bat build / .\\gradlew.bat test")
+        if (root_p / "pom.xml").is_file():
+            recipes.append("Maven: mvn test / mvn package")
+        if (root_p / "CMakeLists.txt").is_file():
+            cc = _ClangdBridge.find_compile_commands_dir(repo_root)
+            recipes.append(f"CMake: cmake --build build" + (f" (compile_commands.json in {os.path.relpath(cc, repo_root)})" if cc else ""))
+        for sln in list(root_p.glob("*.sln"))[:2]:
+            recipes.append(f"MSBuild/dotnet: dotnet build {sln.name}")
+        if (root_p / "package.json").is_file():
+            try:
+                pkg = json.loads((root_p / "package.json").read_text(encoding="utf-8", errors="replace"))
+                scripts = pkg.get("scripts")
+                if isinstance(scripts, dict) and scripts:
+                    top_s = ", ".join(f"{k}={str(v)[:30]}" for k, v in list(scripts.items())[:5])
+                    recipes.append(f"npm scripts: {top_s}")
+            except Exception:
+                recipes.append("Node/npm: package.json detected")
+        if (root_p / "pyproject.toml").is_file() or (root_p / "pytest.ini").is_file():
+            recipes.append("Python: pytest")
+        if (root_p / "Cargo.toml").is_file():
+            recipes.append("Rust: cargo build / cargo test")
+        if (root_p / "go.mod").is_file():
+            recipes.append("Go: go test ./...")
+        if (root_p / "Makefile").is_file():
+            recipes.append("Make: make")
+        # Also detect nested build.gradle / CMakeLists.txt 1 level deep (e.g. example_module/subproject/source)
+        if not recipes:
+            try:
+                for entry in os.scandir(repo_root):
+                    if entry.is_dir(follow_symlinks=False) and entry.name.lower() not in SKIP_DIRS:
+                        ep = Path(entry.path)
+                        if (ep / "build.gradle").is_file() or (ep / "source" / "build.gradle").is_file():
+                            recipes.append(f"Gradle (subdir {entry.name}): gradlew build")
+                            break
+                        if (ep / "CMakeLists.txt").is_file():
+                            recipes.append(f"CMake (subdir {entry.name})")
+                            break
+            except OSError:
+                pass
+        return recipes
+
+    def repo_map(
+        self,
+        root_dir: str,
+        query: str = "",
+        max_tokens: int = 1500,
+        force_sync: bool = False,
+    ) -> str:
+        t0 = time.perf_counter()
+        max_tokens = max(200, min(int(max_tokens), 2000))
+        max_chars = max_tokens * 4
+        sync_stats = self.sync(root_dir, force_sync=force_sync)
+        repo_id, repo_root, db_path = self.db_path_for(root_dir)
+
+        con = self._open_db_ro(db_path)
+        try:
+            meta = dict(con.execute("SELECT key, value FROM repo_meta").fetchall())
+            lang_rows = con.execute(
+                "SELECT lang, COUNT(*), SUM(size_bytes), SUM(is_test) FROM files GROUP BY lang ORDER BY COUNT(*) DESC"
+            ).fetchall()
+            total_files = sum(r[1] for r in lang_rows)
+            total_tests = sum(r[3] or 0 for r in lang_rows)
+            total_nodes = int(con.execute("SELECT COUNT(*) FROM nodes").fetchone()[0])
+            total_edges = int(con.execute("SELECT COUNT(*) FROM edges").fetchone()[0])
+            edge_kinds = con.execute("SELECT kind, COUNT(*) FROM edges GROUP BY kind ORDER BY COUNT(*) DESC").fetchall()
+
+            parts: list[str] = []
+            parts.append(
+                f"=== ACE LAYER-1 REPO MAP (repo_id={repo_id}, cap<={max_tokens}tok) ===\n"
+                f"root={repo_root} git={meta.get('is_git','0')} files={total_files} (tests={total_tests}) nodes={total_nodes} edges={total_edges} sync={sync_stats['mode']}({sync_stats['elapsed_ms']}ms)"
+            )
+            stack_str = ", ".join(f"{lg}:{cnt} ({round((sz or 0)/1024, 1)}KB)" for lg, cnt, sz, _ in lang_rows[:10])
+            parts.append(f"stack=[{stack_str}]")
+            if edge_kinds:
+                parts.append("edges=[" + ", ".join(f"{k}:{c}" for k, c in edge_kinds[:8]) + "]")
+
+            recipes = self._detect_recipes(repo_root)
+            if recipes:
+                parts.append("\n--- BUILD / TEST RECIPES ---")
+                for rec in recipes[:6]:
+                    parts.append(f"  {rec}")
+
+            # Query-focused symbol/file matches if query provided
+            if query:
+                toks = re.findall(r"[A-Za-z0-9_]{2,}", query)
+                if toks:
+                    fts_q = " OR ".join(f'"{t}"*' for t in toks[:6])
+                    try:
+                        q_hits = con.execute(
+                            "SELECT n.kind, n.qualname, f.rel_path, n.start_line, COALESCE(m.pagerank, 0) "
+                            "FROM nodes_fts nf JOIN nodes n ON n.id = nf.rowid JOIN files f ON f.id = n.file_id "
+                            "LEFT JOIN file_metrics m ON m.file_id = f.id "
+                            "WHERE nodes_fts MATCH ? ORDER BY m.pagerank DESC LIMIT 12",
+                            (fts_q,),
+                        ).fetchall()
+                        if q_hits:
+                            parts.append(f"\n--- QUERY MATCHES ('{query[:50]}') ---")
+                            for k, qn, rp, sl, pr in q_hits:
+                                parts.append(f"  {rp}:L{sl} [{k}] {qn} (pr={pr:.2f})")
+                    except sqlite3.OperationalError:
+                        pass
+
+            # Top PageRank Hubs
+            hubs = con.execute(
+                "SELECT f.id, f.rel_path, f.lang, m.pagerank, m.in_deg, m.out_deg, m.churn_30d "
+                "FROM file_metrics m JOIN files f ON f.id = m.file_id "
+                "WHERE f.is_test = 0 ORDER BY m.pagerank DESC, m.in_deg DESC LIMIT 15"
+            ).fetchall()
+            if hubs:
+                parts.append("\n--- TOP PAGERANK HUBS ---")
+                hub_fids = [h[0] for h in hubs]
+                qm_h = ",".join("?" for _ in hub_fids)
+                syms_by_fid: dict[int, list[tuple[int, str]]] = collections.defaultdict(list)
+                for hfid, hnm, hspan in con.execute(
+                    f"SELECT file_id, name, (end_line - start_line) FROM nodes WHERE file_id IN ({qm_h}) AND kind IN ('class','mixin','interface','struct','function')",
+                    hub_fids,
+                ):
+                    syms_by_fid[hfid].append((hspan, hnm))
+                for fid, rel, lg, pr, ind, outd, ch in hubs:
+                    top_syms = [nm for _, nm in sorted(syms_by_fid.get(fid, []), reverse=True)[:4]]
+                    sym_s = f" syms=[{', '.join(top_syms)}]" if top_syms else ""
+                    ch_s = f" churn30d={ch}" if ch else ""
+                    parts.append(f"  {rel} [{lg}] pr={pr:.2f} in={ind} out={outd}{ch_s}{sym_s}")
+
+            # Top Module Dependency Edges (aggregated by 3-segment directory prefix via compact SQL GROUP BY)
+            mod_counts: dict[tuple[str, str], int] = collections.Counter()
+            for srel, drel, cnt in con.execute(
+                "SELECT sf.rel_path, df.rel_path, COUNT(*) FROM edges e "
+                "JOIN files sf ON sf.id = e.src_file_id JOIN files df ON df.id = e.dst_file_id "
+                "WHERE e.dst_file_id IS NOT NULL AND e.src_file_id != e.dst_file_id "
+                "GROUP BY e.src_file_id, e.dst_file_id ORDER BY COUNT(*) DESC LIMIT 400"
+            ):
+                sm = "/".join(srel.split("/")[:3]) if "/" in srel else "<root>"
+                dm = "/".join(drel.split("/")[:3]) if "/" in drel else "<root>"
+                if sm != dm:
+                    mod_counts[(sm, dm)] += cnt
+            if mod_counts:
+                parts.append("\n--- TOP MODULE EDGES ---")
+                for (sm, dm), cnt in mod_counts.most_common(12):
+                    parts.append(f"  {sm} -> {dm} ({cnt} edges)")
+
+            # Test Coverage Mapping
+            test_cov = con.execute(
+                "SELECT sf.rel_path, COUNT(DISTINCT e.dst_file_id) FROM edges e JOIN files sf ON sf.id = e.src_file_id "
+                "WHERE e.kind='TESTS' GROUP BY sf.id ORDER BY COUNT(DISTINCT e.dst_file_id) DESC LIMIT 8"
+            ).fetchall()
+            if test_cov:
+                parts.append("\n--- TEST COVERAGE MAPPING ---")
+                for trel, cov_cnt in test_cov:
+                    parts.append(f"  {trel} -> covers {cov_cnt} source file(s)")
+
+            # Matching Layer-2 Anchored repo_knowledge from ace_state.db
+            rk_entries = self._query_repo_knowledge(repo_id, repo_root, query=query, limit=8)
+            if rk_entries:
+                parts.append(f"\n--- LAYER-2 REPO KNOWLEDGE ({len(rk_entries)}) ---")
+                for rk in rk_entries:
+                    tag = "[STALE] " if rk["stale"] else "[FRESH] "
+                    anc_s = ", ".join(rk["anchors"])
+                    parts.append(f"  {tag}[{rk['kind']}] {rk['key']}: {rk['value'][:220]} (anchors: {anc_s})")
+
+            parts.append(f"\n[map_ms={round((time.perf_counter() - t0) * 1000.0, 2)}]")
+            out = "\n".join(parts)
+            if len(out) > max_chars:
+                out = out[: max_chars - 50] + f"\n... [capped at {max_tokens} tok / {max_chars} chars]"
+            return out
+        finally:
+            con.close()
+
+    # -------------------- ACTION 5: status --------------------
+    def status(self, root_dir: str, force_sync: bool = False) -> str:
+        t0 = time.perf_counter()
+        sync_stats = self.sync(root_dir, force_sync=force_sync)
+        repo_id, repo_root, db_path = self.db_path_for(root_dir)
+        con = self._open_db_ro(db_path)
+        try:
+            meta = dict(con.execute("SELECT key, value FROM repo_meta").fetchall())
+            n_files = int(con.execute("SELECT COUNT(*) FROM files").fetchone()[0])
+            n_nodes = int(con.execute("SELECT COUNT(*) FROM nodes").fetchone()[0])
+            n_edges = int(con.execute("SELECT COUNT(*) FROM edges").fetchone()[0])
+            n_imps = int(con.execute("SELECT COUNT(*) FROM imports").fetchone()[0])
+            n_unres = int(con.execute("SELECT COUNT(*) FROM unresolved_refs").fetchone()[0])
+            ek_rows = con.execute("SELECT kind, COUNT(*) FROM edges GROUP BY kind ORDER BY COUNT(*) DESC").fetchall()
+            lg_rows = con.execute("SELECT lang, COUNT(*) FROM files GROUP BY lang ORDER BY COUNT(*) DESC").fetchall()
+            av = int(con.execute("PRAGMA auto_vacuum").fetchone()[0])
+            jm = str(con.execute("PRAGMA journal_mode").fetchone()[0])
+        finally:
+            con.close()
+
+        db_bytes = 0
+        for ext in ("", "-wal", "-shm"):
+            p = Path(str(db_path) + ext)
+            if p.is_file():
+                try:
+                    db_bytes += p.stat().st_size
+                except OSError:
+                    pass
+
+        ts_ok, ts_err = ace_common.load_venv_treesitter()
+        grammars = sorted(_TS_LANGS.keys())
+        cc_dir = _ClangdBridge.find_compile_commands_dir(repo_root)
+        cbin = _ClangdBridge.find_clangd_bin()
+
+        lines = [
+            f"=== ACE GRAPH STATUS (repo_id={repo_id}, schema={meta.get('graph_schema_version', meta.get('schema_version', SCHEMA_VERSION))}) ===",
+            f"repo_root={repo_root}",
+            f"db_path={db_path} ({round(db_bytes / 1024.0, 1)} KB, journal={jm}, auto_vacuum={av})",
+            f"is_git={meta.get('is_git','0')} last_sync_ns={meta.get('last_sync_ns','0')} sync={sync_stats['mode']}({sync_stats['elapsed_ms']}ms)",
+            f"counts: files={n_files} nodes={n_nodes} edges={n_edges} imports={n_imps} unresolved_refs={n_unres}",
+            "languages: " + (", ".join(f"{l}={c}" for l, c in lg_rows) or "none"),
+            "edges_by_kind: " + (", ".join(f"{k}={c}" for k, c in ek_rows) or "none"),
+            f"treesitter: available={ts_ok} active_grammars={len(grammars)} [{','.join(grammars)}]" + (f" err={ts_err}" if ts_err else ""),
+            f"layer2_clangd: binary={'found' if cbin else 'missing'} compile_commands={'found:' + os.path.relpath(cc_dir, repo_root) if cc_dir else 'missing'}",
+            f"[status_ms={round((time.perf_counter() - t0) * 1000.0, 2)}]",
+        ]
+        return "\n".join(lines)
+
+    # ==================== Graph v2 Structured Python Data APIs (for ace_vm.py) ====================
+    @staticmethod
+    def _parse_meta(meta_json: str) -> dict[str, Any]:
+        if not meta_json or meta_json == "{}":
+            return {}
+        try:
+            obj = json.loads(meta_json)
+            return obj if isinstance(obj, dict) else {}
+        except Exception:
+            return {}
+
+    @staticmethod
+    def _node_row_to_dict(row: tuple[Any, ...]) -> dict[str, Any]:
+        """Convert (id, file_id, kind, name, qualname, sig, ret, mod, sl, el, sha1, meta_json, rel_path, lang, is_test) to dict."""
+        return {
+            "id": int(row[0]),
+            "file": str(row[12]),
+            "lang": str(row[13]),
+            "is_test": bool(row[14]),
+            "kind": str(row[2]),
+            "name": str(row[3]),
+            "qualname": str(row[4]),
+            "signature": str(row[5]),
+            "return_type": str(row[6]),
+            "modifiers": str(row[7]),
+            "start_line": int(row[8]),
+            "end_line": int(row[9]),
+            "body_sha1": str(row[10]),
+            "meta": AceGraphEngine._parse_meta(row[11]),
+        }
+
+    def _query_fts_candidates(
+        self,
+        repo_root: str,
+        token: str,
+        force_fts_sync: bool = True,
+    ) -> list[tuple[str, str]]:
+        """Query repo-wide ace_fts trigram index returning [(rel_path, content), ...]."""
+        import ace_fts
+
+        repo_id, canon_root = ace_common.ace_repo_id(repo_root)
+        fts_db = self.cache_dir / f"fts_{repo_id}.db"
+        use_ro_fast = False
+
+        if not force_fts_sync and fts_db.is_file():
+            try:
+                con_ro = self._open_db_ro(fts_db)
+                try:
+                    row_max = con_ro.execute("SELECT MAX(indexed_at_ns) FROM files").fetchone()
+                    fts_max_ns = int(row_max[0] or 0) if row_max else 0
+                finally:
+                    con_ro.close()
+                if fts_max_ns > 0:
+                    muts = self._load_recent_mutations(fts_max_ns, ace_common.norm_path_key(canon_root))
+                    age_s = (time.time_ns() - fts_max_ns) / 1e9
+                    if not muts and age_s < FULL_SCAN_TTL_SEC:
+                        use_ro_fast = True
+            except Exception:
+                use_ro_fast = False
+
+        if use_ro_fast:
+            con = self._open_db_ro(fts_db)
+        else:
+            fts_eng = ace_fts.AceFtsEngine(str(self.cache_dir), str(self.state_db_path))
+            con, _ = fts_eng.sync(canon_root, None)
+
+        try:
+            tok = (token or "").strip()
+            if len(tok) >= 3:
+                q_fts = ace_fts._fts_quote_trigram(tok)
+                try:
+                    rows = con.execute(
+                        "SELECT f.rel_path, ft.content FROM files_fts ft "
+                        "JOIN files f ON f.id = ft.rowid "
+                        "WHERE files_fts MATCH ?",
+                        (q_fts,),
+                    ).fetchall()
+                    return [(str(r[0]), str(r[1])) for r in rows]
+                except sqlite3.OperationalError:
+                    pass
+            rows = con.execute(
+                "SELECT f.rel_path, ft.content FROM files_fts ft JOIN files f ON f.id = ft.rowid"
+            ).fetchall()
+            return [(str(r[0]), str(r[1])) for r in rows]
+        finally:
+            con.close()
+
+    @staticmethod
+    def _load_file_nodes_index(
+        con: sqlite3.Connection,
+        rel_paths: set[str],
+    ) -> dict[str, list[tuple[int, int, str, str]]]:
+        """Batch-load (start_line, end_line, kind, qualname) per rel_path_lower using files(rel_path) index."""
+        out: dict[str, list[tuple[int, int, str, str]]] = collections.defaultdict(list)
+        if not rel_paths:
+            return out
+        rp_orig = list({p.replace("\\", "/") for p in rel_paths})
+        for i in range(0, len(rp_orig), 300):
+            chunk = rp_orig[i: i + 300]
+            qm = ",".join("?" for _ in chunk)
+            for rel, sl, el, kd, qn in con.execute(
+                f"SELECT f.rel_path, n.start_line, n.end_line, n.kind, n.qualname "
+                f"FROM nodes n JOIN files f ON f.id = n.file_id "
+                f"WHERE f.rel_path IN ({qm})",
+                chunk,
+            ):
+                out[str(rel).lower()].append((int(sl), int(el), str(kd), str(qn)))
+        # Fallback for any case-mismatched paths
+        missing = [p.lower() for p in rp_orig if p.lower() not in out]
+        if missing:
+            for i in range(0, len(missing), 300):
+                chunk = missing[i: i + 300]
+                qm = ",".join("?" for _ in chunk)
+                for rel, sl, el, kd, qn in con.execute(
+                    f"SELECT lower(f.rel_path), n.start_line, n.end_line, n.kind, n.qualname "
+                    f"FROM nodes n JOIN files f ON f.id = n.file_id "
+                    f"WHERE lower(f.rel_path) IN ({qm})",
+                    chunk,
+                ):
+                    out[str(rel)].append((int(sl), int(el), str(kd), str(qn)))
+        return out
+
+    @staticmethod
+    def _enclosing_from_spans(spans: list[tuple[int, int, str, str]], line: int) -> str:
+        best_q = "<file>"
+        best_key = (1 << 60, 1, 0)
+        exec_kinds = {"method", "function", "constructor", "macro"}
+        for sl, el, kd, qn in spans:
+            if sl <= line <= el:
+                key = (el - sl, 0 if kd in exec_kinds else 1, -sl)
+                if key < best_key:
+                    best_key = key
+                    best_q = qn
+        return best_q
+
+    @staticmethod
+    def _line_has_field_read(stripped_line: str, field_rx: re.Pattern[str]) -> bool:
+        """Return True if at least one occurrence of field_name on stripped_line is a read (not pure LHS write or .clear())."""
+        n = len(stripped_line)
+        for m in field_rx.finditer(stripped_line):
+            end = m.end()
+            # Skip horizontal whitespace after identifier
+            j = end
+            while j < n and stripped_line[j] in (" ", "\t"):
+                j += 1
+            if j < n:
+                ch = stripped_line[j]
+                nxt = stripped_line[j + 1] if j + 1 < n else ""
+                # Plain assignment LHS: `field = rhs` (NOT `==` and NOT `=>`)
+                if ch == "=" and nxt not in ("=", ">"):
+                    continue
+                # Collection reset/mutate call on field: `field.clear()`
+                if ch == ".":
+                    m_call = re.match(r"\.\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(", stripped_line[j:])
+                    if m_call and m_call.group(1) in _COLLECTION_RESET_METHODS:
+                        continue
+            return True
+        return False
+
+    def field_refs(
+        self,
+        root_dir: str,
+        target: str,
+        kind: str = "all",
+        limit: int = 100,
+    ) -> dict[str, Any]:
+        """Return materialized WRITES_FIELD/RESETS_FIELD edges + lazy on-demand field reads (<15ms, zero DB bloat)."""
+        t0 = time.perf_counter()
+        kind_l = (kind or "all").strip().lower()
+        limit = max(1, min(int(limit), 500))
+        t_clean = (target or "").strip()
+        if not t_clean:
+            return {"target": "", "field_name": "", "field_nodes": [], "writes": [], "resets": [], "reads": [], "counts": {"writes": 0, "resets": 0, "reads": 0}, "elapsed_ms": 0.0}
+
+        sync_stats = self.sync(root_dir)
+        _, repo_root, db_path = self.db_path_for(root_dir)
+        con = self._open_db_ro(db_path)
+        try:
+            # Fast indexed field resolution (via idx_nodes_name -> avoid full-table lower(qualname) scan!)
+            cols = "n.id, n.file_id, n.kind, n.name, n.qualname, n.signature, n.return_type, n.modifiers, n.start_line, n.end_line, n.body_sha1, n.meta_json, f.rel_path, f.norm_path, f.lang"
+            parts_t = re.split(r"(?:::|\.)", t_clean)
+            leaf = parts_t[-1]
+            cls_part = parts_t[-2] if len(parts_t) >= 2 else ""
+            cand_f = con.execute(
+                f"SELECT {cols} FROM nodes n JOIN files f ON f.id = n.file_id WHERE n.name = ? AND n.kind IN ('field','constant') LIMIT 30",
+                (leaf,),
+            ).fetchall()
+            if cand_f:
+                if len(parts_t) >= 2:
+                    exact_q = [r for r in cand_f if r[4] == t_clean or r[4].lower().endswith("." + t_clean.lower()) or r[4].lower().endswith("::" + t_clean.lower())]
+                    if not exact_q and cls_part:
+                        exact_q = [r for r in cand_f if cls_part.lower() in r[4].lower()]
+                    field_rows = exact_q or cand_f
+                else:
+                    field_rows = cand_f
+            else:
+                matched, _ = self._resolve_target_nodes(con, t_clean, "", repo_root)
+                field_rows = [r for r in matched if r[2] in ("field", "constant")]
+                if not field_rows:
+                    field_rows = con.execute(
+                        f"SELECT {cols} FROM nodes n JOIN files f ON f.id = n.file_id WHERE lower(n.name) = lower(?) AND n.kind IN ('field','constant') LIMIT 30",
+                        (leaf,),
+                    ).fetchall()
+
+            field_name = field_rows[0][3] if field_rows else re.split(r"(?:::|\.)", t_clean)[-1]
+            field_nids = [r[0] for r in field_rows]
+            field_nodes_out = [
+                {
+                    "id": int(r[0]),
+                    "file": str(r[12]),
+                    "kind": str(r[2]),
+                    "name": str(r[3]),
+                    "qualname": str(r[4]),
+                    "signature": str(r[5]),
+                    "type": str(r[6]),
+                    "start_line": int(r[8]),
+                    "end_line": int(r[9]),
+                }
+                for r in field_rows
+            ]
+
+            writes: list[dict[str, Any]] = []
+            resets: list[dict[str, Any]] = []
+            want_kinds: list[str] = []
+            if kind_l in ("all", "write", "writes"):
+                want_kinds.append("WRITES_FIELD")
+            if kind_l in ("all", "reset", "resets"):
+                want_kinds.append("RESETS_FIELD")
+
+            if want_kinds:
+                qm_k = ",".join("?" for _ in want_kinds)
+                if field_nids:
+                    qm_n = ",".join("?" for _ in field_nids)
+                    decl_fids = list({r[1] for r in field_rows})
+                    qm_f = ",".join("?" for _ in decl_fids)
+                    # Two separate index-backed seeks (idx_edges_dst_node_conf + idx_edges_kind_raw) -> <0.3ms!
+                    rows_linked = con.execute(
+                        f"SELECT DISTINCT e.kind, sf.rel_path, e.line, COALESCE(sn.qualname, '<file>'), "
+                        f"COALESCE(dn.qualname, e.raw_target), e.confidence, e.meta_json "
+                        f"FROM edges e "
+                        f"JOIN files sf ON sf.id = e.src_file_id "
+                        f"LEFT JOIN nodes sn ON sn.id = e.src_node_id "
+                        f"LEFT JOIN nodes dn ON dn.id = e.dst_node_id "
+                        f"WHERE e.dst_node_id IN ({qm_n}) AND e.kind IN ({qm_k}) "
+                        f"ORDER BY sf.rel_path, e.line LIMIT ?",
+                        field_nids + want_kinds + [limit * 2],
+                    ).fetchall()
+                    rows_unlinked = con.execute(
+                        f"SELECT DISTINCT e.kind, sf.rel_path, e.line, COALESCE(sn.qualname, '<file>'), "
+                        f"e.raw_target, e.confidence, e.meta_json "
+                        f"FROM edges e "
+                        f"JOIN files sf ON sf.id = e.src_file_id "
+                        f"LEFT JOIN nodes sn ON sn.id = e.src_node_id "
+                        f"WHERE e.kind IN ({qm_k}) AND e.raw_target = ? AND e.dst_node_id IS NULL "
+                        f"AND e.src_file_id IN ({qm_f}) "
+                        f"ORDER BY sf.rel_path, e.line LIMIT ?",
+                        want_kinds + [field_name] + decl_fids + [limit * 2],
+                    ).fetchall()
+                    seen_e: set[tuple[str, str, int, str]] = set()
+                    edge_rows = []
+                    for r in rows_linked + rows_unlinked:
+                        ekey = (str(r[0]), str(r[1]), int(r[2]), str(r[3]))
+                        if ekey not in seen_e:
+                            seen_e.add(ekey)
+                            edge_rows.append(r)
+                    edge_rows.sort(key=lambda r: (r[1], r[2]))
+                else:
+                    edge_rows = con.execute(
+                        f"SELECT DISTINCT e.kind, sf.rel_path, e.line, COALESCE(sn.qualname, '<file>'), "
+                        f"COALESCE(dn.qualname, e.raw_target), e.confidence, e.meta_json "
+                        f"FROM edges e "
+                        f"JOIN files sf ON sf.id = e.src_file_id "
+                        f"LEFT JOIN nodes sn ON sn.id = e.src_node_id "
+                        f"LEFT JOIN nodes dn ON dn.id = e.dst_node_id "
+                        f"WHERE e.kind IN ({qm_k}) AND e.raw_target = ? "
+                        f"ORDER BY sf.rel_path, e.line LIMIT ?",
+                        want_kinds + [field_name, limit * 2],
+                    ).fetchall()
+
+                for ek, rel, ln, sym, fld_q, conf, mj in edge_rows:
+                    meta = self._parse_meta(mj)
+                    item = {
+                        "kind": str(ek),
+                        "file": str(rel),
+                        "line": int(ln),
+                        "symbol": str(sym),
+                        "field": str(fld_q),
+                        "lhs": str(meta.get("lhs", "")),
+                        "rhs_preview": str(meta.get("rhs_preview", "")),
+                        "confidence": float(conf),
+                    }
+                    if ek == "RESETS_FIELD":
+                        if len(resets) < limit:
+                            resets.append(item)
+                    else:
+                        if len(writes) < limit:
+                            writes.append(item)
+
+            reads: list[dict[str, Any]] = []
+            if kind_l in ("all", "read", "reads") and field_name:
+                # Private-field fast path (<2ms): private fields in Java/C#/TS/Kotlin can only be read in declaring file(s)!
+                all_private = bool(field_rows) and all(
+                    (r[14] in ("java", "c_sharp", "typescript", "tsx", "kotlin"))
+                    and bool(re.search(r"\bprivate\b", str(r[5])))
+                    for r in field_rows
+                )
+                candidates: list[tuple[str, str]] = []
+                if all_private:
+                    seen_p: set[str] = set()
+                    for r in field_rows:
+                        rel_p, norm_p = str(r[12]), str(r[13])
+                        if rel_p in seen_p:
+                            continue
+                        seen_p.add(rel_p)
+                        abs_p = norm_p if os.path.isabs(norm_p) else os.path.join(repo_root, rel_p)
+                        if os.path.isfile(abs_p):
+                            try:
+                                candidates.append((rel_p, _decode_bytes(Path(abs_p).read_bytes())))
+                            except OSError:
+                                pass
+                else:
+                    need_fts_sync = (sync_stats.get("files_parsed", 0) > 0 or sync_stats.get("files_deleted", 0) > 0)
+                    candidates = self._query_fts_candidates(repo_root, field_name, force_fts_sync=need_fts_sync)
+
+                decl_spans_by_file: dict[str, list[tuple[int, int]]] = collections.defaultdict(list)
+                for r in field_rows:
+                    decl_spans_by_file[str(r[12]).replace("\\", "/").lower()].append((int(r[8]), int(r[9])))
+
+                field_rx = re.compile(r"(?<![A-Za-z0-9_])" + re.escape(field_name) + r"(?![A-Za-z0-9_])")
+                cand_rels = {rel for rel, _ in candidates}
+                spans_map = self._load_file_nodes_index(con, cand_rels)
+
+                for rel, content in sorted(candidates, key=lambda x: x[0]):
+                    if len(reads) >= limit:
+                        break
+                    rel_low = rel.replace("\\", "/").lower()
+                    ext = os.path.splitext(rel)[1].lower()
+                    if ext not in EXT_TO_LANG or ext == ".json":
+                        continue
+                    stripped = _strip_comments_and_strings_preserve_lines(content, ext, keep_strings=False)
+                    orig_lines = content.splitlines()
+                    str_lines = stripped.splitlines()
+                    decl_spans = decl_spans_by_file.get(rel_low, ())
+                    file_node_spans = spans_map.get(rel_low, [])
+                    for idx_l, s_ln in enumerate(str_lines):
+                        if field_name not in s_ln:
+                            continue
+                        ln_no = idx_l + 1
+                        if any(ds <= ln_no <= de for ds, de in decl_spans):
+                            continue
+                        if not self._line_has_field_read(s_ln, field_rx):
+                            continue
+                        orig_txt = orig_lines[idx_l].strip()[:180] if idx_l < len(orig_lines) else s_ln.strip()[:180]
+                        reads.append({
+                            "kind": "READS_FIELD",
+                            "file": rel,
+                            "line": ln_no,
+                            "symbol": self._enclosing_from_spans(file_node_spans, ln_no),
+                            "field": field_rows[0][4] if len(field_rows) == 1 else field_name,
+                            "snippet": orig_txt,
+                        })
+                        if len(reads) >= limit:
+                            break
+
+            return {
+                "target": t_clean,
+                "field_name": field_name,
+                "field_nodes": field_nodes_out,
+                "writes": writes,
+                "resets": resets,
+                "reads": reads,
+                "counts": {
+                    "writes": len(writes),
+                    "resets": len(resets),
+                    "reads": len(reads),
+                },
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            }
+        finally:
+            con.close()
+
+    def verify_exhaustive(
+        self,
+        root_dir: str,
+        target: str,
+        scope: str | None = None,
+        limit: int = 120,
+    ) -> dict[str, Any]:
+        """Exhaustive AST-vs-FTS5 completeness reconciliation across the ENTIRE repo with mandatory outside_scope check."""
+        t0 = time.perf_counter()
+        limit = max(1, min(int(limit), 500))
+        t_clean = (target or "").strip()
+        scope_raw = (scope or "").strip()
+
+        self.sync(root_dir)
+        _, repo_root, db_path = self.db_path_for(root_dir)
+
+        # Normalize scope relative to repo_root
+        norm_scope = ""
+        if scope_raw:
+            sc_p = scope_raw
+            if os.path.isabs(sc_p):
+                try:
+                    sc_p = os.path.relpath(sc_p, repo_root)
+                except ValueError:
+                    pass
+            norm_scope = sc_p.replace("\\", "/").strip("./").strip("/").lower()
+
+        def _in_scope(rel_path: str) -> bool:
+            if not norm_scope:
+                return True
+            rl = rel_path.replace("\\", "/").lower()
+            return rl == norm_scope or rl.startswith(norm_scope + "/")
+
+        # Determine search token for full-repo FTS5
+        is_file_like = ("/" in t_clean or os.path.splitext(t_clean)[1].lower() in EXT_TO_LANG)
+        if is_file_like:
+            sym_tok = os.path.basename(t_clean.replace("\\", "/"))
+        else:
+            sym_tok = re.split(r"(?:::|\.)", t_clean)[-1] if ("." in t_clean or "::" in t_clean) else t_clean
+
+        con = self._open_db_ro(db_path)
+        try:
+            # 1. Graph AST side: nodes, edges, and imports
+            matched_nodes, file_row = self._resolve_target_nodes(con, t_clean, "", repo_root)
+            ast_nodes_out: list[dict[str, Any]] = []
+            ast_edges_out: list[dict[str, Any]] = []
+            ast_covered_locs: set[tuple[str, int]] = set()
+
+            target_nids: set[int] = set()
+            target_fids: set[int] = set()
+            if matched_nodes:
+                _, partners = self._expand_cpp_decl_def_partners(con, matched_nodes)
+                for r in partners:
+                    target_nids.add(int(r[0]))
+                    target_fids.add(int(r[1]))
+                    r_rel = str(r[12])
+                    ast_nodes_out.append({
+                        "file": r_rel,
+                        "kind": str(r[2]),
+                        "qualname": str(r[4]),
+                        "start_line": int(r[8]),
+                        "end_line": int(r[9]),
+                        "in_scope": _in_scope(r_rel),
+                    })
+                    ast_covered_locs.add((r_rel.replace("\\", "/").lower(), int(r[8])))
+            elif file_row is not None:
+                target_fids.add(int(file_row[0]))
+
+            edge_rows: list[tuple[Any, ...]] = []
+            seen_eids: set[int] = set()
+            if target_nids:
+                qm = ",".join("?" for _ in target_nids)
+                for row in con.execute(
+                    f"SELECT e.id, sf.rel_path, e.line, e.kind, COALESCE(sn.qualname, '<file>'), "
+                    f"COALESCE(dn.qualname, e.raw_target), e.raw_target, e.resolution_mode, e.confidence "
+                    f"FROM edges e JOIN files sf ON sf.id = e.src_file_id "
+                    f"LEFT JOIN nodes sn ON sn.id = e.src_node_id LEFT JOIN nodes dn ON dn.id = e.dst_node_id "
+                    f"WHERE e.dst_node_id IN ({qm}) ORDER BY sf.rel_path, e.line LIMIT ?",
+                    list(target_nids) + [limit * 3],
+                ):
+                    seen_eids.add(int(row[0]))
+                    edge_rows.append(row)
+            if is_file_like and target_fids:
+                qm = ",".join("?" for _ in target_fids)
+                for row in con.execute(
+                    f"SELECT e.id, sf.rel_path, e.line, e.kind, COALESCE(sn.qualname, '<file>'), "
+                    f"COALESCE(df.rel_path, e.raw_target), e.raw_target, e.resolution_mode, e.confidence "
+                    f"FROM edges e JOIN files sf ON sf.id = e.src_file_id "
+                    f"LEFT JOIN nodes sn ON sn.id = e.src_node_id LEFT JOIN files df ON df.id = e.dst_file_id "
+                    f"WHERE e.dst_file_id IN ({qm}) AND e.kind IN ('SHADER_BINDS','JSON_CONFIGURES_SHADER','MIXIN_REGISTERS','TESTS') "
+                    f"ORDER BY sf.rel_path, e.line LIMIT ?",
+                    list(target_fids) + [limit * 3],
+                ):
+                    if int(row[0]) not in seen_eids:
+                        seen_eids.add(int(row[0]))
+                        edge_rows.append(row)
+            # Also capture raw_target matches (e.g. external Mixin targets or unlinked field writes)
+            for row in con.execute(
+                "SELECT e.id, sf.rel_path, e.line, e.kind, COALESCE(sn.qualname, '<file>'), "
+                "COALESCE(dn.qualname, e.raw_target), e.raw_target, e.resolution_mode, e.confidence "
+                "FROM edges e JOIN files sf ON sf.id = e.src_file_id "
+                "LEFT JOIN nodes sn ON sn.id = e.src_node_id LEFT JOIN nodes dn ON dn.id = e.dst_node_id "
+                "WHERE e.raw_target IN (?, ?) ORDER BY sf.rel_path, e.line LIMIT ?",
+                (t_clean, sym_tok, limit * 3),
+            ):
+                if int(row[0]) not in seen_eids:
+                    seen_eids.add(int(row[0]))
+                    edge_rows.append(row)
+
+            for _, srel, ln, ek, sq, dq, rt, rmode, conf in edge_rows:
+                srel_s = str(srel)
+                ln_i = int(ln)
+                ast_covered_locs.add((srel_s.replace("\\", "/").lower(), ln_i))
+                if len(ast_edges_out) < limit:
+                    ast_edges_out.append({
+                        "file": srel_s,
+                        "line": ln_i,
+                        "kind": str(ek),
+                        "src_symbol": str(sq),
+                        "dst_symbol": str(dq),
+                        "raw_target": str(rt),
+                        "resolution_mode": str(rmode),
+                        "confidence": float(conf),
+                        "in_scope": _in_scope(srel_s),
+                    })
+
+            # Imports referencing target
+            if target_fids:
+                qm = ",".join("?" for _ in target_fids)
+                for srel, ln, ri in con.execute(
+                    f"SELECT f.rel_path, i.line, i.raw_import FROM imports i JOIN files f ON f.id = i.file_id "
+                    f"WHERE i.resolved_file_id IN ({qm}) LIMIT ?",
+                    list(target_fids) + [limit * 3],
+                ):
+                    srel_s = str(srel)
+                    ln_i = int(ln)
+                    ast_covered_locs.add((srel_s.replace("\\", "/").lower(), ln_i))
+                    if len(ast_edges_out) < limit:
+                        ast_edges_out.append({
+                            "file": srel_s,
+                            "line": ln_i,
+                            "kind": "IMPORTS",
+                            "src_symbol": "<file>",
+                            "dst_symbol": str(ri),
+                            "raw_target": str(ri),
+                            "resolution_mode": "ast_import",
+                            "confidence": 0.95,
+                            "in_scope": _in_scope(srel_s),
+                        })
+            for srel, ln, ri in con.execute(
+                "SELECT f.rel_path, i.line, i.raw_import FROM imports i JOIN files f ON f.id = i.file_id "
+                "WHERE i.imported_name = ? OR i.raw_import = ? LIMIT ?",
+                (sym_tok, t_clean, limit * 2),
+            ):
+                ast_covered_locs.add((str(srel).replace("\\", "/").lower(), int(ln)))
+
+            # 2. FULL-REPO FTS5 side (NEVER scoped — guarantees mandatory outside_scope detection!)
+            candidates = self._query_fts_candidates(repo_root, sym_tok, force_fts_sync=True)
+            is_ident = bool(re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", sym_tok))
+            if is_ident:
+                rx = re.compile(r"(?<![A-Za-z0-9_])" + re.escape(sym_tok) + r"(?![A-Za-z0-9_])")
+            else:
+                rx = re.compile(re.escape(sym_tok), re.IGNORECASE)
+            keep_strings = is_file_like or ("." in sym_tok) or ("/" in sym_tok)
+
+            spans_map = self._load_file_nodes_index(con, {rel for rel, _ in candidates})
+
+            fts_code_hits: list[dict[str, Any]] = []
+            fts_comment_or_string_hits: list[dict[str, Any]] = []
+            unmatched_in_ast: list[dict[str, Any]] = []
+            outside_scope_hits: list[dict[str, Any]] = []
+            outside_scope_count = 0
+            total_repo_code_hits = 0
+
+            for rel, content in sorted(candidates, key=lambda x: x[0]):
+                rel_low = rel.replace("\\", "/").lower()
+                ext = os.path.splitext(rel)[1].lower()
+                orig_lines = content.splitlines()
+                stripped = _strip_comments_and_strings_preserve_lines(content, ext, keep_strings=keep_strings)
+                str_lines = stripped.splitlines()
+                file_spans = spans_map.get(rel_low, [])
+                in_sc = _in_scope(rel)
+
+                for idx_l, orig_ln in enumerate(orig_lines):
+                    if not rx.search(orig_ln):
+                        continue
+                    ln_no = idx_l + 1
+                    s_ln = str_lines[idx_l] if idx_l < len(str_lines) else ""
+                    is_code = bool(rx.search(s_ln))
+                    enc_sym = self._enclosing_from_spans(file_spans, ln_no)
+                    hit_obj = {
+                        "file": rel,
+                        "line": ln_no,
+                        "symbol": enc_sym,
+                        "snippet": orig_ln.strip()[:180],
+                        "in_scope": in_sc,
+                        "in_ast": (rel_low, ln_no) in ast_covered_locs,
+                    }
+                    if is_code:
+                        total_repo_code_hits += 1
+                        if in_sc:
+                            if len(fts_code_hits) < limit:
+                                fts_code_hits.append(hit_obj)
+                            if (rel_low, ln_no) not in ast_covered_locs and len(unmatched_in_ast) < limit:
+                                unmatched_in_ast.append(hit_obj)
+                        else:
+                            outside_scope_count += 1
+                            if len(outside_scope_hits) < limit:
+                                outside_scope_hits.append(hit_obj)
+                    else:
+                        if in_sc and len(fts_comment_or_string_hits) < limit:
+                            fts_comment_or_string_hits.append(hit_obj)
+
+            return {
+                "mode": "ast_fts_reconciled",
+                "target": t_clean,
+                "scope": scope_raw,
+                "ast_nodes": ast_nodes_out,
+                "ast_edges": ast_edges_out,
+                "fts_code_hits": fts_code_hits,
+                "fts_comment_or_string_hits": fts_comment_or_string_hits,
+                "unmatched_in_ast": unmatched_in_ast,
+                "outside_scope_hits": outside_scope_hits,
+                "outside_scope_count": outside_scope_count,
+                "total_repo_code_hits": total_repo_code_hits,
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            }
+        finally:
+            con.close()
+
+    def query_nodes(
+        self,
+        root_dir: str,
+        target: str = "",
+        kind: str = "",
+        lang: str = "",
+        path_prefix: str = "",
+        limit: int = 80,
+    ) -> list[dict[str, Any]]:
+        """Structured node search returning plain JSON-serializable dicts."""
+        limit = max(1, min(int(limit), 500))
+        self.sync(root_dir)
+        _, _, db_path = self.db_path_for(root_dir)
+        con = self._open_db_ro(db_path)
+        try:
+            cols = (
+                "n.id, n.file_id, n.kind, n.name, n.qualname, n.signature, n.return_type, "
+                "n.modifiers, n.start_line, n.end_line, n.body_sha1, n.meta_json, "
+                "f.rel_path, f.lang, f.is_test"
+            )
+            conds: list[str] = []
+            params: list[Any] = []
+            if kind:
+                conds.append("n.kind = ?")
+                params.append(kind.strip())
+            if lang:
+                conds.append("f.lang = ?")
+                params.append(lang.strip().lower())
+            if path_prefix:
+                pp = path_prefix.replace("\\", "/").lstrip("./").lower()
+                conds.append("(lower(f.rel_path) LIKE ? OR lower(f.rel_path) LIKE ?)")
+                params.extend([pp + "%", "%" + pp + "%"])
+
+            t = (target or "").strip()
+            if t:
+                # Prioritize exact qualname / name match first
+                where_extra = (" AND " + " AND ".join(conds)) if conds else ""
+                exact_rows = con.execute(
+                    f"SELECT {cols} FROM nodes n JOIN files f ON f.id = n.file_id "
+                    f"WHERE (lower(n.qualname) = lower(?) OR lower(n.name) = lower(?)){where_extra} "
+                    f"ORDER BY CASE WHEN n.qualname = ? THEN 0 WHEN n.name = ? THEN 1 ELSE 2 END, f.rel_path, n.start_line LIMIT ?",
+                    [t, t] + params + [t, t, limit],
+                ).fetchall()
+                if exact_rows:
+                    return [self._node_row_to_dict(r) for r in exact_rows]
+                # FTS5 / substring fallback
+                toks = re.findall(r"[A-Za-z0-9_]+", t)
+                if toks:
+                    fts_q = " ".join(f'"{tok}"*' for tok in toks[:6])
+                    try:
+                        rows = con.execute(
+                            f"SELECT {cols} FROM nodes_fts nf JOIN nodes n ON n.id = nf.rowid JOIN files f ON f.id = n.file_id "
+                            f"WHERE nodes_fts MATCH ?{where_extra} ORDER BY f.rel_path, n.start_line LIMIT ?",
+                            [fts_q] + params + [limit],
+                        ).fetchall()
+                        if rows:
+                            return [self._node_row_to_dict(r) for r in rows]
+                    except sqlite3.OperationalError:
+                        pass
+                rows = con.execute(
+                    f"SELECT {cols} FROM nodes n JOIN files f ON f.id = n.file_id "
+                    f"WHERE (lower(n.qualname) LIKE lower(?) OR lower(n.name) LIKE lower(?)){where_extra} "
+                    f"ORDER BY f.rel_path, n.start_line LIMIT ?",
+                    [f"%{t}%", f"%{t}%"] + params + [limit],
+                ).fetchall()
+                return [self._node_row_to_dict(r) for r in rows]
+
+            where_sql = (" WHERE " + " AND ".join(conds)) if conds else ""
+            rows = con.execute(
+                f"SELECT {cols} FROM nodes n JOIN files f ON f.id = n.file_id{where_sql} "
+                f"ORDER BY f.rel_path, n.start_line LIMIT ?",
+                params + [limit],
+            ).fetchall()
+            return [self._node_row_to_dict(r) for r in rows]
+        finally:
+            con.close()
+
+    def query_callers(
+        self,
+        root_dir: str,
+        target: str,
+        depth: int = 1,
+        limit: int = 100,
+    ) -> dict[str, Any]:
+        """Structured reverse-caller query (depth 1..4) returning plain dicts."""
+        depth = max(1, min(int(depth), MAX_BFS_DEPTH))
+        limit = max(1, min(int(limit), 500))
+        self.sync(root_dir)
+        _, repo_root, db_path = self.db_path_for(root_dir)
+        con = self._open_db_ro(db_path)
+        try:
+            matched, file_row = self._resolve_target_nodes(con, target, "", repo_root)
+            resolved_out: list[dict[str, Any]] = []
+            frontier_nids: set[int] = set()
+            seen_nids: set[int] = set()
+            callers_out: list[dict[str, Any]] = []
+            seen_entries: set[tuple[str, int, str, str]] = set()
+            truncated = False
+
+            if matched:
+                _, partners = self._expand_cpp_decl_def_partners(con, matched)
+                for r in partners:
+                    nid = int(r[0])
+                    frontier_nids.add(nid)
+                    seen_nids.add(nid)
+                    resolved_out.append({
+                        "id": nid,
+                        "file": str(r[12]),
+                        "kind": str(r[2]),
+                        "qualname": str(r[4]),
+                        "start_line": int(r[8]),
+                        "end_line": int(r[9]),
+                    })
+            elif file_row is not None:
+                fid, rel, _, lang = file_row
+                resolved_out.append({"file": str(rel), "lang": str(lang), "kind": "file"})
+                for (nid,) in con.execute("SELECT id FROM nodes WHERE file_id=?", (fid,)):
+                    frontier_nids.add(int(nid))
+                    seen_nids.add(int(nid))
+                # Also include file-level dependents (IMPORTS / JSON_CONFIGURES_SHADER / SHADER_BINDS)
+                for srel, ln, ri in con.execute(
+                    "SELECT f.rel_path, i.line, i.raw_import FROM imports i JOIN files f ON f.id = i.file_id "
+                    "WHERE i.resolved_file_id=? ORDER BY f.rel_path, i.line LIMIT ?",
+                    (fid, limit),
+                ):
+                    key = (str(srel), int(ln), "<file>", "IMPORTS")
+                    if key not in seen_entries:
+                        seen_entries.add(key)
+                        callers_out.append({
+                            "hop": 1, "file": str(srel), "line": int(ln), "symbol": "<file>",
+                            "kind": "IMPORTS", "target_symbol": str(rel), "resolution_mode": "ast_import",
+                            "confidence": 0.95, "is_test": False, "meta": {"raw_import": str(ri)},
+                        })
+                for srel, ln, ek, rmode, conf, mj, is_t in con.execute(
+                    "SELECT sf.rel_path, e.line, e.kind, e.resolution_mode, e.confidence, e.meta_json, sf.is_test "
+                    "FROM edges e JOIN files sf ON sf.id = e.src_file_id "
+                    "WHERE e.dst_file_id=? AND e.kind IN ('JSON_CONFIGURES_SHADER','SHADER_BINDS','MIXIN_REGISTERS') "
+                    "ORDER BY sf.rel_path, e.line LIMIT ?",
+                    (fid, limit),
+                ):
+                    key = (str(srel), int(ln), "<file>", str(ek))
+                    if key not in seen_entries and len(callers_out) < limit:
+                        seen_entries.add(key)
+                        callers_out.append({
+                            "hop": 1, "file": str(srel), "line": int(ln), "symbol": "<file>",
+                            "kind": str(ek), "target_symbol": str(rel), "resolution_mode": str(rmode),
+                            "confidence": float(conf), "is_test": bool(is_t), "meta": self._parse_meta(mj),
+                        })
+
+            for hop in range(1, depth + 1):
+                if not frontier_nids or len(callers_out) >= limit:
+                    if frontier_nids and len(callers_out) >= limit:
+                        truncated = True
+                    break
+                fl = list(frontier_nids)[:150]
+                qm = ",".join("?" for _ in fl)
+                rows = con.execute(
+                    f"SELECT DISTINCT e.src_node_id, sf.rel_path, e.line, COALESCE(sn.qualname, '<file>'), "
+                    f"e.kind, COALESCE(dn.qualname, e.raw_target), e.resolution_mode, e.confidence, sf.is_test, e.meta_json "
+                    f"FROM edges e JOIN files sf ON sf.id = e.src_file_id "
+                    f"LEFT JOIN nodes sn ON sn.id = e.src_node_id LEFT JOIN nodes dn ON dn.id = e.dst_node_id "
+                    f"WHERE e.dst_node_id IN ({qm}) "
+                    f"AND e.kind IN ('CALLS','MIXIN_TARGETS','MIXIN_REGISTERS','SHADER_BINDS','WRITES_FIELD','RESETS_FIELD') "
+                    f"ORDER BY e.confidence DESC, sf.rel_path, e.line LIMIT ?",
+                    fl + [limit + 1],
+                ).fetchall()
+                next_nids: set[int] = set()
+                for snid, srel, ln, sq, ek, dq, rmode, conf, is_t, mj in rows:
+                    key = (str(srel), int(ln), str(sq), str(ek))
+                    if key in seen_entries:
+                        continue
+                    if len(callers_out) >= limit:
+                        truncated = True
+                        break
+                    seen_entries.add(key)
+                    callers_out.append({
+                        "hop": hop,
+                        "file": str(srel),
+                        "line": int(ln),
+                        "symbol": str(sq),
+                        "kind": str(ek),
+                        "target_symbol": str(dq),
+                        "resolution_mode": str(rmode),
+                        "confidence": float(conf),
+                        "is_test": bool(is_t),
+                        "meta": self._parse_meta(mj),
+                    })
+                    if snid is not None and int(snid) not in seen_nids:
+                        seen_nids.add(int(snid))
+                        next_nids.add(int(snid))
+                frontier_nids = next_nids
+
+            return {
+                "target": target,
+                "resolved": resolved_out,
+                "depth": depth,
+                "callers": callers_out,
+                "count": len(callers_out),
+                "truncated": truncated,
+                "resolution_mode": "static_ast_only",
+            }
+        finally:
+            con.close()
+
+    def query_callees(
+        self,
+        root_dir: str,
+        target: str,
+        depth: int = 1,
+        limit: int = 100,
+    ) -> dict[str, Any]:
+        """Structured forward-callee query (depth 1..4) returning plain dicts."""
+        depth = max(1, min(int(depth), MAX_BFS_DEPTH))
+        limit = max(1, min(int(limit), 500))
+        self.sync(root_dir)
+        _, repo_root, db_path = self.db_path_for(root_dir)
+        con = self._open_db_ro(db_path)
+        try:
+            matched, file_row = self._resolve_target_nodes(con, target, "", repo_root)
+            resolved_out: list[dict[str, Any]] = []
+            frontier_nids: set[int] = set()
+            seen_nids: set[int] = set()
+            callees_out: list[dict[str, Any]] = []
+            seen_entries: set[tuple[str, int, str, str]] = set()
+            truncated = False
+
+            if matched:
+                _, partners = self._expand_cpp_decl_def_partners(con, matched)
+                for r in partners:
+                    nid = int(r[0])
+                    frontier_nids.add(nid)
+                    seen_nids.add(nid)
+                    resolved_out.append({
+                        "id": nid,
+                        "file": str(r[12]),
+                        "kind": str(r[2]),
+                        "qualname": str(r[4]),
+                        "start_line": int(r[8]),
+                        "end_line": int(r[9]),
+                    })
+            elif file_row is not None:
+                fid, rel, _, lang = file_row
+                resolved_out.append({"file": str(rel), "lang": str(lang), "kind": "file"})
+                for (nid,) in con.execute("SELECT id FROM nodes WHERE file_id=?", (fid,)):
+                    frontier_nids.add(int(nid))
+                    seen_nids.add(int(nid))
+                # File-level outgoing edges (e.g. JSON_CONFIGURES_SHADER, MIXIN_REGISTERS)
+                for ln, drel, ek, rt, rmode, conf, mj in con.execute(
+                    "SELECT e.line, COALESCE(df.rel_path, '<unresolved>'), e.kind, e.raw_target, e.resolution_mode, e.confidence, e.meta_json "
+                    "FROM edges e LEFT JOIN files df ON df.id = e.dst_file_id "
+                    "WHERE e.src_file_id=? AND e.src_node_id IS NULL ORDER BY e.line LIMIT ?",
+                    (fid, limit),
+                ):
+                    key = (str(rel), int(ln), str(rt), str(ek))
+                    if key not in seen_entries:
+                        seen_entries.add(key)
+                        callees_out.append({
+                            "hop": 1, "src_file": str(rel), "src_line": int(ln), "src_symbol": "<file>",
+                            "dst_file": str(drel), "dst_line": 0, "dst_symbol": str(rt),
+                            "kind": str(ek), "raw_target": str(rt), "resolution_mode": str(rmode),
+                            "confidence": float(conf), "meta": self._parse_meta(mj),
+                        })
+
+            for hop in range(1, depth + 1):
+                if not frontier_nids or len(callees_out) >= limit:
+                    if frontier_nids and len(callees_out) >= limit:
+                        truncated = True
+                    break
+                fl = list(frontier_nids)[:150]
+                qm = ",".join("?" for _ in fl)
+                rows = con.execute(
+                    f"SELECT DISTINCT e.dst_node_id, sf.rel_path, e.line, COALESCE(sn.qualname, '<file>'), "
+                    f"COALESCE(df.rel_path, '<external>'), COALESCE(dn.start_line, 0), "
+                    f"COALESCE(dn.qualname, CASE WHEN e.receiver != '' THEN e.receiver || '.' || e.raw_target ELSE e.raw_target END), "
+                    f"e.kind, e.raw_target, e.resolution_mode, e.confidence, e.meta_json "
+                    f"FROM edges e JOIN files sf ON sf.id = e.src_file_id "
+                    f"LEFT JOIN nodes sn ON sn.id = e.src_node_id "
+                    f"LEFT JOIN nodes dn ON dn.id = e.dst_node_id LEFT JOIN files df ON df.id = e.dst_file_id "
+                    f"WHERE e.src_node_id IN ({qm}) "
+                    f"AND e.kind IN ('CALLS','MIXIN_TARGETS','MIXIN_REGISTERS','SHADER_BINDS','JSON_CONFIGURES_SHADER','WRITES_FIELD','RESETS_FIELD') "
+                    f"ORDER BY e.confidence DESC, sf.rel_path, e.line LIMIT ?",
+                    fl + [limit + 1],
+                ).fetchall()
+                next_nids: set[int] = set()
+                for dnid, srel, sln, sq, drel, dln, dq, ek, rt, rmode, conf, mj in rows:
+                    key = (str(srel), int(sln), str(dq), str(ek))
+                    if key in seen_entries:
+                        continue
+                    if len(callees_out) >= limit:
+                        truncated = True
+                        break
+                    seen_entries.add(key)
+                    callees_out.append({
+                        "hop": hop,
+                        "src_file": str(srel),
+                        "src_line": int(sln),
+                        "src_symbol": str(sq),
+                        "dst_file": str(drel),
+                        "dst_line": int(dln),
+                        "dst_symbol": str(dq),
+                        "kind": str(ek),
+                        "raw_target": str(rt),
+                        "resolution_mode": str(rmode),
+                        "confidence": float(conf),
+                        "meta": self._parse_meta(mj),
+                    })
+                    if dnid is not None and int(dnid) not in seen_nids:
+                        seen_nids.add(int(dnid))
+                        next_nids.add(int(dnid))
+                frontier_nids = next_nids
+
+            return {
+                "target": target,
+                "resolved": resolved_out,
+                "depth": depth,
+                "callees": callees_out,
+                "count": len(callees_out),
+                "truncated": truncated,
+                "resolution_mode": "static_ast_only",
+            }
+        finally:
+            con.close()
+
+    def query_impact(
+        self,
+        root_dir: str,
+        target: str,
+        depth: int = 2,
+        limit: int = 120,
+    ) -> dict[str, Any]:
+        """Structured reverse-BFS blast radius analysis returning plain JSON-serializable dicts."""
+        depth = max(1, min(int(depth), MAX_BFS_DEPTH))
+        limit = max(1, min(int(limit), 500))
+        self.sync(root_dir)
+        _, repo_root, db_path = self.db_path_for(root_dir)
+        con = self._open_db_ro(db_path)
+        try:
+            matched_nodes, file_row = self._resolve_target_nodes(con, target, "", repo_root)
+            seed_nids: set[int] = set()
+            seed_fids: set[int] = set()
+            seed_names: set[str] = set()
+            label = target
+
+            if matched_nodes:
+                primary, partners = self._expand_cpp_decl_def_partners(con, matched_nodes)
+                label = f"{primary[4]} ({primary[12]})"
+                for r in partners:
+                    seed_nids.add(int(r[0]))
+                    seed_fids.add(int(r[1]))
+                    seed_names.add(str(r[3]))
+            elif file_row is not None:
+                fid, rel, _, _ = file_row
+                label = str(rel)
+                seed_fids.add(int(fid))
+                for nid, nm in con.execute("SELECT id, name FROM nodes WHERE file_id=?", (fid,)):
+                    seed_nids.add(int(nid))
+                    seed_names.add(str(nm))
+            else:
+                return {
+                    "target": target, "label": target, "found": False, "depth": depth,
+                    "impacted_nodes": [], "impacted_files": [], "affected_tests": [],
+                    "counts": {"nodes": 0, "files": 0, "tests": 0},
+                    "truncated": False, "resolution_mode": "static_ast_only",
+                }
+
+            visited_nodes: dict[int, tuple[int, str, str, int, str]] = {}
+            visited_files: dict[int, tuple[int, str, set[str]]] = {}
+            test_files: set[str] = set()
+            frontier_nids = set(seed_nids)
+            frontier_fids = set(seed_fids)
+            truncated = False
+            bfs_cap = max(MAX_BFS_NODES, limit)
+
+            if seed_nids:
+                qm = ",".join("?" for _ in seed_nids)
+                for p_nid, _, p_nm in con.execute(
+                    f"SELECT parent_node_id, file_id, name FROM nodes WHERE id IN ({qm}) AND parent_node_id IS NOT NULL",
+                    list(seed_nids),
+                ):
+                    for (sub_id,) in con.execute(
+                        "SELECT src_node_id FROM edges WHERE dst_node_id=? AND kind IN ('INHERITS','IMPLEMENTS') LIMIT 40",
+                        (p_nid,),
+                    ):
+                        for ov_nid, ov_fid, ov_q, ov_rel, ov_ln in con.execute(
+                            "SELECT n.id, n.file_id, n.qualname, f.rel_path, n.start_line FROM nodes n JOIN files f ON f.id = n.file_id "
+                            "WHERE n.parent_node_id=? AND n.name=?",
+                            (sub_id, p_nm),
+                        ):
+                            frontier_nids.add(int(ov_nid))
+                            visited_nodes[int(ov_nid)] = (1, str(ov_q), str(ov_rel), int(ov_ln), "OVERRIDE")
+                            visited_files.setdefault(int(ov_fid), (1, str(ov_rel), set()))[2].add("OVERRIDE")
+
+            for hop in range(1, depth + 1):
+                if len(visited_nodes) >= bfs_cap or (not frontier_nids and not frontier_fids):
+                    if len(visited_nodes) >= bfs_cap:
+                        truncated = True
+                    break
+                next_nids: set[int] = set()
+                next_fids: set[int] = set()
+
+                if frontier_nids:
+                    fl = list(frontier_nids)[:150]
+                    qm = ",".join("?" for _ in fl)
+                    for snid, sfid, ek, ln, sq, srel, is_t in con.execute(
+                        f"SELECT e.src_node_id, e.src_file_id, e.kind, e.line, COALESCE(sn.qualname, '<file>'), sf.rel_path, sf.is_test "
+                        f"FROM edges e JOIN files sf ON sf.id = e.src_file_id LEFT JOIN nodes sn ON sn.id = e.src_node_id "
+                        f"WHERE e.dst_node_id IN ({qm}) "
+                        f"AND e.kind IN ('CALLS','INHERITS','IMPLEMENTS','MIXIN_TARGETS','MIXIN_REGISTERS','SHADER_BINDS','WRITES_FIELD','RESETS_FIELD') "
+                        f"LIMIT {bfs_cap}",
+                        fl,
+                    ):
+                        if is_t:
+                            test_files.add(str(srel))
+                        if int(sfid) not in seed_fids:
+                            visited_files.setdefault(int(sfid), (hop, str(srel), set()))[2].add(str(ek))
+                            next_fids.add(int(sfid))
+                        if snid is not None and int(snid) not in seed_nids and int(snid) not in visited_nodes:
+                            visited_nodes[int(snid)] = (hop, str(sq), str(srel), int(ln), str(ek))
+                            next_nids.add(int(snid))
+                            if len(visited_nodes) >= bfs_cap:
+                                truncated = True
+                                break
+
+                if frontier_fids and not truncated:
+                    fl = list(frontier_fids)[:120]
+                    qm = ",".join("?" for _ in fl)
+                    for snid, sfid, ek, ln, sq, srel, is_t in con.execute(
+                        f"SELECT e.src_node_id, e.src_file_id, e.kind, e.line, COALESCE(sn.qualname, '<file>'), sf.rel_path, sf.is_test "
+                        f"FROM edges e JOIN files sf ON sf.id = e.src_file_id LEFT JOIN nodes sn ON sn.id = e.src_node_id "
+                        f"WHERE e.dst_file_id IN ({qm}) AND e.kind IN ('SHADER_BINDS','JSON_CONFIGURES_SHADER','MIXIN_REGISTERS','TESTS','MIXIN_TARGETS') LIMIT {bfs_cap}",
+                        fl,
+                    ):
+                        if is_t or ek == "TESTS":
+                            test_files.add(str(srel))
+                        if int(sfid) not in seed_fids:
+                            visited_files.setdefault(int(sfid), (hop, str(srel), set()))[2].add(str(ek))
+                            next_fids.add(int(sfid))
+                        if snid is not None and int(snid) not in visited_nodes and int(snid) not in seed_nids and len(visited_nodes) < bfs_cap:
+                            visited_nodes[int(snid)] = (hop, str(sq), str(srel), int(ln), str(ek))
+                            next_nids.add(int(snid))
+
+                    for sfid, srel, is_t in con.execute(
+                        f"SELECT DISTINCT f.id, f.rel_path, f.is_test FROM imports i JOIN files f ON f.id = i.file_id "
+                        f"WHERE i.resolved_file_id IN ({qm}) LIMIT {bfs_cap}",
+                        fl,
+                    ):
+                        if is_t:
+                            test_files.add(str(srel))
+                        if int(sfid) not in seed_fids and int(sfid) not in visited_files:
+                            visited_files[int(sfid)] = (hop, str(srel), {"IMPORTS"})
+                            next_fids.add(int(sfid))
+
+                frontier_nids = next_nids
+                frontier_fids = next_fids
+
+            all_fids = list(seed_fids | set(visited_files.keys()))[:250]
+            if all_fids:
+                qm = ",".join("?" for _ in all_fids)
+                for (trel,) in con.execute(
+                    f"SELECT DISTINCT sf.rel_path FROM edges e JOIN files sf ON sf.id = e.src_file_id "
+                    f"WHERE e.dst_file_id IN ({qm}) AND (e.kind='TESTS' OR sf.is_test=1) LIMIT 60",
+                    all_fids,
+                ):
+                    test_files.add(str(trel))
+
+            imp_nodes = [
+                {"hop": h, "file": rel, "line": ln, "symbol": q, "edge_kind": ek}
+                for (h, q, rel, ln, ek) in sorted(visited_nodes.values(), key=lambda x: (x[0], x[2], x[3]))[:limit]
+            ]
+            imp_files = [
+                {"hop": h, "file": rel, "edge_kinds": sorted(ks)}
+                for (h, rel, ks) in sorted(visited_files.values(), key=lambda x: (x[0], x[1]))[:limit]
+            ]
+            return {
+                "target": target,
+                "label": label,
+                "found": True,
+                "depth": depth,
+                "impacted_nodes": imp_nodes,
+                "impacted_files": imp_files,
+                "affected_tests": sorted(test_files)[:limit],
+                "counts": {
+                    "nodes": len(visited_nodes),
+                    "files": len(visited_files),
+                    "tests": len(test_files),
+                },
+                "truncated": truncated or len(visited_nodes) > limit or len(visited_files) > limit,
+                "resolution_mode": "static_ast_only",
+            }
+        finally:
+            con.close()
+
+    def query_mixins(
+        self,
+        root_dir: str,
+        target: str = "",
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        """Structured Mixin hooks (MIXIN_TARGETS) & JSON registrations (MIXIN_REGISTERS)."""
+        limit = max(1, min(int(limit), 500))
+        self.sync(root_dir)
+        _, _, db_path = self.db_path_for(root_dir)
+        con = self._open_db_ro(db_path)
+        try:
+            t = (target or "").strip()
+            if t:
+                pat = f"%{t}%"
+                rows = con.execute(
+                    "SELECT e.kind, sf.rel_path, e.line, COALESCE(sn.qualname, '<file>'), "
+                    "e.receiver, e.raw_target, COALESCE(df.rel_path, ''), COALESCE(dn.qualname, ''), e.confidence, e.meta_json "
+                    "FROM edges e JOIN files sf ON sf.id = e.src_file_id "
+                    "LEFT JOIN nodes sn ON sn.id = e.src_node_id "
+                    "LEFT JOIN nodes dn ON dn.id = e.dst_node_id LEFT JOIN files df ON df.id = e.dst_file_id "
+                    "WHERE e.kind IN ('MIXIN_TARGETS','MIXIN_REGISTERS') "
+                    "AND (lower(e.raw_target) LIKE lower(?) OR lower(e.receiver) LIKE lower(?) "
+                    "  OR lower(COALESCE(sn.qualname,'')) LIKE lower(?) OR lower(sf.rel_path) LIKE lower(?) "
+                    "  OR lower(COALESCE(dn.qualname,'')) LIKE lower(?) OR lower(COALESCE(df.rel_path,'')) LIKE lower(?)) "
+                    "ORDER BY e.kind, sf.rel_path, e.line LIMIT ?",
+                    (pat, pat, pat, pat, pat, pat, limit),
+                ).fetchall()
+            else:
+                rows = con.execute(
+                    "SELECT e.kind, sf.rel_path, e.line, COALESCE(sn.qualname, '<file>'), "
+                    "e.receiver, e.raw_target, COALESCE(df.rel_path, ''), COALESCE(dn.qualname, ''), e.confidence, e.meta_json "
+                    "FROM edges e JOIN files sf ON sf.id = e.src_file_id "
+                    "LEFT JOIN nodes sn ON sn.id = e.src_node_id "
+                    "LEFT JOIN nodes dn ON dn.id = e.dst_node_id LEFT JOIN files df ON df.id = e.dst_file_id "
+                    "WHERE e.kind IN ('MIXIN_TARGETS','MIXIN_REGISTERS') "
+                    "ORDER BY e.kind, sf.rel_path, e.line LIMIT ?",
+                    (limit,),
+                ).fetchall()
+            return [
+                {
+                    "kind": str(r[0]),
+                    "file": str(r[1]),
+                    "line": int(r[2]),
+                    "src_symbol": str(r[3]),
+                    "target_class": str(r[4]),
+                    "target_member": str(r[5]),
+                    "dst_file": str(r[6]),
+                    "dst_symbol": str(r[7]),
+                    "confidence": float(r[8]),
+                    "meta": self._parse_meta(r[9]),
+                }
+                for r in rows
+            ]
+        finally:
+            con.close()
+
+    def query_shaders(
+        self,
+        root_dir: str,
+        target: str = "",
+        limit: int = 150,
+    ) -> dict[str, Any]:
+        """Structured shader dependency graph: active #include callers, GLSL call sites with arity, and JSON_CONFIGURES_SHADER links."""
+        limit = max(1, min(int(limit), 500))
+        self.sync(root_dir)
+        _, _, db_path = self.db_path_for(root_dir)
+        con = self._open_db_ro(db_path)
+        try:
+            t = (target or "").strip()
+            t_low = t.replace("\\", "/").lower()
+
+            matched_shader_fids: set[int] = set()
+            matched_shader_files: list[str] = []
+            matched_fn_ids: set[int] = set()
+            functions_out: list[dict[str, Any]] = []
+
+            if t:
+                # 1. Check matching shader files (exact basename/suffix prioritized over substring)
+                all_sh = con.execute("SELECT id, rel_path FROM files WHERE lang='glsl' ORDER BY rel_path").fetchall()
+                exact_sh = [
+                    (int(fid), str(rel))
+                    for fid, rel in all_sh
+                    if str(rel).lower() == t_low
+                    or ("/" + str(rel).lower()).endswith("/" + t_low)
+                    or os.path.basename(str(rel).lower()) == t_low
+                ]
+                if not exact_sh:
+                    exact_sh = [(int(fid), str(rel)) for fid, rel in all_sh if t_low in str(rel).lower()]
+                for fid, rel in exact_sh:
+                    matched_shader_fids.add(fid)
+                    matched_shader_files.append(rel)
+
+                # 2. Check matching GLSL functions (by name OR defined in matched shader files)
+                if matched_shader_fids:
+                    qm = ",".join("?" for _ in matched_shader_fids)
+                    fn_rows = con.execute(
+                        f"SELECT n.id, f.rel_path, n.name, n.signature, n.start_line, n.end_line, n.meta_json "
+                        f"FROM nodes n JOIN files f ON f.id = n.file_id "
+                        f"WHERE f.lang='glsl' AND n.kind='function' AND (n.file_id IN ({qm}) OR lower(n.name)=lower(?)) "
+                        f"ORDER BY f.rel_path, n.start_line LIMIT ?",
+                        list(matched_shader_fids) + [t, limit],
+                    ).fetchall()
+                else:
+                    fn_rows = con.execute(
+                        "SELECT n.id, f.rel_path, n.name, n.signature, n.start_line, n.end_line, n.meta_json "
+                        "FROM nodes n JOIN files f ON f.id = n.file_id "
+                        "WHERE f.lang='glsl' AND n.kind='function' AND lower(n.name) LIKE lower(?) "
+                        "ORDER BY f.rel_path, n.start_line LIMIT ?",
+                        (f"%{t}%", limit),
+                    ).fetchall()
+                for nid, rel, nm, sig, sl, el, mj in fn_rows:
+                    matched_fn_ids.add(int(nid))
+                    meta = self._parse_meta(mj)
+                    functions_out.append({
+                        "file": str(rel),
+                        "name": str(nm),
+                        "signature": str(sig),
+                        "start_line": int(sl),
+                        "end_line": int(el),
+                        "arity": meta.get("arity"),
+                    })
+                    if not matched_shader_fids:
+                        # Add defining shader file for function targets like `fog_distance`
+                        for (dfid,) in con.execute("SELECT file_id FROM nodes WHERE id=?", (nid,)):
+                            matched_shader_fids.add(int(dfid))
+                            if str(rel) not in matched_shader_files:
+                                matched_shader_files.append(str(rel))
+
+                # 3. Active #include callers (0 disk reads: delimiter stored in imports.alias!)
+                includes_out: list[dict[str, Any]] = []
+                includer_fids: set[int] = set()
+                if matched_shader_fids:
+                    qm = ",".join("?" for _ in matched_shader_fids)
+                    inc_rows = con.execute(
+                        f"SELECT sf.id, sf.rel_path, i.line, i.raw_import, COALESCE(rf.rel_path, ''), COALESCE(i.alias, '') "
+                        f"FROM imports i JOIN files sf ON sf.id = i.file_id LEFT JOIN files rf ON rf.id = i.resolved_file_id "
+                        f"WHERE sf.lang='glsl' AND (i.resolved_file_id IN ({qm}) OR i.file_id IN ({qm})) "
+                        f"ORDER BY sf.rel_path, i.line",
+                        list(matched_shader_fids) + list(matched_shader_fids),
+                    ).fetchall()
+                else:
+                    inc_rows = con.execute(
+                        "SELECT sf.id, sf.rel_path, i.line, i.raw_import, COALESCE(rf.rel_path, ''), COALESCE(i.alias, '') "
+                        "FROM imports i JOIN files sf ON sf.id = i.file_id LEFT JOIN files rf ON rf.id = i.resolved_file_id "
+                        "WHERE sf.lang='glsl' AND lower(i.raw_import) LIKE lower(?) ORDER BY sf.rel_path, i.line",
+                        (f"%{t}%",),
+                    ).fetchall()
+                includer_only_rows = []
+                for sfid, srel, ln, ri, rrel, ialias in inc_rows:
+                    # When target is a file (e.g. fog.glsl), `includes` are files that include IT (sfid not in matched_shader_fids or resolved to target)
+                    if not matched_shader_fids or (int(sfid) not in matched_shader_fids):
+                        includer_fids.add(int(sfid))
+                        includer_only_rows.append((srel, ln, ri, rrel, ialias))
+                delim_counts = {"quote": 0, "angle": 0}
+                angle_includes: list[str] = []
+                for srel, ln, ri, rrel, ialias in includer_only_rows:
+                    style = "angle" if str(ialias).strip().lower() == "angle" else "quote"
+                    if style == "angle":
+                        angle_includes.append(f"{srel}:L{ln}")
+                    delim_counts[style] += 1
+                for srel, ln, ri, rrel, ialias in includer_only_rows[:limit]:
+                    style = "angle" if str(ialias).strip().lower() == "angle" else "quote"
+                    includes_out.append({
+                        "src_file": str(srel),
+                        "line": int(ln),
+                        "raw_import": str(ri),
+                        "resolved_file": str(rrel),
+                        "delimiter": style,
+                    })
+
+                # 4. GLSL function call sites with arity
+                call_sites_out: list[dict[str, Any]] = []
+                if matched_fn_ids:
+                    qm = ",".join("?" for _ in matched_fn_ids)
+                    cs_rows = con.execute(
+                        f"SELECT sf.rel_path, e.line, COALESCE(sn.qualname, '<file>'), e.raw_target, "
+                        f"COALESCE(df.rel_path, ''), e.confidence, e.meta_json "
+                        f"FROM edges e JOIN files sf ON sf.id = e.src_file_id "
+                        f"LEFT JOIN nodes sn ON sn.id = e.src_node_id LEFT JOIN files df ON df.id = e.dst_file_id "
+                        f"WHERE sf.lang='glsl' AND e.kind='CALLS' AND (e.dst_node_id IN ({qm}) OR lower(e.raw_target)=lower(?)) "
+                        f"ORDER BY sf.rel_path, e.line LIMIT ?",
+                        list(matched_fn_ids) + [t, limit],
+                    ).fetchall()
+                else:
+                    cs_rows = con.execute(
+                        "SELECT sf.rel_path, e.line, COALESCE(sn.qualname, '<file>'), e.raw_target, "
+                        "COALESCE(df.rel_path, ''), e.confidence, e.meta_json "
+                        "FROM edges e JOIN files sf ON sf.id = e.src_file_id "
+                        "LEFT JOIN nodes sn ON sn.id = e.src_node_id LEFT JOIN files df ON df.id = e.dst_file_id "
+                        "WHERE sf.lang='glsl' AND e.kind='CALLS' AND lower(e.raw_target) LIKE lower(?) "
+                        "ORDER BY sf.rel_path, e.line LIMIT ?",
+                        (f"%{t}%", limit),
+                    ).fetchall()
+                for srel, ln, caller, callee, drel, conf, mj in cs_rows:
+                    meta = self._parse_meta(mj)
+                    call_sites_out.append({
+                        "file": str(srel),
+                        "line": int(ln),
+                        "caller": str(caller),
+                        "callee": str(callee),
+                        "dst_file": str(drel),
+                        "arity": meta.get("arity"),
+                        "confidence": float(conf),
+                        "meta": meta,
+                    })
+
+                # 5. JSON_CONFIGURES_SHADER links (direct AND transitive via #include!)
+                relevant_shader_fids = matched_shader_fids | includer_fids
+                json_configs_out: list[dict[str, Any]] = []
+                unique_jsons: set[str] = set()
+                if relevant_shader_fids:
+                    qm = ",".join("?" for _ in relevant_shader_fids)
+                    jc_rows = con.execute(
+                        f"SELECT jf.rel_path, e.line, e.receiver, e.raw_target, e.dst_file_id, COALESCE(df.rel_path, ''), e.meta_json "
+                        f"FROM edges e JOIN files jf ON jf.id = e.src_file_id LEFT JOIN files df ON df.id = e.dst_file_id "
+                        f"WHERE e.kind='JSON_CONFIGURES_SHADER' AND e.dst_file_id IN ({qm}) "
+                        f"ORDER BY jf.rel_path, e.line",
+                        list(relevant_shader_fids),
+                    ).fetchall()
+                else:
+                    jc_rows = con.execute(
+                        "SELECT jf.rel_path, e.line, e.receiver, e.raw_target, e.dst_file_id, COALESCE(df.rel_path, ''), e.meta_json "
+                        "FROM edges e JOIN files jf ON jf.id = e.src_file_id LEFT JOIN files df ON df.id = e.dst_file_id "
+                        "WHERE e.kind='JSON_CONFIGURES_SHADER' AND (lower(jf.rel_path) LIKE lower(?) OR lower(e.raw_target) LIKE lower(?)) "
+                        "ORDER BY jf.rel_path, e.line",
+                        (f"%{t}%", f"%{t}%"),
+                    ).fetchall()
+                for jrel, ln, stage, rref, dfid, drel, mj in jc_rows:
+                    unique_jsons.add(str(jrel))
+                    if len(json_configs_out) < limit:
+                        meta = self._parse_meta(mj)
+                        json_configs_out.append({
+                            "json_file": str(jrel),
+                            "line": int(ln),
+                            "stage": str(meta.get("stage") or stage),
+                            "raw_ref": str(meta.get("raw_ref") or rref),
+                            "shader_file": str(drel),
+                            "via_include": (dfid is not None and int(dfid) not in matched_shader_fids),
+                            "has_push_constants": bool(meta.get("has_push_constants", False)),
+                            "has_manual_ubos": bool(meta.get("has_manual_ubos", False)),
+                            "meta": meta,
+                        })
+
+                # 6. SHADER_BINDS
+                sb_rows = con.execute(
+                    "SELECT sf.rel_path, e.line, e.raw_target, COALESCE(df.rel_path, ''), e.resolution_mode, e.meta_json "
+                    "FROM edges e JOIN files sf ON sf.id = e.src_file_id LEFT JOIN files df ON df.id = e.dst_file_id "
+                    "WHERE e.kind='SHADER_BINDS' AND (lower(sf.rel_path) LIKE lower(?) OR lower(COALESCE(df.rel_path,'')) LIKE lower(?) OR lower(e.raw_target) LIKE lower(?)) "
+                    "ORDER BY sf.rel_path, e.line LIMIT ?",
+                    (f"%{t}%", f"%{t}%", f"%{t}%", limit),
+                ).fetchall()
+                shader_binds_out = [
+                    {"file": str(r[0]), "line": int(r[1]), "raw_target": str(r[2]), "dst_file": str(r[3]), "resolution_mode": str(r[4]), "meta": self._parse_meta(r[5])}
+                    for r in sb_rows
+                ]
+
+                return {
+                    "target": t,
+                    "matched_shader_files": matched_shader_files,
+                    "functions": functions_out,
+                    "includes": includes_out,
+                    "call_sites": call_sites_out,
+                    "json_configs": json_configs_out,
+                    "unique_json_files": sorted(unique_jsons),
+                    "shader_binds": shader_binds_out,
+                    "counts": {
+                        "active_includes": len(includer_only_rows),
+                        "unique_includers": len(includer_fids),
+                        "include_delimiters": delim_counts,
+                        "angle_includes": angle_includes[:15],
+                        "call_sites": len(call_sites_out),
+                        "json_links": len(jc_rows),
+                        "unique_json_configs": len(unique_jsons),
+                        "shader_binds": len(shader_binds_out),
+                    },
+                }
+
+            # Repo-wide shader overview (target == "")
+            inc_total = int(con.execute("SELECT COUNT(*) FROM imports i JOIN files f ON f.id=i.file_id WHERE f.lang='glsl'").fetchone()[0])
+            jc_total = int(con.execute("SELECT COUNT(*) FROM edges WHERE kind='JSON_CONFIGURES_SHADER'").fetchone()[0])
+            jc_unique = int(con.execute("SELECT COUNT(DISTINCT src_file_id) FROM edges WHERE kind='JSON_CONFIGURES_SHADER'").fetchone()[0])
+            cs_total = int(con.execute("SELECT COUNT(*) FROM edges e JOIN files f ON f.id=e.src_file_id WHERE f.lang='glsl' AND e.kind='CALLS'").fetchone()[0])
+            sb_total = int(con.execute("SELECT COUNT(*) FROM edges WHERE kind='SHADER_BINDS'").fetchone()[0])
+
+            inc_rows = con.execute(
+                "SELECT sf.rel_path, i.line, i.raw_import, COALESCE(rf.rel_path, ''), COALESCE(i.alias, '') "
+                "FROM imports i JOIN files sf ON sf.id = i.file_id LEFT JOIN files rf ON rf.id = i.resolved_file_id "
+                "WHERE sf.lang='glsl' ORDER BY sf.rel_path, i.line LIMIT ?",
+                (limit,),
+            ).fetchall()
+            jc_rows = con.execute(
+                "SELECT jf.rel_path, e.line, e.receiver, e.raw_target, COALESCE(df.rel_path, ''), e.meta_json "
+                "FROM edges e JOIN files jf ON jf.id = e.src_file_id LEFT JOIN files df ON df.id = e.dst_file_id "
+                "WHERE e.kind='JSON_CONFIGURES_SHADER' ORDER BY jf.rel_path, e.line LIMIT ?",
+                (limit,),
+            ).fetchall()
+            cs_rows = con.execute(
+                "SELECT sf.rel_path, e.line, COALESCE(sn.qualname, '<file>'), e.raw_target, COALESCE(df.rel_path, ''), e.confidence, e.meta_json "
+                "FROM edges e JOIN files sf ON sf.id = e.src_file_id LEFT JOIN nodes sn ON sn.id = e.src_node_id "
+                "LEFT JOIN files df ON df.id = e.dst_file_id WHERE sf.lang='glsl' AND e.kind='CALLS' "
+                "ORDER BY sf.rel_path, e.line LIMIT ?",
+                (limit,),
+            ).fetchall()
+            return {
+                "target": "",
+                "matched_shader_files": [r[0] for r in con.execute("SELECT rel_path FROM files WHERE lang='glsl' ORDER BY rel_path LIMIT ?", (limit,)).fetchall()],
+                "includes": [
+                    {
+                        "src_file": str(r[0]),
+                        "line": int(r[1]),
+                        "raw_import": str(r[2]),
+                        "resolved_file": str(r[3]),
+                        "delimiter": ("angle" if str(r[4]).strip().lower() == "angle" else "quote"),
+                    }
+                    for r in inc_rows
+                ],
+                "call_sites": [
+                    {
+                        "file": str(r[0]), "line": int(r[1]), "caller": str(r[2]), "callee": str(r[3]),
+                        "dst_file": str(r[4]), "arity": self._parse_meta(r[6]).get("arity"), "confidence": float(r[5]),
+                        "meta": self._parse_meta(r[6]),
+                    }
+                    for r in cs_rows
+                ],
+                "json_configs": [
+                    {
+                        "json_file": str(r[0]), "line": int(r[1]), "stage": str(self._parse_meta(r[5]).get("stage") or r[2]),
+                        "raw_ref": str(self._parse_meta(r[5]).get("raw_ref") or r[3]), "shader_file": str(r[4]),
+                        "via_include": False,
+                        "has_push_constants": bool(self._parse_meta(r[5]).get("has_push_constants", False)),
+                        "has_manual_ubos": bool(self._parse_meta(r[5]).get("has_manual_ubos", False)),
+                        "meta": self._parse_meta(r[5]),
+                    }
+                    for r in jc_rows
+                ],
+                "counts": {
+                    "active_includes": inc_total,
+                    "call_sites": cs_total,
+                    "json_links": jc_total,
+                    "unique_json_configs": jc_unique,
+                    "shader_binds": sb_total,
+                },
+            }
+        finally:
+            con.close()
+
+    def query_json_configs(
+        self,
+        root_dir: str,
+        target: str = "",
+        key_filter: str = "",
+        limit: int = 120,
+    ) -> list[dict[str, Any]]:
+        """Structured query over indexed JSON configs (shader descriptors, mixin configs, manifests)."""
+        limit = max(1, min(int(limit), 500))
+        self.sync(root_dir)
+        _, _, db_path = self.db_path_for(root_dir)
+        con = self._open_db_ro(db_path)
+        try:
+            jfiles = con.execute("SELECT id, rel_path FROM files WHERE lang='json' ORDER BY rel_path").fetchall()
+            if not jfiles:
+                return []
+            jfids = [int(r[0]) for r in jfiles]
+            qm = ",".join("?" for _ in jfids)
+
+            keys_by_fid: dict[int, list[str]] = collections.defaultdict(list)
+            for fid, kn in con.execute(
+                f"SELECT file_id, name FROM nodes WHERE file_id IN ({qm}) AND kind='key' ORDER BY start_line",
+                jfids,
+            ):
+                keys_by_fid[int(fid)].append(str(kn))
+
+            shader_by_fid: dict[int, list[dict[str, Any]]] = collections.defaultdict(list)
+            mixin_by_fid: dict[int, list[dict[str, Any]]] = collections.defaultdict(list)
+            for sfid, ek, rt, recv, drel, dsym, mj in con.execute(
+                f"SELECT e.src_file_id, e.kind, e.raw_target, e.receiver, COALESCE(df.rel_path, ''), COALESCE(dn.qualname, ''), e.meta_json "
+                f"FROM edges e LEFT JOIN files df ON df.id = e.dst_file_id LEFT JOIN nodes dn ON dn.id = e.dst_node_id "
+                f"WHERE e.src_file_id IN ({qm}) AND e.kind IN ('JSON_CONFIGURES_SHADER','MIXIN_REGISTERS') ORDER BY e.line",
+                jfids,
+            ):
+                meta = self._parse_meta(mj)
+                if ek == "JSON_CONFIGURES_SHADER":
+                    shader_by_fid[int(sfid)].append({
+                        "stage": str(meta.get("stage") or recv),
+                        "raw_ref": str(meta.get("raw_ref") or rt),
+                        "shader_file": str(drel),
+                        "has_push_constants": bool(meta.get("has_push_constants", False)),
+                        "has_manual_ubos": bool(meta.get("has_manual_ubos", False)),
+                    })
+                else:
+                    mixin_by_fid[int(sfid)].append({
+                        "section": str(meta.get("section", "")),
+                        "entry": str(meta.get("entry") or rt),
+                        "dst_file": str(drel),
+                        "dst_symbol": str(dsym),
+                    })
+
+            t_low = (target or "").strip().lower()
+            kf_low = (key_filter or "").strip().lower()
+            out: list[dict[str, Any]] = []
+            for fid_i, rel in jfiles:
+                fid = int(fid_i)
+                rel_s = str(rel)
+                keys = keys_by_fid.get(fid, [])
+                slinks = shader_by_fid.get(fid, [])
+                mlinks = mixin_by_fid.get(fid, [])
+                if kf_low and not any(kf_low == k.lower() or kf_low in k.lower() for k in keys):
+                    continue
+                if t_low:
+                    hit = (
+                        t_low in rel_s.lower()
+                        or any(t_low in s["raw_ref"].lower() or t_low in s["shader_file"].lower() for s in slinks)
+                        or any(t_low in m["entry"].lower() or t_low in m["dst_symbol"].lower() or t_low in m["dst_file"].lower() for m in mlinks)
+                    )
+                    if not hit:
+                        continue
+                has_pc = any(s["has_push_constants"] for s in slinks) or any(k.lower() in ("pushconstants", "push_constants") for k in keys)
+                has_mubo = any(s["has_manual_ubos"] for s in slinks) or any(k.lower() in ("manualubos", "manual_ubos") for k in keys)
+                out.append({
+                    "file": rel_s,
+                    "keys": keys,
+                    "shader_links": slinks,
+                    "mixin_links": mlinks,
+                    "has_push_constants": has_pc,
+                    "has_manual_ubos": has_mubo,
+                })
+                if len(out) >= limit:
+                    break
+            return out
+        finally:
+            con.close()
+
+    def enclosing_symbol(
+        self,
+        root_dir: str,
+        rel_or_abs_path: str,
+        line: int,
+    ) -> dict[str, Any] | None:
+        """Return exact innermost AST symbol enclosing (path, line), or None if outside any symbol."""
+        raw_p = (rel_or_abs_path or "").strip()
+        if not raw_p:
+            return None
+        line_i = int(line)
+        _, repo_root, db_path = self.db_path_for(root_dir)
+        abs_p = raw_p if os.path.isabs(raw_p) else os.path.join(repo_root, raw_p)
+        abs_p = os.path.abspath(abs_p)
+        self.sync(root_dir, focus_paths=[abs_p])
+
+        norm_p = ace_common.norm_path_key(abs_p)
+        try:
+            rel_low = os.path.relpath(abs_p, repo_root).replace("\\", "/").lstrip("./").lower()
+        except ValueError:
+            rel_low = raw_p.replace("\\", "/").lstrip("./").lower()
+
+        con = self._open_db_ro(db_path)
+        try:
+            frow = con.execute(
+                "SELECT id, rel_path, lang FROM files WHERE norm_path=? OR lower(rel_path)=? OR lower(rel_path) LIKE ? LIMIT 1",
+                (norm_p, rel_low, "%/" + rel_low),
+            ).fetchone()
+            if not frow:
+                return None
+            fid, frel, flang = int(frow[0]), str(frow[1]), str(frow[2])
+            row = con.execute(
+                "SELECT kind, name, qualname, signature, return_type, modifiers, start_line, end_line, body_sha1, meta_json "
+                "FROM nodes WHERE file_id=? AND start_line <= ? AND end_line >= ? "
+                "ORDER BY (end_line - start_line) ASC, "
+                "CASE WHEN kind IN ('method','function','constructor','macro') THEN 0 ELSE 1 END ASC, "
+                "start_line DESC LIMIT 1",
+                (fid, line_i, line_i),
+            ).fetchone()
+            if not row:
+                return None
+            return {
+                "file": frel,
+                "lang": flang,
+                "kind": str(row[0]),
+                "name": str(row[1]),
+                "qualname": str(row[2]),
+                "signature": str(row[3]),
+                "return_type": str(row[4]),
+                "modifiers": str(row[5]),
+                "start_line": int(row[6]),
+                "end_line": int(row[7]),
+                "body_sha1": str(row[8]),
+                "meta": self._parse_meta(row[9]),
+            }
+        finally:
+            con.close()
+
+
+    # -------------------- ACTION 6: Declarative Compound Bundle (ACE v8.0 — Adaptive Inline Budget <= 9,200 B!) --------------------
+    def bundle(
+        self,
+        root_dir: str,
+        specs: list[dict[str, Any]],
+        max_bytes: int = 9200,
+        force_sync: bool = False,
+        root_cid: str = "",
+        spill: bool = False,
+    ) -> str:
+        """Execute up to 24 declarative graph/code/verify ops in ONE in-process pass.
+        Strictly water-fills per-spec budgets <= min(max_bytes, 9200) B inline (zero @h:xx spill loops!).
+        """
+        t0 = time.perf_counter()
+        self.sync(root_dir, force_sync=force_sync)
+        _, repo_root, _ = self.db_path_for(root_dir)
+        repo_abs = os.path.abspath(repo_root)
+        repo_real = os.path.realpath(repo_abs)
+        repo_abs_norm = os.path.normcase(repo_abs).rstrip("\\/")
+        repo_real_norm = os.path.normcase(repo_real).rstrip("\\/")
+        out_parts: list[str] = []
+
+        def _is_within_root(path_val: str, base_norm: str) -> bool:
+            c_norm = os.path.normcase(path_val).rstrip("\\/")
+            return c_norm == base_norm or c_norm.startswith(base_norm + os.sep)
+
+        def _wrap_items(prefix: str, items: list[str], sep: str = ", ", max_col: int = 180) -> list[str]:
+            if not items:
+                return []
+            out_l: list[str] = []
+            cur = prefix
+            for i, it in enumerate(items):
+                piece = it if i == 0 else sep + it
+                if len(cur) + len(piece) > max_col and cur != prefix:
+                    out_l.append(cur)
+                    cur = "    " + it
+                else:
+                    cur += piece
+            if cur:
+                out_l.append(cur)
+            return out_l
+
+        def _read_lines_numbered(rel_or_abs: str, s_ln: int, e_ln: int, max_lines: int = 90) -> str:
+            raw_p = str(rel_or_abs or "").strip()
+            if not raw_p:
+                return "  [MISSING FILE: <empty>]"
+            if "\x00" in raw_p:
+                return "  [SECURITY_DENY: path escapes repo_root]"
+            p_sep = raw_p.replace("/", os.sep)
+            cand = os.path.abspath(p_sep if os.path.isabs(p_sep) else os.path.join(repo_abs, p_sep))
+            cand_real = os.path.realpath(cand)
+            if not (_is_within_root(cand, repo_abs_norm) and _is_within_root(cand_real, repo_real_norm)):
+                return "  [SECURITY_DENY: path escapes repo_root]"
+            if not os.path.isfile(cand_real):
+                return f"  [MISSING FILE: {rel_or_abs}]"
+            all_l = Path(cand_real).read_text(encoding="utf-8", errors="replace").splitlines()
+            s = max(1, int(s_ln))
+            e = min(len(all_l), int(e_ln))
+            if e - s + 1 > max_lines:
+                e = s + max_lines - 1
+                trunc_note = f"\n  ... [truncated at {max_lines}L; file ends L{len(all_l)}]"
+            else:
+                trunc_note = ""
+            body = "\n".join(f"  {ln}: {all_l[ln - 1]}" for ln in range(s, e + 1))
+            return body + trunc_note
+
+        for idx, sp in enumerate((specs or [])[:24]):
+            if not isinstance(sp, dict):
+                continue
+            op = str(sp.get("op") or "").strip().lower()
+            tgt = str(
+                sp.get("target")
+                or sp.get("symbol")
+                or sp.get("field")
+                or sp.get("shader")
+                or sp.get("pattern")
+                or sp.get("query")
+                or sp.get("name")
+                or ""
+            ).strip()
+            path_arg = str(sp.get("path") or sp.get("scope") or sp.get("file") or "").strip() or None
+            lim = max(1, min(int(sp.get("limit") or sp.get("max_items") or 40), 200))
+
+            try:
+                if op == "trace":
+                    c_dep = int(sp.get("callers") if sp.get("callers") is not None else 1)
+                    k_dep = int(sp.get("callees") if sp.get("callees") is not None else 1)
+                    want_body = bool(sp.get("body", True))
+                    nodes = self.query_nodes(root_dir, target=tgt, path_prefix=path_arg or "", limit=3)
+                    lines = [f"### [{idx+1}] trace: {tgt}"]
+                    if not nodes:
+                        lines.append("  (not found in AST graph)")
+                    for nd in nodes[:2]:
+                        rel = nd.get("file") or nd.get("rel_path") or ""
+                        sl, el = int(nd.get("start_line") or 1), int(nd.get("end_line") or 1)
+                        lines.append(f"  DEF {rel}:L{sl}-L{el} [{nd.get('kind')}] {nd.get('qualname')}")
+                        if want_body:
+                            lines.append(_read_lines_numbered(rel, sl, el, max_lines=int(sp.get("max_lines") or 70)))
+                    if c_dep > 0:
+                        cr = self.query_callers(root_dir, tgt, depth=c_dep, limit=lim)
+                        cedges = cr.get("callers") or cr.get("edges") or []
+                        lines.append(f"  CALLERS(depth={c_dep}, n={len(cedges)}):")
+                        for ce in cedges[:lim]:
+                            rf = ce.get("src_file") or ce.get("from_file") or ce.get("file") or ""
+                            cln = ce.get("src_line") or ce.get("line") or ce.get("call_line") or 0
+                            fq = ce.get("src_symbol") or ce.get("from_qualname") or ce.get("qualname") or ""
+                            lines.append(f"    {rf}:L{cln} {fq} [{ce.get('kind','CALLS')} hop={ce.get('hop',1)}]")
+                    if k_dep > 0:
+                        kr = self.query_callees(root_dir, tgt, depth=k_dep, limit=lim)
+                        kedges = kr.get("callees") or kr.get("edges") or []
+                        lines.append(f"  CALLEES(depth={k_dep}, n={len(kedges)}):")
+                        for ke in kedges[:lim]:
+                            tf = ke.get("dst_file") or ke.get("to_file") or ke.get("file") or ""
+                            tln = ke.get("dst_line") or ke.get("to_line") or ke.get("start_line") or 0
+                            cln = ke.get("src_line") or ke.get("line") or ke.get("call_line") or 0
+                            tq = ke.get("dst_symbol") or ke.get("to_qualname") or ke.get("qualname") or ""
+                            lines.append(f"    L{cln} -> {tq} ({tf}:L{tln}) [{ke.get('kind','CALLS')}]")
+                    out_parts.append("\n".join(lines))
+
+                elif op == "field_refs":
+                    fr = self.field_refs(root_dir, tgt, kind=str(sp.get("kind") or "all"), limit=lim)
+                    lines = [f"### [{idx+1}] field_refs: {tgt}"]
+                    for fn_nd in (fr.get("field_nodes") or [])[:4]:
+                        lines.append(f"  DECL {fn_nd.get('file')}:L{fn_nd.get('start_line')} {fn_nd.get('qualname')} | {str(fn_nd.get('signature') or '')[:80]}")
+                    for bkt in ("writes", "resets", "reads"):
+                        arr = fr.get(bkt) or []
+                        if arr:
+                            items = []
+                            for x in arr[:lim]:
+                                sym = x.get("symbol") or x.get("enclosing") or x.get("qualname") or ""
+                                rhs = str(x.get("rhs_preview") or "").strip()[:36]
+                                rhs_s = f"={rhs}" if rhs else ""
+                                items.append(f"{x.get('file') or x.get('rel_path')}:L{x.get('line')}({sym}{rhs_s})")
+                            lines.extend(_wrap_items(f"  {bkt.upper()}({len(arr)}): ", items, sep="; "))
+                    if len(lines) == 1:
+                        lines.append("  (none)")
+                    out_parts.append("\n".join(lines))
+
+                elif op == "verify_exhaustive":
+                    vr = self.verify_exhaustive(root_dir, tgt, scope=path_arg, limit=lim)
+                    lines = [
+                        f"### [{idx+1}] verify_exhaustive: {tgt} (scope={path_arg or 'ALL'})",
+                        f"  total_repo_code_hits={vr.get('total_repo_code_hits')} in_scope_code={len(vr.get('fts_code_hits') or [])} "
+                        f"comment_or_str={len(vr.get('fts_comment_or_string_hits') or [])} outside_scope={vr.get('outside_scope_count')}",
+                    ]
+                    for h in (vr.get("fts_code_hits") or [])[:lim]:
+                        lines.append(f"  IN_SCOPE: {h.get('rel_path') or h.get('file')}:L{h.get('line')} | {str(h.get('text') or h.get('snippet') or '').strip()[:100]}")
+                    for h in (vr.get("outside_scope_hits") or [])[:25]:
+                        lines.append(f"  OUTSIDE_SCOPE: {h.get('rel_path') or h.get('file')}:L{h.get('line')} | {str(h.get('text') or h.get('snippet') or '').strip()[:100]}")
+                    out_parts.append("\n".join(lines))
+
+                elif op == "shaders":
+                    sr = self.query_shaders(root_dir, target=tgt, limit=max(lim, 200))
+                    fn_filter = str(sp.get("fn") or "").strip()
+                    cnts = sr.get("counts") or {}
+                    lines = [f"### [{idx+1}] shaders: {tgt} counts={cnts}"]
+                    csites = sr.get("call_sites") or []
+                    if fn_filter:
+                        csites = [c for c in csites if fn_filter.lower() in str(c.get("callee") or c.get("target") or c.get("name") or "").lower()]
+                    def _strip_common_prefix(paths: list[str]) -> tuple[str, list[str]]:
+                        if len(paths) < 2:
+                            return "", paths
+                        parts_l = [p.split("/") for p in paths]
+                        pref: list[str] = []
+                        for segs in zip(*parts_l):
+                            if len(set(segs)) == 1:
+                                pref.append(segs[0])
+                            else:
+                                break
+                        if len(pref) >= 2:
+                            px = "/".join(pref) + "/"
+                            return px, [p[len(px):] for p in paths]
+                        return "", paths
+                    if csites:
+                        by_fn: dict[str, list[tuple[str, int]]] = collections.defaultdict(list)
+                        for c in csites:
+                            fn_k = f"{c.get('callee') or c.get('target') or '?'}(arity={c.get('arity','?')})"
+                            by_fn[fn_k].append((str(c.get("file") or c.get("rel_path") or ""), int(c.get("line") or 0)))
+                        all_cf = [f for arr in by_fn.values() for f, _ in arr]
+                        cpx, _ = _strip_common_prefix(all_cf)
+                        if cpx:
+                            lines.append(f"  CALL_PREFIX={cpx}")
+                        for fn_k, arr in sorted(by_fn.items()):
+                            short_items = [f"{(f[len(cpx):] if cpx and f.startswith(cpx) else f)}:L{ln}" for f, ln in arr[:lim]]
+                            lines.extend(_wrap_items(f"  CALL {fn_k} [{len(arr)}]: ", short_items))
+                    jlinks = sr.get("json_links") or sr.get("json_configs") or []
+                    if jlinks:
+                        jfiles = sorted({str(j.get("json_file") or j.get("file") or j.get("rel_path") or "") for j in jlinks if j})
+                        jpx, jshort = _strip_common_prefix(jfiles)
+                        if jpx:
+                            lines.append(f"  JSON_PREFIX={jpx}")
+                        lines.extend(_wrap_items(f"  LINKED_JSONS({len(jfiles)}): ", jshort[:120]))
+                    incs = sr.get("includes") or sr.get("active_includes") or sr.get("includers") or []
+                    if incs and not fn_filter:
+                        by_dir: dict[str, int] = collections.Counter()
+                        for inc in incs:
+                            rp = str(inc.get("src_file") or inc.get("file") or inc.get("rel_path") or "") if isinstance(inc, dict) else str(inc)
+                            parts = rp.split("/")
+                            fam = "/".join(parts[-3:-1]) if len(parts) >= 3 else rp
+                            by_dir[fam] += 1
+                        lines.append(f"  ACTIVE_INCLUDES({len(incs)}): top_dirs=" + ", ".join(f"{k}:{v}" for k, v in by_dir.most_common(12)))
+                    out_parts.append("\n".join(lines))
+
+                elif op == "json_configs":
+                    jr = self.query_json_configs(root_dir, target=tgt, key_filter=str(sp.get("key") or ""), limit=lim)
+                    lines = [f"### [{idx+1}] json_configs(target={tgt}, key={sp.get('key','')}, n={len(jr)})"]
+                    for j in jr[:lim]:
+                        slinks = j.get("shader_links") or []
+                        sl_s = ", ".join(f"{s.get('stage')}:{s.get('shader_file') or s.get('raw_ref')}" for s in slinks[:4])
+                        flags = []
+                        if j.get("has_push_constants"):
+                            flags.append("PushConstants")
+                        if j.get("has_manual_ubos"):
+                            flags.append("ManualUBOs")
+                        fl_s = f" [{','.join(flags)}]" if flags else ""
+                        ks = ",".join((j.get("keys") or [])[:8])
+                        lines.append(f"  {j.get('file')}{fl_s} keys=[{ks}] shaders=[{sl_s}]")
+                    out_parts.append("\n".join(lines))
+
+                elif op == "mixins":
+                    mr = self.query_mixins(root_dir, target=tgt, limit=max(lim * 2, 120))
+                    seen_m: set[tuple[Any, ...]] = set()
+                    dedup_m: list[dict[str, Any]] = []
+                    hook_counts: dict[str, int] = collections.Counter()
+                    req0_sites: list[str] = []
+                    seen_hk: set[tuple[str, int, str]] = set()
+                    for m in mr:
+                        mk = (m.get("kind"), m.get("file"), m.get("line"), m.get("src_symbol"), m.get("target_class"), m.get("target_member"))
+                        if mk not in seen_m:
+                            seen_m.add(mk)
+                            dedup_m.append(m)
+                        meta_m = m.get("meta") or {}
+                        hk = str(meta_m.get("hook") or "")
+                        if hk and "@At" not in hk:
+                            hkey = (str(m.get("file") or ""), int(m.get("line") or 0), hk)
+                            if hkey not in seen_hk:
+                                seen_hk.add(hkey)
+                                hook_counts[hk] += 1
+                                if meta_m.get("require_zero"):
+                                    req0_sites.append(f"{hkey[0]}:L{hkey[1]}(@{hk})")
+                    lines = [f"### [{idx+1}] mixins(target={tgt}, n={len(dedup_m)})"]
+                    if hook_counts:
+                        hc_s = ", ".join(f"@{k}={v}" for k, v in sorted(hook_counts.items()))
+                        lines.append(f"  AST_HOOKS: {hc_s}" + (f" | require=0 ({len(req0_sites)}): {', '.join(req0_sites[:12])}" if req0_sites else ""))
+                    for m in dedup_m[:lim]:
+                        src_s = m.get("src_symbol") or "<file>"
+                        dst_s = m.get("dst_symbol") or m.get("target_member") or m.get("target_class") or ""
+                        tc = m.get("target_class") or ""
+                        tc_s = f"{tc}::{dst_s}" if (tc and tc not in dst_s) else dst_s
+                        lines.append(f"  {m.get('file')}:L{m.get('line',1)} {src_s} -> {tc_s} [{m.get('kind','')}]")
+                    out_parts.append("\n".join(lines))
+
+                elif op == "impact":
+                    dep = int(sp.get("depth") if sp.get("depth") is not None else 2)
+                    ir = self.query_impact(root_dir, tgt, depth=dep, limit=lim)
+                    lines = [f"### [{idx+1}] impact: {tgt} (depth={dep})"]
+                    for k_lbl in ("direct_callers", "transitive_callers", "affected_tests"):
+                        arr = ir.get(k_lbl) or []
+                        if arr:
+                            lines.append(f"  {k_lbl.upper()}({len(arr)}):")
+                            for x in arr[:lim]:
+                                lines.append(f"    {x.get('src_file') or x.get('file')}:L{x.get('src_line', x.get('line', x.get('start_line',0)))} {x.get('src_symbol') or x.get('qualname') or x.get('name') or ''}")
+                    out_parts.append("\n".join(lines))
+
+                elif op == "symbol":
+                    nds = self.query_nodes(root_dir, target=tgt, path_prefix=path_arg or "", limit=3)
+                    lines = [f"### [{idx+1}] symbol: {tgt}"]
+                    for nd in nds[:2]:
+                        rel = nd.get("file") or nd.get("rel_path") or ""
+                        sl, el = int(nd.get("start_line") or 1), int(nd.get("end_line") or 1)
+                        lines.append(f"  {rel}:L{sl}-L{el} [{nd.get('kind')}] {nd.get('qualname')}")
+                        lines.append(_read_lines_numbered(rel, sl, el, max_lines=int(sp.get("max_lines") or 80)))
+                    if not nds:
+                        lines.append("  (not found)")
+                    out_parts.append("\n".join(lines))
+
+                elif op == "read":
+                    sl = int(sp.get("start") or 1)
+                    el = int(sp.get("end") or (sl + 79))
+                    rel = path_arg or tgt
+                    out_parts.append(f"### [{idx+1}] read: {rel}:L{sl}-L{el}\n" + _read_lines_numbered(rel, sl, el, max_lines=int(sp.get("max_lines") or 100)))
+
+                elif op == "grep":
+                    vr = self.verify_exhaustive(root_dir, tgt, scope=path_arg, limit=lim)
+                    lines = [f"### [{idx+1}] grep(AST-snapped): {tgt} (scope={path_arg or 'ALL'}, in={len(vr.get('fts_code_hits') or [])}, outside={vr.get('outside_scope_count')})"]
+                    for h in (vr.get("fts_code_hits") or [])[:lim]:
+                        rf = h.get("file") or h.get("rel_path") or ""
+                        ln = int(h.get("line") or 1)
+                        enc = self.enclosing_symbol(root_dir, rf, ln)
+                        enc_tag = f" [{enc.get('qualname')} L{enc.get('start_line')}-L{enc.get('end_line')}]" if enc else ""
+                        lines.append(f"  {rf}:L{ln}{enc_tag} | {str(h.get('text') or h.get('snippet') or '').strip()[:100]}")
+                    for h in (vr.get("outside_scope_hits") or [])[:10]:
+                        lines.append(f"  OUTSIDE_SCOPE: {h.get('file') or h.get('rel_path')}:L{h.get('line')} | {str(h.get('text') or h.get('snippet') or '').strip()[:90]}")
+                    out_parts.append("\n".join(lines))
+
+                elif op == "files":
+                    import fnmatch as _fnm
+                    _, _, db_path = self.db_path_for(root_dir)
+                    con = self._open_db_ro(db_path)
+                    try:
+                        rows = con.execute("SELECT rel_path, lang, size_bytes FROM files ORDER BY rel_path").fetchall()
+                    finally:
+                        con.close()
+                    pat = str(sp.get("glob") or tgt or "*").strip()
+                    matched = [
+                        (r[0], r[1], r[2]) for r in rows
+                        if (not path_arg or str(r[0]).lower().startswith(path_arg.replace("\\", "/").lower()))
+                        and (not pat or pat == "*" or _fnm.fnmatch(str(r[0]).lower(), pat.lower()) or pat.lower() in str(r[0]).lower())
+                    ]
+                    lines = [f"### [{idx+1}] files(pattern={pat}, scope={path_arg or 'ALL'}, total={len(matched)})"]
+                    for rp, lg, sb in matched[:lim]:
+                        lines.append(f"  {rp} ({lg}, {sb}B)")
+                    if len(matched) > lim:
+                        lines.append(f"  ... (+{len(matched)-lim} more)")
+                    out_parts.append("\n".join(lines))
+
+                elif op in ("callers", "callees"):
+                    dep = int(sp.get("depth") if sp.get("depth") is not None else 1)
+                    rr = self.query_callers(root_dir, tgt, depth=dep, limit=lim) if op == "callers" else self.query_callees(root_dir, tgt, depth=dep, limit=lim)
+                    edges = rr.get(op) or rr.get("edges") or []
+                    lines = [f"### [{idx+1}] {op}: {tgt} (depth={dep}, n={len(edges)})"]
+                    for e in edges[:lim]:
+                        if op == "callers":
+                            lines.append(f"  {e.get('src_file') or e.get('file') or ''}:L{e.get('src_line') or e.get('line') or 0} {e.get('src_symbol') or e.get('qualname') or ''} [{e.get('kind','CALLS')} hop={e.get('hop',1)}]")
+                        else:
+                            lines.append(f"  L{e.get('src_line') or e.get('line') or 0} -> {e.get('dst_symbol') or e.get('qualname') or ''} ({e.get('dst_file') or e.get('file') or ''}:L{e.get('dst_line') or e.get('start_line') or 0}) [{e.get('kind','CALLS')}]")
+                    out_parts.append("\n".join(lines))
+                else:
+                    out_parts.append(f"### [{idx+1}] UNKNOWN op='{op}'")
+            except Exception as exc:
+                out_parts.append(f"### [{idx+1}] ERROR op={op} tgt={tgt}: {exc}")
+
+        eff_mb = min(int(max_bytes), 9200) if (max_bytes is not None and int(max_bytes) > 0) else 9200
+        eff_mb = max(512, eff_mb)
+        hdr = f"[ace_bundle ops={len(specs or [])} ms={round((time.perf_counter()-t0)*1000,1)} budget={eff_mb}B mode=graph_v8_inline]"
+
+        def _b_len(s: str) -> int:
+            return len(s.encode("utf-8", errors="replace"))
+
+        sep = "\n\n"
+        overhead = _b_len(hdr) + 1 + _b_len(sep) * max(0, len(out_parts) - 1)
+        avail = max(256, eff_mb - overhead)
+
+        if out_parts and sum(_b_len(p) for p in out_parts) > avail:
+            # Strict two-pass water-filling per-spec byte budgeting (small ops keep 100%, large ops share surplus)
+            n = len(out_parts)
+            raw_lens = [_b_len(p) for p in out_parts]
+            min_floor = min(220, avail // max(1, n))
+            alloc = [0] * n
+            remaining = avail
+            unresolved = list(range(n))
+            while unresolved and remaining > 0:
+                share = max(min_floor, remaining // max(1, len(unresolved)))
+                progressed = False
+                next_unres: list[int] = []
+                for i in unresolved:
+                    if raw_lens[i] <= share:
+                        alloc[i] = raw_lens[i]
+                        remaining -= raw_lens[i]
+                        progressed = True
+                    else:
+                        next_unres.append(i)
+                if not progressed:
+                    for j, i in enumerate(next_unres):
+                        if j == len(next_unres) - 1:
+                            alloc[i] = max(96, remaining)
+                        else:
+                            part = max(96, remaining // max(1, len(next_unres) - j))
+                            alloc[i] = part
+                            remaining -= part
+                    break
+                unresolved = next_unres
+
+            budgeted: list[str] = []
+            for i, part in enumerate(out_parts):
+                b_lim = alloc[i]
+                if raw_lens[i] <= b_lim:
+                    budgeted.append(part)
+                    continue
+                lines_p = part.splitlines()
+                kept = [lines_p[0]] if lines_p else []
+                used = _b_len(kept[0]) if kept else 0
+                footer = "  ... [budget-capped inline; narrow op/limit for full listing]"
+                foot_b = _b_len("\n" + footer)
+                for ln in lines_p[1:]:
+                    lb = _b_len("\n" + ln)
+                    if used + lb + foot_b > b_lim:
+                        break
+                    kept.append(ln)
+                    used += lb
+                kept.append(footer)
+                cand = "\n".join(kept)
+                if _b_len(cand) > b_lim:
+                    cand = ace_common._truncate_utf8_head(cand, max(64, b_lim - 4), prefer_newline=True) + "\n..."
+                budgeted.append(cand)
+            out_parts = budgeted
+
+        full = hdr + "\n" + sep.join(out_parts)
+        if _b_len(full) > eff_mb:
+            full = ace_common._truncate_utf8_head(full, eff_mb - 4, prefer_newline=True) + "\n..."
+        return full
+
+
+# -------------------- Module-Level Singleton & MCP Handler --------------------
+_GRAPH_ENGINE: Optional[AceGraphEngine] = None
+_GRAPH_ENGINE_LOCK = threading.Lock()
+
+
+def _get_engine() -> AceGraphEngine:
+    global _GRAPH_ENGINE
+    if _GRAPH_ENGINE is None:
+        with _GRAPH_ENGINE_LOCK:
+            if _GRAPH_ENGINE is None:
+                _GRAPH_ENGINE = AceGraphEngine()
+    return _GRAPH_ENGINE
+
+
+def _resolve_tool_root_and_path(args: dict[str, Any], meta: dict[str, Any]) -> tuple[str, Optional[str]]:
+    ws_paths = meta.get("workspace_paths") or []
+    ws_root = ws_paths[0] if ws_paths else os.getcwd()
+    raw_path = str(args.get("path") or "").strip()
+    if not raw_path:
+        return ws_root, None
+
+    p = raw_path
+    if p.startswith("file:///"):
+        p = unquote(p[8:]).replace("/", os.sep)
+    if not os.path.isabs(p):
+        p = os.path.join(ws_root, p)
+    resolved = os.path.abspath(p)
+
+    ws_norm = ace_common.norm_path_key(ws_root)
+    res_norm = ace_common.norm_path_key(resolved)
+    if res_norm == ws_norm or res_norm.startswith(ws_norm + os.sep):
+        return ws_root, resolved
+    # Path outside active workspace: anchor repo root to target directory (or file's git root/parent)
+    root = os.path.dirname(resolved) if os.path.isfile(resolved) else resolved
+    return root, resolved
+
+
+def handle_graph_tool(args: dict[str, Any], meta: dict[str, Any]) -> str:
+    """Top-level MCP tool dispatcher for mcp_ace_graph (actions: dossier|impact|query|map|status)."""
+    action = str(args.get("action") or "status").strip().lower()
+    root_dir, focus_path = _resolve_tool_root_and_path(args, meta)
+    target = str(args.get("target") or args.get("symbol") or "").strip()
+    force_sync = bool(args.get("force_sync", False))
+    engine = _get_engine()
+
+    if action == "dossier":
+        if not target and not focus_path:
+            return "ERROR: dossier requires 'target' (symbol/file) or 'path'."
+        return engine.dossier(
+            root_dir=root_dir,
+            target=target or str(args.get("query") or "").strip(),
+            path=focus_path,
+            lsp=bool(args.get("lsp", False)),
+            limit=int(args.get("limit") or 25),
+            force_sync=force_sync,
+        )
+    if action == "impact":
+        if not target and not focus_path:
+            return "ERROR: impact requires 'target' (symbol/file) or 'path'."
+        return engine.impact(
+            root_dir=root_dir,
+            target=target,
+            path=focus_path,
+            depth=int(args.get("depth") if args.get("depth") is not None else 2),
+            force_sync=force_sync,
+        )
+    if action == "query":
+        ops = args.get("ops") if isinstance(args.get("ops"), list) else args.get("specs")
+        if not isinstance(ops, list):
+            return "ERROR: query requires 'specs' (or 'ops') list of declarative graph operations."
+        return engine.query(root_dir=root_dir, ops=ops, force_sync=force_sync)
+    if action == "map":
+        q = str(args.get("query") or target or "").strip()
+        mt = int(args.get("max_tokens") if args.get("max_tokens") is not None else 1500)
+        return engine.repo_map(root_dir=root_dir, query=q, max_tokens=mt, force_sync=force_sync)
+    if action == "bundle":
+        specs = args.get("specs") or args.get("ops")
+        if not isinstance(specs, list):
+            return "ERROR: bundle requires 'specs' (list of declarative bundle operations)."
+        raw_mb = args.get("max_bytes")
+        mb = min(int(raw_mb), 9200) if (raw_mb is not None and int(raw_mb) > 0) else 9200
+        rcid = str(args.get("root_cid") or (meta.get("root_cid") if isinstance(meta, dict) else "") or "cli")
+        return engine.bundle(
+            root_dir=root_dir,
+            specs=specs,
+            max_bytes=mb,
+            force_sync=force_sync,
+            root_cid=rcid,
+            spill=False,
+        )
+    if action == "manifest":
+        import ace_contracts
+        mdata = ace_contracts.build_manifest_graph(root_dir)
+        mb = int(args.get("max_bytes") or ace_contracts.DEFAULT_MANIFEST_MAX_BYTES)
+        return ace_contracts.render_manifest_markdown(mdata, max_bytes=min(mb, 4500))
+    if action == "ext_type":
+        if not target:
+            return "ERROR: ext_type requires 'target' (FQCN or simple class name, e.g. org.joml.Matrix4f)."
+        import ace_ext_oracle
+        res = ace_ext_oracle.resolve_ext_type(target, repo_root=root_dir)
+        return ace_ext_oracle.format_ext_type_result(res, target)
+    if action == "verify":
+        import ace_verify
+        ws_paths = meta.get("workspace_paths") or []
+        ws_root = ws_paths[0] if ws_paths else os.getcwd()
+        report_p = ""
+        eff_repo = root_dir
+        if target:
+            cand_t = target if os.path.isabs(target) else os.path.join(root_dir, target)
+            if not os.path.isfile(cand_t) and not os.path.isabs(target):
+                cand_ws = os.path.join(ws_root, target)
+                if os.path.isfile(cand_ws):
+                    cand_t = cand_ws
+            report_p = cand_t
+        elif focus_path and os.path.isfile(focus_path):
+            report_p = focus_path
+            eff_repo = ace_common.find_git_root_fast(focus_path) or ws_root
+        if not report_p:
+            return "ERROR: verify requires 'target' (report .md path) and optional 'path' (repo root)."
+        vres = ace_verify.verify_report_file(report_p, eff_repo, lazy=True)
+        return ace_verify.format_verify_report(vres)
+    if action == "status":
+        return engine.status(root_dir=root_dir, force_sync=force_sync)
+    return (
+        f"ERROR: unknown graph action '{action}' "
+        "(supported: dossier, impact, query, bundle, manifest, ext_type, verify, map, status)."
+    )
+
+
+if __name__ == "__main__":
+    try:
+        if hasattr(sys.stdout, "reconfigure"):
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+    # Standalone CLI supporting dossier|impact|map|status AND `bundle <root> --stdin [--max-bytes N] [--root-cid CID]`
+    act = sys.argv[1] if len(sys.argv) > 1 else "status"
+    root = sys.argv[2] if len(sys.argv) > 2 else os.getcwd()
+    if act == "bundle":
+        extra = sys.argv[3:]
+        use_stdin = False
+        inline_spec = ""
+        cli_mb: Optional[int] = None
+        cli_rcid = ""
+        cli_force_sync = False
+        i = 0
+        while i < len(extra):
+            tok = extra[i]
+            if tok == "--stdin":
+                use_stdin = True
+            elif tok == "--force-sync":
+                cli_force_sync = True
+            elif tok == "--max-bytes" and i + 1 < len(extra):
+                cli_mb = int(extra[i + 1])
+                i += 1
+            elif tok.startswith("--max-bytes="):
+                cli_mb = int(tok.split("=", 1)[1])
+            elif tok == "--root-cid" and i + 1 < len(extra):
+                cli_rcid = str(extra[i + 1]).strip()
+                i += 1
+            elif tok.startswith("--root-cid="):
+                cli_rcid = tok.split("=", 1)[1].strip()
+            elif not tok.startswith("--") and not inline_spec:
+                inline_spec = tok
+            i += 1
+        raw_spec = sys.stdin.read().lstrip("\ufeff") if (use_stdin or not inline_spec) else inline_spec
+        parsed = json.loads(raw_spec)
+        mb = 9300
+        rcid = cli_rcid or "cli"
+        if isinstance(parsed, dict):
+            specs_obj = parsed.get("specs") if isinstance(parsed.get("specs"), list) else parsed.get("ops")
+            if parsed.get("max_bytes") is not None:
+                mb = int(parsed["max_bytes"])
+            if parsed.get("root_cid") and not cli_rcid:
+                rcid = str(parsed["root_cid"]).strip()
+        else:
+            specs_obj = parsed
+        if cli_mb is not None:
+            mb = cli_mb
+        print(
+            handle_graph_tool(
+                {
+                    "action": "bundle",
+                    "path": root,
+                    "specs": specs_obj,
+                    "max_bytes": mb,
+                    "root_cid": rcid,
+                    "force_sync": cli_force_sync,
+                },
+                {"workspace_paths": [root], "root_cid": rcid, "_cli": True},
+            )
+        )
+    else:
+        tgt = sys.argv[3] if len(sys.argv) > 3 else ""
+        print(handle_graph_tool({"action": act, "path": root, "target": tgt}, {"workspace_paths": [root]}))

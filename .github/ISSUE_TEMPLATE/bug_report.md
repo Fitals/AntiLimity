@@ -1,0 +1,28 @@
+---
+name: Bug Report
+about: Report a reproducible bug in AntiLimity (ACE v8.0 / QuotaGuard v8.0 / Installer)
+title: "[Bug]: "
+labels: bug
+---
+
+## Summary
+A clear, concise description of the issue.
+
+## Environment
+- **AntiLimity version**: (e.g. `v0.1.0`)
+- **Install method**: Release ZIP / `git clone`
+- **Profile**: Clean Engine / Full Engineering Profile
+- **Windows version**: (e.g. Windows 11 23H2)
+- **Python version**: (`python --version`)
+- **Hook engine**: Native C++20 (`quota_guard_fast.exe`) / Python fallback
+
+## Reproduction Steps
+1. ...
+2. ...
+
+## Expected vs Actual Behavior
+- **Expected**:
+- **Actual**:
+
+## Diagnostics / Logs
+Paste sanitized output from `python -B tests/test_core_and_security.py` or `installer/check_quota_audit.bat` (never include tokens, secrets, or personal paths).

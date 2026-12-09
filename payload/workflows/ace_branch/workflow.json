@@ -1,0 +1,85 @@
+{
+  "name": "ace_branch",
+  "description": "ACE v6.0 Branch-and-Merge isolated orchestration library (investigate, implement, compete).",
+  "entry": "__init__.py",
+  "args": {
+    "type": "object",
+    "properties": {
+      "mode": {
+        "type": "string",
+        "enum": ["investigate", "implement", "compete"],
+        "default": "implement",
+        "description": "Execution mode: read-only parallel hypotheses (investigate), single isolated branch (implement), or 2-3 competing branches with deterministic verify and Neon critic judge (compete)."
+      },
+      "goal": {
+        "type": "string",
+        "description": "Concise task objective for the branch(es)."
+      },
+      "repo_root": {
+        "type": "string",
+        "description": "Absolute repository or workspace root path (defaults to WORKSPACES[0])."
+      },
+      "target_files": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "description": "Optional explicit target file paths to pre-stage for CoW branches."
+      },
+      "hypotheses": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "description": "For investigate or compete mode: list of 2-4 hypotheses or competing implementation strategies."
+      },
+      "strategies": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "description": "Alias for hypotheses in compete mode (2-3 competing approaches)."
+      },
+      "verify_cmd": {
+        "type": "string",
+        "description": "Deterministic command to verify branch output (rc==0 required)."
+      },
+      "type_name": {
+        "type": "string",
+        "default": "self",
+        "description": "Agent type_name (defaults safely to 'self'; never hardcodes unregistered types)."
+      },
+      "model": {
+        "type": "string",
+        "description": "Optional model override (omit to inherit full Neon XHigh)."
+      },
+      "max_tokens": {
+        "type": "integer",
+        "minimum": 100000,
+        "description": "Cumulative with_budget token cap (default 1500000 for investigate/implement, 4000000 for compete)."
+      },
+      "max_seconds": {
+        "type": "number",
+        "minimum": 10,
+        "description": "Wall-clock timeout in seconds (default 600 for investigate/implement, 900 for compete)."
+      },
+      "include_map": {
+        "type": "boolean",
+        "default": true,
+        "description": "Inject compact Tier-0 world_brief (<=1500 tok) when repo has >=10 code files."
+      },
+      "auto_merge": {
+        "type": "boolean",
+        "default": false,
+        "description": "If true, automatically run the 6-gate merge after a verified branch succeeds."
+      },
+      "stage_src": {
+        "type": "boolean",
+        "default": false,
+        "description": "Explicitly allow upfront src/ CoW staging if <= 25 MB."
+      }
+    },
+    "required": ["goal"]
+  },
+  "library": true
+}

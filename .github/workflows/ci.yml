@@ -1,12 +1,13 @@
 name: AntiLimity CI & Release
 
 on:
-  push:
-    branches: [main]
-    tags: ["v*"]
-  pull_request:
-    branches: [main]
   workflow_dispatch:
+  # Uncomment push/pull_request triggers when GitHub Actions minutes are enabled on the repository account:
+  # push:
+  #   branches: [main]
+  #   tags: ["v*"]
+  # pull_request:
+  #   branches: [main]
 
 permissions:
   contents: write

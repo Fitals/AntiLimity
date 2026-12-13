@@ -63,22 +63,22 @@
 | **Default Antigravity** | Unmodified IDE baseline | 614-file Task A+B suite: `2.62M` W1 · `4.44M` W2 · `6.78M` CR · `15` `>200k` cliffs · `883s` · `84.00/90` (`1` severe hallucination). Task B alone: `2.12M` W1 · `3.70M` W2 · `5.43M` CR · `15` cliffs. | — |
 | **[`v0.1.0`](https://github.com/Fitals/AntiLimity/releases/tag/v0.1.0)** | Initial ACE + QuotaGuard | **Live native vs. Default (A+B):** **`-66.5%` W1 (`2.99x`)**, **`-74.0%` W2 (`3.85x`)**, **`-82.1%` CR (`5.58x`)**, **`15 -> 0` cliffs**, **`-22.8%` time (`-201s`)**, `84.30/90` (`0` hallucinations). | `3,319 B` |
 | **[`v0.1.1`](https://github.com/Fitals/AntiLimity/releases/tag/v0.1.1)** | Precision, polyglot & C++20 wave | **Over `v0.1.0`:** `-89.5%` scoped `mode="contract"`, `15.4x–20.6x` warm `grep`/`manifest`, `6.6x–13.25x` 5 newly-native hooks, `7.8x` 16-way WAL p50, `100%` stdlib fallback; same-day Task A A/B **`-22.2%` turns · `-24.7%` CR · `-7.3%` W2 · `-7.5%` wall · `+0.30` blind win** (`29.45/30` vs `29.15/30`). | `3,316 B` |
-| **[`v0.1.2`](https://github.com/Fitals/AntiLimity/releases/tag/v0.1.2)** *(Latest)* | Win32 watcher, WAL v10, AST-snap, Graph/Verifier 2.5, 3-way CoW | **Over Default (Task B, CLI bridge):** **`-60.3%` W1**, **`-68.1%` W2**, **`-73.6%` CR**, **`15 -> 1` cliffs**, `55.00/60` (`0` hall., `99.5%` explicit cites). **Over `v0.1.1` (same-day Task B A/B):** **`-26.7%` W1 (`1.36x`)**, **`-31.7%` W2 (`1.46x`)**, **`-30.7%` CR**, **`-80.0%` cliffs**, **`-13.1%` wall**, **`-95.1%` raw cuts**. **Engine:** `1,073x` 5k fp, `84.5x–170x` warm `manifest`, `16.8x–20.5x` warm `dossier`, `19.8x` 2 MB `PreInv`, `8.8x` 32w WAL p95 (`0` drops), `0` spawns on 6 Tier-0 formats. | **`3,294 B`** |
+| **[`v0.1.2`](https://github.com/Fitals/AntiLimity/releases/tag/v0.1.2)** *(Latest)* | Win32 watcher, WAL v10, AST-snap, Graph/Verifier 2.5, 3-way CoW | **Over Default (Task B, CLI bridge):** **`-60.3%` W1**, **`-68.1%` W2**, **`-73.6%` CR**, **`15 -> 1` cliffs**, `55.00/60` (`0` hall., `99.5%` explicit cites). **Over `v0.1.0` (same-day Task B):** **`-25.5%` W1**, **`-26.4%` W2**, **`-19.5%` peak PT (`250k -> 201k`)**, **`-14.8%` wall (`607 -> 517s`)**, **`-23.2%` inflow**. **Over `v0.1.1` (same-day Task B):** **`-26.7%` W1 (`1.36x`)**, **`-31.7%` W2 (`1.46x`)**, **`-30.7%` CR**, **`-80.0%` cliffs**, **`-13.1%` wall**, **`-95.1%` raw cuts**. **Engine:** `1,073x` 5k fp, `84.5x–170x` warm `manifest`, `16.8x–20.5x` warm `dossier`, `19.8x` 2 MB `PreInv`, `8.8x` 32w WAL p95 (`0` drops), `0` spawns on 6 Tier-0 formats. | **`3,294 B`** |
 
 <details>
-<summary><strong>Detailed raw tables: v0.1.2 vs. v0.1.1 Same-Day Task B A/B, 5k Monorepo, Native Hooks, Live Baselines &amp; W1/W2 formulas</strong></summary>
+<summary><strong>Detailed raw tables: 4-Way Same-Day Task B A/B (Default / v0.1.0 / v0.1.1 / v0.1.2), 5k Monorepo, Native Hooks, Live Baselines &amp; W1/W2 formulas</strong></summary>
 
 <br>
 
-### 1. Same-Day Controlled Full-Model Task B A/B (`v0.1.1` vs. `v0.1.2`, Exact `T1 cr=0`)
+### 1. Same-Day Controlled Full-Model Task B A/B (`v0.1.0` vs. `v0.1.1` vs. `v0.1.2`, Exact `T1 cr=0`)
 
-| Metric | Control `v0.1.1` | Candidate `v0.1.2` | Verified Delta |
-| :--- | :---: | :---: | :--- |
-| **LLM Turns / Peak PT (`>200k` Cliffs)** | `16` · `230,197` (`5` cliffs) | **`14` · `201,224` (`1` cliff)** | **`-12.5%` turns · `-80.0%` cliffs** |
-| **Weighted Cost `W1` / `W2`** | `1,148,171` / `1,728,364` | **`842,059` / `1,181,129`** | **`-26.66%` W1 (`1.36x`) · `-31.66%` W2 (`1.46x`)** |
-| **KV-Cache Reads (`cr`) / Thinking (`think`)** | `2,063,568` / `29,664` | **`1,431,032` / `22,694`** | **`-30.65%` CR · `-23.50%` thinking** |
-| **Wall-Clock / Raw Mid-Method Cuts** | `595.0s` / `41` raw (`0` snap) | **`517.0s` / `2` raw (`47` AST snap)** | **`-13.11%` wall (`-78s`) · `-95.12%` raw cuts** |
-| **Double-Blind Quality (max `60.0`)** | **`55.75 / 60.0`** (`0` hall., `98.1%` explicit) | **`55.00 / 60.0`** (`0` hall., **`99.5%` explicit**, `D4=11.50`) | **Elite parity (`-0.75` pts) · `181/182` explicit cites** |
+| Metric | Control `v0.1.0` | Control `v0.1.1` | Candidate `v0.1.2` | Verified Delta (`v0.1.2` vs. `0.1.0` / `0.1.1`) |
+| :--- | :---: | :---: | :---: | :--- |
+| **LLM Turns / Peak PT (`>200k` Cliffs)** | `13` · `249,856` (`4` cliffs) | `16` · `230,197` (`5` cliffs) | **`14` · `201,224` (`1` cliff)** | **`-19.5%` / `-12.6%` peak · `-75%` / `-80%` cliffs** |
+| **Weighted Cost `W1` / `W2`** | `1,130,032` / `1,605,692` | `1,148,171` / `1,728,364` | **`842,059` / `1,181,129`** | **`-25.5%` / `-26.7%` W1 · `-26.4%` / `-31.7%` W2** |
+| **KV-Cache Reads (`cr`) / Thinking (`think`)** | `1,549,538` / `31,691` | `2,063,568` / `29,664` | **`1,431,032` / `22,694`** | **`-7.6%` / `-30.7%` CR · `-28.4%` / `-23.5%` think** |
+| **Wall-Clock / Bridge Calls (Inflow)** | `607.0s` / `68` (`516.6 KB`) | `595.0s` / `63` (`463.9 KB`) | **`517.0s` / `53` (`396.7 KB`)** | **`-14.8%` / `-13.1%` wall · `-23.2%` / `-14.5%` inflow** |
+| **Raw Mid-Method Cuts / Double-Blind (`60`)** | `20` raw (`0` snap) / — | `41` raw / **`55.75 / 60.0`** (`98.1%`) | **`2` raw (`47` snap) / `55.00 / 60.0` (`99.5%`)** | **`-95.1%` raw cuts vs `0.1.1` · `0` hall. · `181/182` cites** |
 
 ### 2. Layer 1 Deterministic Shipping-ZIP Upgrades (`v0.1.1` vs. `v0.1.2`)
 

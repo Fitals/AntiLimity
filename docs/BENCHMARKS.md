@@ -115,27 +115,27 @@ Staged outside `%TEMP%` (since `v0.1.2` intentionally excludes ephemeral `%TEMP%
 
 ---
 
-## 3. Same-Day Controlled Full-Model Head-to-Head A/B on Heavy Task B (`v0.1.1` vs. `v0.1.2`)
+## 3. Same-Day Controlled Full-Model Head-to-Head A/B on Heavy Task B (`v0.1.0` vs. `v0.1.1` vs. `v0.1.2`)
 
-Both arms executed on the same day on the **full unmodified model** through the identical isolated CLI bridge against the 614-file graphics codebase (5-deliverable deep architectural audit), with cold isolated caches, zero coaching, **`T1 cr=0` on both arms** (`Turn-1 PT = 19,785` vs. `19,776`, `-9` tok from `-22 B` eager schema reduction), `0` built-in MCP/`read_file` contamination, and bit-for-bit DB-vs-transcript cross-check (`db_vs_transcript_exact_match=True`).
+All three shipping-ZIP arms (`v0.1.0`, `v0.1.1`, `v0.1.2`) executed on the same day on the **full unmodified model** through the identical isolated CLI bridge against the 614-file graphics codebase (5-deliverable deep architectural audit), with cold isolated caches, zero coaching, **`T1 cr=0` on all three arms** (`Turn-1 PT = 19,783` / `19,785` / `19,776`), `0` built-in MCP/`read_file` contamination, and bit-for-bit DB-vs-transcript cross-check.
 
-| Metric | Control `v0.1.1` | Candidate `v0.1.2` | Exact Raw Delta |
-| :--- | :---: | :---: | :--- |
-| **LLM Turns** | `16` | **`14`** | **`-2` (`-12.50%`)** |
-| **Weighted Cost `W1`** | `1,148,171.4` | **`842,059.0`** | **`-306,112.4` (`-26.66%`, `1.36x` cheaper)** |
-| **Weighted Cost `W2`** | `1,728,364.0` | **`1,181,129.0`** | **`-547,235.0` (`-31.66%`, `1.46x` cheaper)** |
-| **T2->Final `W1` / `W2` (T1 Prefix-Neutral)** | `1,112,961.4` / `1,690,069.0` | **`809,238.0` / `1,145,699.0`** | **`-27.29%` (`1.38x`) W1 / `-32.21%` (`1.48x`) W2** |
-| **Uncached Input (`in`) / KV-Cache Reads (`cr`)** | `232,271` / `2,063,568` (`89.88%`) | **`201,247` / `1,431,032` (`87.67%`)** | **`-13.36%` `in` / `-30.65%` `cr`** |
-| **Output (`out` = `think` + `vis`)** | `74,580` (`29,664` + `44,916`) | **`67,139` (`22,694` + `44,445`)** | **`-9.98%` `out` (`-23.50%` `think`, `-1.05%` `vis`)** |
-| **Peak Prompt (`max_pt`) / `>200k` Cliffs** | `230,197` (`5` turns) | **`201,224` (`1` turn)** | **`-12.59%` peak / `-4` cliffs (`-80.0%`)** |
-| **End-to-End Wall Clock** | `595.0 s` | **`517.0 s`** | **`-78.0 s` (`-13.11%`, `1.15x` faster)** |
-| **Traced Bridge Calls / Resp Bytes** | `62` (`+1` rc=2) / `454,964 B` | **`53` (`0` err) / `388,990 B`** | **`-14.52%` calls / `-14.50%` bytes** |
-| **Bridge Tool Wall Clock** | `29,791.49 ms` (`0` `vm`) | `47,084.69 ms` (`13` cold `vm` = `20.10 s`) | `+58.05%` (`read+grep+graph` flat: `26.85 s` vs. `26.98 s`) |
-| **Raw `[budget-capped]` vs. AST-Snapped Cuts** | `41` raw / `0` AST-snapped | **`2` raw / `47` AST-snapped** | **`-95.12%` raw mid-method cuts** |
-| **`@h:xx` Spills (by origin)** | `1` (`1` grep, `0` read) | `8` (`2` grep, `6` vm, `0` read) | `+7` (exhaustive `vm` table dumps) |
-| **Cold `ace_cache/` Disk Footprint** | `22.76 MB` (`22,756,152 B`) | `30.64 MB` (`30,641,896 B`) | `+34.65%` (richer `contracts.db-wal` + `READS_FIELD`) |
-| **Double-Blind Paired Judge (max `60.0`)** | **`55.75 / 60.0`** (`0` hall., `6` slips) | **`55.00 / 60.0`** (`0` hall., `7` slips) | **`-0.75` pts (`-1.25%` band) — Elite Parity** |
-| **Judge Explicit `file:L` / All Line Tokens** | `101/103` (`98.1%`) / `420/424` (`99.1%`) | **`181/182` (`99.5%`)** / `423/428` (`98.8%`) | **`+1.4%` explicit precision on `1.8x` more cites** |
+| Metric | Control `v0.1.0` | Control `v0.1.1` | Candidate `v0.1.2` | Exact Raw Delta (`v0.1.2` vs. `v0.1.0` / `v0.1.1`) |
+| :--- | :---: | :---: | :---: | :--- |
+| **LLM Turns** | `13` | `16` | **`14`** | `+1` (`+7.7%`) vs `0.1.0` / **`-2` (`-12.50%`)** vs `0.1.1` |
+| **Weighted Cost `W1`** | `1,130,032.0` | `1,148,171.4` | **`842,059.0`** | **`-25.48%` (`1.34x`) vs `0.1.0` · `-26.66%` (`1.36x`) vs `0.1.1`** |
+| **Weighted Cost `W2`** | `1,605,692.0` | `1,728,364.0` | **`1,181,129.0`** | **`-26.44%` (`1.36x`) vs `0.1.0` · `-31.66%` (`1.46x`) vs `0.1.1`** |
+| **T2->Final `W1` / `W2` (T1 Prefix-Neutral)** | `1,093,694.0` / `1,566,043.0` | `1,112,961.4` / `1,690,069.0` | **`809,238.0` / `1,145,699.0`** | **`-26.01%` / `-27.29%` W1 · `-26.84%` / `-32.21%` W2** |
+| **Uncached Input (`in`) / KV-Cache Reads (`cr`)** | `249,877` / `1,549,538` (`86.11%`) | `232,271` / `2,063,568` (`89.88%`) | **`201,247` / `1,431,032` (`87.67%`)** | **`-19.46%` / `-13.36%` `in` · `-7.65%` / `-30.65%` `cr`** |
+| **Output (`out` = `think` + `vis`)** | `74,655` (`31,691` + `42,964`) | `74,580` (`29,664` + `44,916`) | **`67,139` (`22,694` + `44,445`)** | **`-10.07%` / `-9.98%` `out` (`-28.39%` / `-23.50%` `think`)** |
+| **Peak Prompt (`max_pt`) / `>200k` Cliffs** | `249,856` (`4` turns) | `230,197` (`5` turns) | **`201,224` (`1` turn)** | **`-19.46%` / `-12.59%` peak · `-75%` / `-80%` cliffs** |
+| **End-to-End Wall Clock** | `607.0 s` | `595.0 s` | **`517.0 s`** | **`-90.0 s` (`-14.83%`) vs `0.1.0` · `-78.0 s` (`-13.11%`) vs `0.1.1`** |
+| **Traced Bridge Calls / Tool Inflow** | `68` (`0` err) / `516.6 KB` | `62` (`+1` rc=2) / `463.9 KB` (`454,964 B` resp) | **`53` (`0` err) / `396.7 KB` (`388,990 B` resp)** | **`-22.06%` / `-14.52%` calls · `-23.21%` / `-14.50%` inflow** |
+| **Bridge Tool Wall Clock** | — | `29,791.49 ms` (`0` `vm`) | `47,084.69 ms` (`13` cold `vm` = `20.10 s`) | `+58.05%` (`read+grep+graph` flat: `26.85 s` vs. `26.98 s`) |
+| **Raw `[budget-capped]` vs. AST-Snapped Cuts** | `20` raw / `0` AST-snapped | `41` raw / `0` AST-snapped | **`2` raw / `47` AST-snapped** | **`-95.12%` raw mid-method cuts** vs `0.1.1` |
+| **`@h:xx` Spills (by origin)** | — | `1` (`1` grep, `0` read) | `8` (`2` grep, `6` vm, `0` read) | `+7` (exhaustive `vm` table dumps) |
+| **Cold `ace_cache/` Disk Footprint** | — | `22.76 MB` (`22,756,152 B`) | `30.64 MB` (`30,641,896 B`) | `+34.65%` (richer `contracts.db-wal` + `READS_FIELD`) |
+| **Double-Blind Paired Judge (max `60.0`)** | *(same-day telemetry control)* | **`55.75 / 60.0`** (`0` hall., `6` slips) | **`55.00 / 60.0`** (`0` hall., `7` slips) | **`-0.75` pts (`-1.25%` band) — Elite Parity** |
+| **Judge Explicit `file:L` / All Line Tokens** | — | `101/103` (`98.1%`) / `420/424` (`99.1%`) | **`181/182` (`99.5%`)** / `423/428` (`98.8%`) | **`+1.4%` explicit precision on `1.8x` more cites** |
 
 - **Double-Blind Rubric Breakdown (`v0.1.1` vs. `v0.1.2`):** `D1` `11.75` vs. `11.25`, `D2` `11.75` vs. `11.75` (tie, `0` slips both), `D3` `10.00` vs. `9.25`, **`D4` `10.75` vs. `11.50` (`v0.1.2` wins `+0.75`, `0` slips, `65/65` exact `#include` census)**, `D5` `11.50` vs. `11.25`. Neither arm voluntarily invoked `graph(verify)` (`0` both).
 - **Multi-Release Task B Progression:** Compared against historical Default Antigravity (`27` turns, `15` `>200k` cliffs, `2,121,038 W1`, `3,700,571 W2`, `567s`, `55.50/60` with `1` severe hallucination), same-day controlled `v0.1.2` cut `W1` by **`-60.3%` (`2.52x`)**, `W2` by **`-68.1%` (`3.13x`)**, and `>200k` cliffs from `15 -> 1` even under the `+9.6k` larger host Turn-1 prompt and cold CLI-bridge handicap.

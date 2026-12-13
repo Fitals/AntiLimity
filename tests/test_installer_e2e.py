@@ -1,24 +1,30 @@
 #!/usr/bin/env python3
 """
-AntiLimity v0.1.0 — 6-Scenario Cyrillic+Spaces Sandbox Installer E2E Test Suite.
+AntiLimity v0.1.1 — 7-Scenario Cyrillic+Spaces Sandbox Installer & Upgrade E2E Test Suite.
 
 Scenarios:
-  1. Clean Engine install (-Profile clean -NonInteractive) from Release ZIP
+  1. Clean Engine install (-Profile clean -NonInteractive) from Release ZIP (+ doctor.bat / MANIFEST.sha256 / 5 newly-native hooks)
   2. Full Engineering Profile install (-Profile engineer -NonInteractive) from Release ZIP
   3. Non-destructive upgrade over pre-existing user config (custom MCP, hooks, AGENTS.md, config.json)
-  4. Idempotent 2x back-to-back re-install (millisecond-unique backups, zero duplicate blocks)
+  4. Idempotent 2x back-to-back re-install (millisecond-unique backups, zero duplicate blocks, MANIFEST skip)
   5. Clean Uninstall & Full Rollback (both upgraded custom config & fresh install, zero directory nesting)
   6. Raw git clone install without prebuilt binaries (6a: pure-Python + AST fallback; 6b: default auto-compile/fallback)
+  7. Zero-Data-Loss v0.1.0 -> v0.1.1 upgrade (custom quota_guard_config.json deep-merge, live ace_state.db rows
+     preserved across isolated self-test, missing MANIFEST.sha256 upgrade, locked quota_guard_fast.exe atomic
+     rename-swap, --doctor check, and uninstall.ps1 -KeepMemory verification)
 
 Usage:
-  python -B tests/test_installer_e2e.py --zip dist/AntiLimity-v0.1.0-win64.zip
+  python -B tests/test_installer_e2e.py --zip dist/AntiLimity-v0.1.1-win64.zip
 """
 from __future__ import annotations
 
 import argparse
+import ctypes
+import hashlib
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -77,9 +83,42 @@ def run_scenario(name: str, fn) -> None:
         traceback.print_exc()
 
 
+def acquire_win_image_lock(path: Path) -> int:
+    """Open path with GENERIC_READ + FILE_SHARE_READ|FILE_SHARE_DELETE (no write share),
+    replicating the exact Windows image-loader lock on a running .exe where in-place overwrite
+    fails with WinError 32 while atomic rename-swap succeeds.
+    """
+    GENERIC_READ = 0x80000000
+    FILE_SHARE_READ = 0x00000001
+    FILE_SHARE_DELETE = 0x00000004
+    OPEN_EXISTING = 3
+    FILE_ATTRIBUTE_NORMAL = 0x00000080
+    INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateFileW.restype = ctypes.c_void_p
+    handle = kernel32.CreateFileW(
+        str(path),
+        GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_DELETE,
+        None,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        None,
+    )
+    if handle is None or handle == INVALID_HANDLE_VALUE:
+        raise OSError(ctypes.get_last_error(), f"CreateFileW lock failed on {path}")
+    return int(handle)
+
+
+def release_win_handle(handle: int) -> None:
+    if handle:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CloseHandle(ctypes.c_void_p(handle))
+
+
 def main() -> int:
-    ap = argparse.ArgumentParser(description="AntiLimity v0.1.0 6-scenario installer E2E test")
-    ap.add_argument("--zip", required=True, help="Path to built AntiLimity-v0.1.0-win64.zip")
+    ap = argparse.ArgumentParser(description="AntiLimity v0.1.1 7-scenario installer & upgrade E2E test")
+    ap.add_argument("--zip", required=True, help="Path to built AntiLimity-v0.1.1-win64.zip")
     args = ap.parse_args()
 
     zip_path = Path(args.zip).resolve()
@@ -92,7 +131,7 @@ def main() -> int:
     extracted_dir = sandbox / "Распаковка Архива"
     extracted_dir.mkdir(parents=True, exist_ok=True)
 
-    print(f"=== AntiLimity v0.1.0 Installer E2E Suite (ZIP={zip_path.name}) ===")
+    print(f"=== AntiLimity v0.1.1 Installer & Upgrade E2E Suite (ZIP={zip_path.name}) ===")
 
     try:
         with zipfile.ZipFile(zip_path, "r") as zf:
@@ -123,14 +162,21 @@ def main() -> int:
             assert tools["media"]["eager"] is False and tools["branch"]["eager"] is False
             hooks = assert_zero_bom_json(cfg / "hooks.json")
             assert "quota_guard_fast.exe" in hooks["quota-guard"]["PreInvocation"][0]["command"]
+            pre_matchers = {entry["matcher"]: entry["hooks"][0]["command"] for entry in hooks["quota-guard"]["PreToolUse"]}
+            native_matcher = next((m for m in pre_matchers if "mcp_ace_read" in m), "")
+            for newly_native in ("write_file", "run_command", "search_web", "manage_task", "send_message"):
+                assert newly_native in native_matcher, f"{newly_native} missing from native PreToolUse matcher: {native_matcher}"
+            assert "quota_guard_fast.exe" in pre_matchers[native_matcher]
             qg = assert_zero_bom_json(cfg / "quota_guard_config.json")
-            assert qg["version"] == "0.1.0" and qg["product"] == "AntiLimity" and qg["test_overrides"] == {}
+            assert qg["version"] == "0.1.1" and qg["product"] == "AntiLimity" and qg["test_overrides"] == {}
             assert (cfg / "scripts" / "quota_guard_fast.exe").is_file()
             assert (cfg / "scripts" / "vendor_py312" / "tree_sitter").is_dir()
+            assert (cfg / "scripts" / "vendor_py312" / "MANIFEST.sha256").is_file()
+            assert (pack_root / "doctor.bat").is_file() and (pack_root / "installer" / "doctor.bat").is_file()
             assert not list((cfg / "scripts" / "vendor_py312").rglob("__pycache__"))
             skill_txt = (cfg / "skills" / "ace-context-engine" / "SKILL.md").read_text(encoding="utf-8")
             assert "<USERPROFILE>" not in skill_txt and str(home1) in skill_txt
-            return "native C++20 + vendor_py312 + Clean AGENTS.md + Cyrillic path OK"
+            return "native C++20 (5 newly-native hooks) + vendor_py312 MANIFEST + doctor.bat + Clean AGENTS.md OK"
 
         run_scenario("Scenario 1: Clean Engine (Release ZIP)", s1_clean_engine)
 
@@ -299,6 +345,174 @@ def main() -> int:
             return f"6a=pure-Python+AST fallback PASS, 6b={mode6b} PASS"
 
         run_scenario("Scenario 6: Raw git clone install without prebuilt binaries", s6_raw_git_clone)
+
+        # ------------------------------------------------------------------
+        # Scenario 7: Zero-Data-Loss v0.1.0 -> v0.1.1 Upgrade + Locked .exe Swap + -KeepMemory
+        # ------------------------------------------------------------------
+        home7 = sandbox / "Юзер 7 Апгрейд 010 в 011"
+        cfg7 = home7 / ".gemini" / "config"
+        scripts7 = cfg7 / "scripts"
+        ace_cache7 = scripts7 / "ace_cache"
+        vendor7 = scripts7 / "vendor_py312" / "tree_sitter"
+        ace_cache7.mkdir(parents=True, exist_ok=True)
+        vendor7.mkdir(parents=True, exist_ok=True)
+
+        # Seed v0.1.0 custom quota_guard_config.json
+        seeded_qg = {
+            "product": "AntiLimity",
+            "version": "0.1.0",
+            "enabled": True,
+            "precliff_175k_tokens": 168000,
+            "subagent_soft_tokens": 310000,
+            "read_batch_threshold": 9,
+            "custom_user_setting": "preserve_v010_override",
+            "test_overrides": {},
+        }
+        (cfg7 / "quota_guard_config.json").write_text(json.dumps(seeded_qg, indent=2) + "\n", encoding="utf-8")
+
+        # Seed populated v0.1.0 ace_state.db (vm_runs, exec_runs, repo_knowledge, seen_files, memory_entries)
+        live_ace_db = ace_cache7 / "ace_state.db"
+        con7 = sqlite3.connect(str(live_ace_db))
+        try:
+            con7.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS vm_runs(run_id TEXT PRIMARY KEY, root TEXT, code_sha TEXT, created_at REAL);
+                CREATE TABLE IF NOT EXISTS exec_runs(run_id TEXT PRIMARY KEY, cwd TEXT, cmd TEXT, rc INTEGER, created_at REAL);
+                CREATE TABLE IF NOT EXISTS repo_knowledge(repo_id TEXT, key TEXT, kind TEXT, value TEXT, PRIMARY KEY(repo_id, key));
+                CREATE TABLE IF NOT EXISTS seen_files(root_cid TEXT, norm_path TEXT, mode TEXT, range_str TEXT, updated_at REAL);
+                CREATE TABLE IF NOT EXISTS memory_entries(root_cid TEXT, key TEXT, kind TEXT, value TEXT);
+                INSERT INTO vm_runs VALUES ('vm_keep_1', 'C:/repo', 'deadbeef', 1700000000.0);
+                INSERT INTO exec_runs VALUES ('exec_keep_1', 'C:/repo', 'pytest', 0, 1700000000.0);
+                INSERT INTO repo_knowledge VALUES ('repo_keep', 'inv_1', 'invariant', 'NEVER_WIPE_ON_UPGRADE');
+                INSERT INTO seen_files VALUES ('cid_keep', 'src/main.py', 'lines', '1-50', 1700000000.0);
+                INSERT INTO memory_entries VALUES ('cid_keep', 'fact_1', 'fact', 'preserved_fact');
+                """
+            )
+            con7.commit()
+        finally:
+            con7.close()
+        (ace_cache7 / "graph_deadbeef.db").write_bytes(b"stale_graph_cache_placeholder")
+
+        # Seed v0.1.0 vendor_py312 WITHOUT MANIFEST.sha256
+        (vendor7 / "__init__.py").write_text("# old v0.1.0 vendor stub\n", encoding="utf-8")
+        assert not (scripts7 / "vendor_py312" / "MANIFEST.sha256").exists()
+
+        # Seed old quota_guard_fast.exe that will be actively locked during upgrade
+        locked_exe = scripts7 / "quota_guard_fast.exe"
+        old_exe_bytes = b"MZ_OLD_V010_LOCKED_BINARY_PLACEHOLDER" * 16
+        locked_exe.write_bytes(old_exe_bytes)
+        payload_exe_sha = hashlib.sha256((pack_root / "payload" / "scripts" / "quota_guard_fast.exe").read_bytes()).hexdigest()
+        payload_manifest = (pack_root / "payload" / "scripts" / "vendor_py312" / "MANIFEST.sha256").read_text(encoding="utf-8").strip()
+
+        def s7_zero_data_loss_upgrade_and_keep_memory() -> str:
+            lock_handle = acquire_win_image_lock(locked_exe)
+            try:
+                res = run_ps(
+                    install_ps1,
+                    ["-TargetHome", str(home7), "-Profile", "clean", "-NonInteractive", "-NoRestart"],
+                )
+            finally:
+                release_win_handle(lock_handle)
+
+            assert res.returncode == 0, f"Upgrade failed while .exe locked: rc={res.returncode}\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+
+            # 1. Verify quota_guard_config.json upgraded to 0.1.1 AND preserved all custom overrides + added new defaults
+            qg_up = assert_zero_bom_json(cfg7 / "quota_guard_config.json")
+            assert qg_up["version"] == "0.1.1" and qg_up.get("release") == "0.1.1", qg_up
+            assert qg_up["precliff_175k_tokens"] == 168000, f"Lost precliff override: {qg_up}"
+            assert qg_up["subagent_soft_tokens"] == 310000, f"Lost subagent_soft override: {qg_up}"
+            assert qg_up["read_batch_threshold"] == 9, f"Lost read_batch override: {qg_up}"
+            assert qg_up["custom_user_setting"] == "preserve_v010_override", f"Lost custom key: {qg_up}"
+            for new_key in ("exploratory_streak_advisory_turns", "tool_bloat_warn_bytes", "state_db_retention_days"):
+                assert new_key in qg_up, f"Missing new v0.1.1 default key {new_key}: {qg_up}"
+
+            # 2. Verify live ace_state.db was NEVER wiped during isolated self-test
+            c_chk = sqlite3.connect(str(live_ace_db))
+            try:
+                assert c_chk.execute("SELECT COUNT(*) FROM vm_runs WHERE run_id='vm_keep_1'").fetchone()[0] == 1
+                assert c_chk.execute("SELECT COUNT(*) FROM exec_runs WHERE run_id='exec_keep_1'").fetchone()[0] == 1
+                assert c_chk.execute("SELECT value FROM repo_knowledge WHERE key='inv_1'").fetchone()[0] == "NEVER_WIPE_ON_UPGRADE"
+                assert c_chk.execute("SELECT COUNT(*) FROM seen_files WHERE root_cid='cid_keep'").fetchone()[0] == 1
+                assert c_chk.execute("SELECT value FROM memory_entries WHERE key='fact_1'").fetchone()[0] == "preserved_fact"
+            finally:
+                c_chk.close()
+
+            # 3. Verify locked quota_guard_fast.exe was atomically swapped to the new v0.1.1 binary
+            new_exe_sha = hashlib.sha256(locked_exe.read_bytes()).hexdigest()
+            assert new_exe_sha == payload_exe_sha, "Locked quota_guard_fast.exe was not swapped to v0.1.1 binary!"
+
+            # 4. Verify vendor_py312 upgraded from missing MANIFEST.sha256 -> verified MANIFEST.sha256
+            installed_manifest = (scripts7 / "vendor_py312" / "MANIFEST.sha256").read_text(encoding="utf-8").strip()
+            assert installed_manifest == payload_manifest, "vendor_py312 MANIFEST.sha256 mismatch after upgrade!"
+
+            # 5. Re-run installer to confirm MANIFEST up-to-date skip + stale .old cleanup
+            res2 = run_ps(
+                install_ps1,
+                ["-TargetHome", str(home7), "-Profile", "clean", "-NonInteractive", "-NoRestart"],
+            )
+            assert res2.returncode == 0, f"Second upgrade run failed: {res2.stdout}\n{res2.stderr}"
+            assert "already up-to-date" in res2.stdout, f"Expected MANIFEST up-to-date skip: {res2.stdout}"
+            assert not list(scripts7.glob("quota_guard_fast.exe.old*")), "Stale .exe.old was not cleaned on next run!"
+
+            # 6. Run --doctor if implemented in installed agy_quota_audit.py
+            doc_note = "doctor=skipped"
+            audit_py = scripts7 / "agy_quota_audit.py"
+            if audit_py.is_file() and "--doctor" in audit_py.read_text(encoding="utf-8", errors="replace"):
+                doc_env = dict(os.environ)
+                doc_env["USERPROFILE"] = str(home7)
+                doc_env["PYTHONUTF8"] = "1"
+                doc_res = subprocess.run(
+                    [sys.executable, "-B", str(audit_py), "--doctor", "--json"],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    env=doc_env,
+                    timeout=20,
+                )
+                assert doc_res.returncode == 0, f"--doctor failed rc={doc_res.returncode}: {doc_res.stdout}\n{doc_res.stderr}"
+                doc_note = "doctor=PASS"
+
+            # 7. Uninstall with -KeepMemory -> preserves ace_state.db while removing per-repo caches
+            # Also verify on a single-install home that AntiLimity scripts are fully removed while ace_state.db stays
+            home7_km = sandbox / "Юзер 7б KeepMemory"
+            r_km_in = run_ps(
+                install_ps1,
+                ["-TargetHome", str(home7_km), "-Profile", "clean", "-NonInteractive", "-NoRestart"],
+            )
+            assert r_km_in.returncode == 0, f"home7_km install failed: {r_km_in.stdout}\n{r_km_in.stderr}"
+            km_cache = home7_km / ".gemini" / "config" / "scripts" / "ace_cache"
+            km_cache.mkdir(parents=True, exist_ok=True)
+            km_db = km_cache / "ace_state.db"
+            ckm = sqlite3.connect(str(km_db))
+            try:
+                ckm.execute("CREATE TABLE IF NOT EXISTS repo_knowledge(repo_id TEXT, key TEXT, kind TEXT, value TEXT)")
+                ckm.execute("INSERT INTO repo_knowledge VALUES ('rk', 'keep_k', 'invariant', 'KEEP_ME_ACROSS_UNINSTALL')")
+                ckm.commit()
+            finally:
+                ckm.close()
+            (km_cache / "graph_deadbeef.db").write_bytes(b"stale_graph_cache_placeholder")
+
+            r_un_km = run_ps(
+                uninstall_ps1,
+                ["-TargetHome", str(home7_km), "-KeepMemory", "-NonInteractive", "-NoRestart"],
+            )
+            assert r_un_km.returncode == 0, f"uninstall -KeepMemory failed: {r_un_km.stdout}\n{r_un_km.stderr}"
+            assert km_db.is_file(), "uninstall -KeepMemory deleted ace_state.db!"
+            assert not (km_cache / "graph_deadbeef.db").exists(), "uninstall -KeepMemory left stale per-repo graph DB!"
+            assert not (home7_km / ".gemini" / "config" / "scripts" / "ace_mcp.py").exists()
+            c_after = sqlite3.connect(str(km_db))
+            try:
+                assert c_after.execute("SELECT value FROM repo_knowledge WHERE key='keep_k'").fetchone()[0] == "KEEP_ME_ACROSS_UNINSTALL"
+            finally:
+                c_after.close()
+
+            return f"config-merged + 5/5 DB tables intact + locked-exe-swapped + MANIFEST-upgraded + {doc_note} + KeepMemory OK"
+
+        run_scenario(
+            "Scenario 7: Zero-Data-Loss v0.1.0 -> v0.1.1 Upgrade & -KeepMemory Uninstall",
+            s7_zero_data_loss_upgrade_and_keep_memory,
+        )
 
     finally:
         shutil.rmtree(sandbox, ignore_errors=True)

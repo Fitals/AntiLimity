@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Deadlock-proof fail-open launcher for QuotaGuard v4.0 hooks.
+Deadlock-proof fail-open launcher for AntiLimity v0.1.1 (QuotaGuard) hooks.
 Catches ALL BaseException (including SyntaxError / ImportError / re.error)
 so a bug in quota_guard.py can NEVER block or lock out Antigravity tools.
 Compatible with `python.exe -S -B` (skips site-packages & .pyc writes).

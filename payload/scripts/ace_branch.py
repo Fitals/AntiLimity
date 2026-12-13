@@ -1,20 +1,20 @@
 #!/usr/bin/env python3
-"""ACE v6.0 Branch-and-Merge Isolation Engine (Pillar B).
+"""AntiLimity v0.1.1 (ACE) Branch-and-Merge Isolation Engine.
 
 Provides deterministic workspace isolation, persistent SQLite audit ledger,
-6-gate 0-token merge validation, atomic apply/revert, and break-even economics
-for:
+6-gate 0-token merge validation, atomic apply/revert, incremental CoW shadow
+verification, one-shot `verify_and_maybe_merge`, and break-even economics for:
   1. Clean Git repos (>= 1 commit) via detached Git worktrees.
   2. Dirty Git repos (uncommitted edits + staged + untracked files) via
      worktree + detached base snapshot commit + 3-way merge.
-  3. Non-Git workspaces (including 1.3 GB / 21k-file trees) via Zero-Bloat
+  3. Non-Git workspaces (including multi-GB / 21k-file trees) via Zero-Bloat
      Copy-on-Write (CoW) staging (<2 ms, 0 files upfront) + 3-way
      `git merge-file` (zero `.git` required).
 
 Exposes:
   - Python API (`create_branch`, `auto_stage_cow_file`, `get_branch_jail`,
-    `capture_branch_diff`, `run_branch_verify`, `merge_branch`,
-    `revert_branch`, `abandon_branch`, `check_breakeven`, ...)
+    `capture_branch_diff`, `run_branch_verify`, `verify_and_maybe_merge`,
+    `merge_branch`, `revert_branch`, `abandon_branch`, `check_breakeven`, ...)
   - MCP tool handler: `handle_branch_tool(args: dict, meta: dict) -> str`
   - CLI entrypoint (`python ace_branch.py <action> ...`)
 """
@@ -43,16 +43,33 @@ SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+import ace_common  # noqa: E402
 from ace_common import (  # noqa: E402
     ACE_BRANCHES_DIR,
     ACE_STATE_DB,
+    ACE_VERSION,
     ace_repo_id,
+    ensure_ace_state_schema,
     ensure_ace_state_v6_schema,
     find_git_root_fast,
+    has_unsafe_win_name_or_ads,
+    is_reparse_or_link,
     maybe_incremental_vacuum,
     norm_path_key,
     open_sqlite_wal,
+    should_skip_dir,
 )
+
+_INITIAL_STATE_DB = ACE_STATE_DB
+
+
+def _resolve_state_db() -> Path:
+    """Resolve active ace_state.db path, honoring monkeypatches, ACE_CACHE_DIR env, and refresh_cache_paths."""
+    if ACE_STATE_DB != _INITIAL_STATE_DB:
+        return Path(ACE_STATE_DB)
+    if str(os.environ.get("ACE_CACHE_DIR", "") or "").strip():
+        return ace_common.resolve_ace_cache_dir() / "ace_state.db"
+    return Path(ace_common.ACE_STATE_DB)
 
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 TEXT_HARD_CAP = 11_500
@@ -113,26 +130,78 @@ def _is_subpath(child_norm: str, parent_norm: str) -> bool:
     return c.startswith(p + os.sep) or c.startswith(p + "/")
 
 
-def _is_reparse_or_link(path: str | Path) -> bool:
-    try:
-        if os.path.islink(path):
-            return True
-        isj = getattr(os.path, "isjunction", None)
-        if callable(isj) and isj(path):
-            return True
-    except OSError:
-        pass
-    return False
+# Fail-closed reparse/junction/symlink detector from ace_common (SEC-1)
+_is_reparse_or_link = is_reparse_or_link
+
+
+def _assert_no_reparse_path_under(target_abs: str, root_abs: str) -> None:
+    """Fail-closed SEC-1 check: walk every component from root_abs down to target_abs and reject reparse/link or escape."""
+    t_abs = os.path.abspath(target_abs)
+    r_abs = os.path.abspath(root_abs)
+    if not _is_subpath(norm_path_key(t_abs), norm_path_key(r_abs)):
+        raise PermissionError(f"SEC-1 path escape outside root: {target_abs!r}")
+    rel = os.path.relpath(t_abs, r_abs).replace("\\", "/")
+    if not rel or rel == ".":
+        if is_reparse_or_link(r_abs):
+            raise PermissionError(f"SEC-1 reparse root blocked: {r_abs!r}")
+        return
+    if has_unsafe_win_name_or_ads(rel):
+        raise PermissionError(f"SEC-1 unsafe Windows name or ADS blocked: {rel!r}")
+    cur = r_abs
+    for part in rel.split("/"):
+        if not part or part == ".":
+            continue
+        if part == "..":
+            raise PermissionError(f"SEC-1 parent traversal blocked: {rel!r}")
+        cur = os.path.join(cur, part)
+        if is_reparse_or_link(cur):
+            raise PermissionError(f"SEC-1 symlink/junction/reparse blocked: {cur!r}")
+    # Verify realpath of deepest existing ancestor remains under realpath(root)
+    probe = t_abs
+    while not os.path.exists(probe):
+        parent = os.path.dirname(probe)
+        if parent == probe:
+            break
+        probe = parent
+    if os.path.exists(probe):
+        real_root = norm_path_key(os.path.realpath(r_abs))
+        real_probe = norm_path_key(os.path.realpath(probe))
+        if not _is_subpath(real_probe, real_root):
+            raise PermissionError(f"SEC-1 realpath escape blocked: {target_abs!r}")
 
 
 def _safe_relpath_posix(abs_path: str, root_path: str) -> str | None:
-    """Return validated POSIX relpath strictly inside root_path, or None if invalid/escaping."""
+    """Return validated POSIX relpath strictly inside root_path, or None if invalid/escaping/reparse/ADS/reserved."""
     try:
-        abs_p = os.path.abspath(abs_path)
+        raw_s = str(abs_path or "")
+        if not raw_s or "\x00" in raw_s or "\r" in raw_s or "\n" in raw_s:
+            return None
+        if raw_s.startswith(("\\\\?\\", "\\\\.\\", "//?/", "//./")):
+            return None
+        rem_colon = raw_s[2:] if (len(raw_s) >= 2 and raw_s[0].isalpha() and raw_s[1] == ":") else raw_s
+        if ":" in rem_colon:
+            return None
+        abs_p = os.path.abspath(raw_s)
         root_p = os.path.abspath(root_path)
         if not _is_subpath(norm_path_key(abs_p), norm_path_key(root_p)):
             return None
-        # Also verify realpath of existing ancestor doesn't escape via symlink/junction
+        rel = os.path.relpath(abs_p, root_p).replace("\\", "/")
+        if not rel or rel in (".", "..") or rel.startswith("../") or "/../" in rel:
+            return None
+        if has_unsafe_win_name_or_ads(rel):
+            return None
+        parts = rel.split("/")
+        if any(part in ("", ".", "..") for part in parts):
+            return None
+        if parts[0].lower() == ".git":
+            return None
+        # Fail-closed component-by-component reparse/symlink/junction walk under root_p
+        cur = root_p
+        for part in parts:
+            cur = os.path.join(cur, part)
+            if is_reparse_or_link(cur):
+                return None
+        # Also verify realpath of deepest existing ancestor stays under realpath(root_p)
         probe = abs_p
         while not os.path.exists(probe):
             parent = os.path.dirname(probe)
@@ -144,14 +213,6 @@ def _safe_relpath_posix(abs_path: str, root_path: str) -> str | None:
             real_probe = norm_path_key(os.path.realpath(probe))
             if not _is_subpath(real_probe, real_root):
                 return None
-        rel = os.path.relpath(abs_p, root_p).replace("\\", "/")
-        if not rel or rel in (".", "..") or rel.startswith("../") or "/../" in rel:
-            return None
-        parts = rel.split("/")
-        if any(part in ("", ".", "..") for part in parts):
-            return None
-        if parts[0].lower() == ".git":
-            return None
         return rel
     except (ValueError, OSError):
         return None
@@ -207,15 +268,26 @@ def _decode_text_lossless(data: bytes) -> str:
             return data.decode("utf-8", errors="replace")
 
 
-def _atomic_write_bytes(target_path: str | Path, data: bytes) -> None:
+def _atomic_write_bytes(target_path: str | Path, data: bytes, *, jail_root: str | Path | None = None) -> None:
     tp = Path(target_path)
+    if jail_root is not None:
+        _assert_no_reparse_path_under(str(tp), str(jail_root))
+    elif is_reparse_or_link(tp) or is_reparse_or_link(tp.parent):
+        raise PermissionError(f"SEC-1 refusing atomic write through symlink/junction/reparse: {tp}")
     tp.parent.mkdir(parents=True, exist_ok=True)
+    if jail_root is not None:
+        _assert_no_reparse_path_under(str(tp), str(jail_root))
+    elif is_reparse_or_link(tp) or is_reparse_or_link(tp.parent):
+        raise PermissionError(f"SEC-1 refusing atomic write through symlink/junction/reparse: {tp}")
     tmp_name = f".{tp.name}.ace_tmp_{os.getpid()}_{uuid.uuid4().hex[:8]}"
     tmp_path = tp.parent / tmp_name
     try:
         with open(tmp_path, "wb") as fh:
             fh.write(data)
             fh.flush()
+            os.fsync(fh.fileno())
+        if is_reparse_or_link(tp) or is_reparse_or_link(tp.parent):
+            raise PermissionError(f"SEC-1 TOCTOU reparse detected before replace: {tp}")
         os.replace(tmp_path, tp)
     except Exception:
         try:
@@ -325,9 +397,9 @@ def _git_status_entries(repo_root: str) -> list[tuple[str, str, str]]:
 # -------------------- SQLite State Management --------------------
 
 def _open_branch_db(init_schema: bool = True) -> sqlite3.Connection:
-    con = open_sqlite_wal(ACE_STATE_DB, init_wal=init_schema, timeout=10.0)
+    con = open_sqlite_wal(_resolve_state_db(), init_wal=init_schema, timeout=10.0)
     if init_schema:
-        ensure_ace_state_v6_schema(con)
+        ensure_ace_state_schema(con)
         con.execute(
             "CREATE TABLE IF NOT EXISTS file_mutations ("
             "  norm_path TEXT PRIMARY KEY,"
@@ -359,7 +431,7 @@ def get_branch_jail(branch_id: str) -> dict[str, Any] | None:
     if not branch_id:
         return None
     try:
-        con = open_sqlite_wal(ACE_STATE_DB, init_wal=False, timeout=5.0)
+        con = open_sqlite_wal(_resolve_state_db(), init_wal=False, timeout=5.0)
     except Exception:
         return None
     try:
@@ -655,7 +727,7 @@ def auto_stage_cow_file(branch_id: str, abs_path: str) -> tuple[bool, str, str]:
     if not target_abs:
         return False, "", "empty path"
 
-    con = open_sqlite_wal(ACE_STATE_DB, init_wal=False, timeout=10.0)
+    con = open_sqlite_wal(_resolve_state_db(), init_wal=False, timeout=10.0)
     in_tx = False
     try:
         # Fast lock-free read path for already-staged CoW files & git_worktree mappings
@@ -666,7 +738,7 @@ def auto_stage_cow_file(branch_id: str, abs_path: str) -> tuple[bool, str, str]:
                 (bid,),
             ).fetchone()
         except sqlite3.OperationalError:
-            ensure_ace_state_v6_schema(con)
+            ensure_ace_state_schema(con)
             fast_row = con.execute(
                 "SELECT repo_root, isolation_kind, jail_root, base_dir, status, staged_files_json "
                 "FROM ace_branches WHERE branch_id=?",
@@ -844,35 +916,51 @@ def _collect_src_files_under_cap(
     use_fallback = not (src_dir.is_dir() and not _is_reparse_or_link(src_dir))
     if use_fallback and not fallback_clean_tree:
         return False, [], 0
-    walk_root = Path(repo_root) if use_fallback else src_dir
+    walk_root = os.path.abspath(str(repo_root if use_fallback else src_dir))
+    init_parts: tuple[str, ...] = () if use_fallback else ("src",)
+    init_prefix = "" if use_fallback else "src"
     rels: list[str] = []
     total = 0
-    for cur_root, dirs, files in os.walk(walk_root, topdown=True, followlinks=False):
-        dirs[:] = sorted(
-            d for d in dirs
-            if d.lower() not in _SKIP_DIRS_LOWER
-            and not d.lower().endswith(".egg-info")
-            and not _is_reparse_or_link(os.path.join(cur_root, d))
-        )
-        for fn in sorted(files):
-            if _is_ignored_bytecode_path(fn):
-                continue
-            fp = os.path.join(cur_root, fn)
+    stack: list[tuple[str, str, tuple[str, ...]]] = [(walk_root, init_prefix, init_parts)]
+    while stack:
+        cur_dir, rel_pref, rel_parts_low = stack.pop()
+        try:
+            entries = sorted(os.scandir(cur_dir), key=lambda e: e.name)
+        except OSError:
+            continue
+        sub_dirs: list[tuple[str, str, tuple[str, ...]]] = []
+        for ent in entries:
+            name = ent.name
+            fp = ent.path
             if _is_reparse_or_link(fp):
                 continue
             try:
-                sz = os.path.getsize(fp)
+                st = ent.stat(follow_symlinks=False)
             except OSError:
                 continue
-            if use_fallback and sz > MAX_FALLBACK_BINARY_BYTES and _is_binary_file_head(fp):
-                continue
-            rel = _safe_relpath_posix(fp, repo_root)
-            if not rel or _is_ignored_bytecode_path(rel):
-                continue
-            total += sz
-            if total > cap_bytes or (use_fallback and len(rels) >= 5_000):
-                return False, [], total
-            rels.append(rel)
+            mode = st.st_mode
+            if stat.S_ISDIR(mode):
+                low = name.lower()
+                if should_skip_dir(name, rel_parts_low) or low.endswith(".egg-info"):
+                    continue
+                sub_rel = f"{rel_pref}/{name}" if rel_pref else name
+                sub_dirs.append((fp, sub_rel, rel_parts_low + (low,)))
+            elif stat.S_ISREG(mode):
+                if _is_ignored_bytecode_path(name):
+                    continue
+                sz = int(st.st_size)
+                if use_fallback and sz > MAX_FALLBACK_BINARY_BYTES and _is_binary_file_head(fp):
+                    continue
+                rel = f"{rel_pref}/{name}" if rel_pref else name
+                if has_unsafe_win_name_or_ads(rel) or _is_ignored_bytecode_path(rel):
+                    continue
+                total += sz
+                if total > cap_bytes or (use_fallback and len(rels) >= 5_000):
+                    return False, [], total
+                rels.append(rel)
+        for sd in reversed(sub_dirs):
+            stack.append(sd)
+    rels.sort()
     return True, rels, total
 
 
@@ -1345,6 +1433,9 @@ def capture_branch_diff(branch_id: str) -> dict[str, Any]:
 
 # -------------------- Isolated Verification --------------------
 
+_SHADOW_MANIFEST_NAME = ".ace_shadow_manifest.json"
+
+
 def _build_cow_shadow_verify_dir(
     branch_id: str,
     repo_root: str,
@@ -1352,105 +1443,245 @@ def _build_cow_shadow_verify_dir(
     staged_map: dict[str, Any],
     planned_ops: dict[str, tuple[str, bytes | None]] | None = None,
 ) -> str:
-    """Create a lightweight shadow verify tree for CoW branches without touching primary repo_root."""
-    shadow_dir = ACE_BRANCHES_DIR / branch_id / "shadow_verify"
-    _rmtree_force(shadow_dir)
+    """Create or incrementally sync a lightweight shadow verify tree for CoW branches.
 
-    # Measure lightweight tree size (skipping SKIP_DIRS and junctions)
+    Uses `os.scandir` (`WIN32_FIND_DATA`, zero extra stat syscalls), canonical
+    `ace_common.should_skip_dir()`, and `.ace_shadow_manifest.json` (`rel -> (mtime_ns,
+    size_bytes, source, sha256)`) so repeat CoW verify prep completes in <= 20 ms!
+    """
+    shadow_dir = ACE_BRANCHES_DIR / branch_id / "shadow_verify"
+    manifest_path = shadow_dir / _SHADOW_MANIFEST_NAME
+    repo_abs = os.path.abspath(repo_root)
+
+    # Scan repo_root via os.scandir with source-aware should_skip_dir and reparse/cycle guard
     total_bytes = 0
     total_files = 0
-    copy_list: list[tuple[str, str]] = []
+    # desired[rel] = (source, src_fp_or_none, mtime_ns, size_bytes, raw_bytes_or_none, content_sha)
+    desired: dict[str, tuple[str, str | None, int, int, bytes | None, str]] = {}
     can_full_shadow = True
-    for cur_root, dirs, files in os.walk(repo_root, topdown=True, followlinks=False):
-        dirs[:] = [
-            d for d in dirs
-            if d.lower() not in _SKIP_DIRS_LOWER and not _is_reparse_or_link(os.path.join(cur_root, d))
-        ]
-        for fn in files:
-            if _is_ignored_bytecode_path(fn):
-                continue
-            fp = os.path.join(cur_root, fn)
-            if _is_reparse_or_link(fp):
-                continue
-            try:
-                sz = os.path.getsize(fp)
-            except OSError:
-                continue
-            total_bytes += sz
-            total_files += 1
-            if total_bytes > MAX_SHADOW_VERIFY_BYTES or total_files > MAX_SHADOW_VERIFY_FILES:
-                can_full_shadow = False
-                break
-            rel = _safe_relpath_posix(fp, repo_root)
-            if rel and not _is_ignored_bytecode_path(rel):
-                copy_list.append((fp, rel))
-        if not can_full_shadow:
-            break
+    seen_dev_ino: set[tuple[int, int]] = set()
+    try:
+        rst = os.stat(repo_abs)
+        if rst.st_ino and rst.st_dev:
+            seen_dev_ino.add((rst.st_dev, rst.st_ino))
+    except OSError:
+        pass
 
+    stack: list[tuple[str, str, tuple[str, ...]]] = [(repo_abs, "", ())]
+    while stack and can_full_shadow:
+        cur_dir, rel_pref, rel_parts_low = stack.pop()
+        try:
+            sc_it = os.scandir(cur_dir)
+        except OSError:
+            continue
+        with sc_it:
+            for ent in sc_it:
+                name = ent.name
+                fp = ent.path
+                if _is_reparse_or_link(fp):
+                    continue
+                try:
+                    st = ent.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                mode = st.st_mode
+                if stat.S_ISDIR(mode):
+                    if should_skip_dir(name, rel_parts_low):
+                        continue
+                    if st.st_ino and st.st_dev:
+                        di = (st.st_dev, st.st_ino)
+                        if di in seen_dev_ino:
+                            continue
+                        seen_dev_ino.add(di)
+                    sub_rel = f"{rel_pref}/{name}" if rel_pref else name
+                    stack.append((fp, sub_rel, rel_parts_low + (name.lower(),)))
+                elif stat.S_ISREG(mode):
+                    if _is_ignored_bytecode_path(name):
+                        continue
+                    rel = f"{rel_pref}/{name}" if rel_pref else name
+                    if has_unsafe_win_name_or_ads(rel) or _is_ignored_bytecode_path(rel):
+                        continue
+                    sz = int(st.st_size)
+                    total_bytes += sz
+                    total_files += 1
+                    if total_bytes > MAX_SHADOW_VERIFY_BYTES or total_files > MAX_SHADOW_VERIFY_FILES:
+                        can_full_shadow = False
+                        break
+                    desired[rel] = ("repo", fp, int(st.st_mtime_ns), sz, None, "")
+
+    shadow_mode = "full" if can_full_shadow else "src"
     if not can_full_shadow:
-        # Try source-only shadow: top-level files + src/ (or clean fallback tree <= 25 MiB) + junctions for read-only heavy dirs
+        desired.clear()
         ok_src, src_rels, _src_b = _collect_src_files_under_cap(
-            repo_root, MAX_SRC_UPFRONT_BYTES, fallback_clean_tree=True
+            repo_abs, MAX_SRC_UPFRONT_BYTES, fallback_clean_tree=True
         )
         if not ok_src:
             return stage_dir
-        shadow_dir.mkdir(parents=True, exist_ok=True)
         src_top_dirs = {r.split("/", 1)[0].lower() for r in src_rels if "/" in r}
         staged_top_dirs = {
             k.split("/", 1)[0].lower()
             for k in staged_map
             if k not in _RESERVED_STAGE_KEYS and "/" in k
         }
-        for entry in os.scandir(repo_root):
-            dst = shadow_dir / entry.name
-            if entry.is_file(follow_symlinks=False):
-                if _is_ignored_bytecode_path(entry.name):
-                    continue
-                shutil.copy2(entry.path, dst)
-            elif entry.is_dir(follow_symlinks=False):
-                low = entry.name.lower()
-                if low == "src" or low in src_top_dirs or low in staged_top_dirs or low in (".git", "__pycache__"):
-                    continue
-                # Create NTFS directory junction for heavy read-only cache/build dirs
-                subprocess.run(
-                    ["cmd", "/c", "mklink", "/J", str(dst), entry.path],
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    creationflags=CREATE_NO_WINDOW,
-                )
+        try:
+            with os.scandir(repo_abs) as it:
+                for entry in it:
+                    if _is_reparse_or_link(entry.path):
+                        continue
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if stat.S_ISREG(st.st_mode):
+                        if _is_ignored_bytecode_path(entry.name) or has_unsafe_win_name_or_ads(entry.name):
+                            continue
+                        desired[entry.name] = ("repo", entry.path, int(st.st_mtime_ns), int(st.st_size), None, "")
+        except OSError:
+            pass
         for rel in src_rels:
-            src_f = Path(repo_root) / rel
-            dst_f = shadow_dir / rel
-            dst_f.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src_f, dst_f)
+            src_f = os.path.join(repo_abs, rel.replace("/", os.sep))
+            try:
+                st = os.lstat(src_f)
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                desired[rel] = ("repo", src_f, int(st.st_mtime_ns), int(st.st_size), None, "")
+            except OSError:
+                continue
     else:
-        shadow_dir.mkdir(parents=True, exist_ok=True)
-        for src_fp, rel in copy_list:
-            dst_f = shadow_dir / rel
-            dst_f.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src_fp, dst_f)
+        src_top_dirs = set()
+        staged_top_dirs = set()
 
-    # Overlay ALL staged changes (or 3-way merged planned_ops when verifying drift merges!) on top of shadow_dir
+    # Apply tombstones from stage_dir/.ace_tombstones.json if present
+    tomb_file = Path(stage_dir) / ".ace_tombstones.json"
+    if tomb_file.is_file() and not _is_reparse_or_link(tomb_file):
+        try:
+            t_loaded = json.loads(tomb_file.read_text(encoding="utf-8"))
+            if isinstance(t_loaded, list):
+                t_low: set[str] = set()
+                for x in t_loaded:
+                    sx = str(x).strip().replace("\\", "/")
+                    while sx.startswith("./"):
+                        sx = sx[2:]
+                    sx = sx.lstrip("/").lower()
+                    if sx:
+                        t_low.add(sx)
+                for rel in list(desired.keys()):
+                    if rel.lower() in t_low:
+                        desired.pop(rel, None)
+        except Exception:
+            pass
+
+    # Overlay ALL staged changes (or 3-way merged planned_ops when verifying drift merges!)
     if planned_ops is not None:
         for rel, (op_kind, new_bytes) in planned_ops.items():
-            dst_f = shadow_dir / rel
+            if _is_ignored_bytecode_path(rel) or has_unsafe_win_name_or_ads(rel):
+                continue
             if op_kind == "write" and new_bytes is not None:
-                dst_f.parent.mkdir(parents=True, exist_ok=True)
-                dst_f.write_bytes(new_bytes)
-            elif op_kind == "delete" and dst_f.exists():
-                dst_f.unlink(missing_ok=True)
+                desired[rel] = ("planned", None, 0, len(new_bytes), new_bytes, _sha256_bytes(new_bytes))
+            elif op_kind == "delete":
+                desired.pop(rel, None)
     else:
         for rel, meta_f in staged_map.items():
             if rel in _RESERVED_STAGE_KEYS or not isinstance(meta_f, dict):
                 continue
+            if _is_ignored_bytecode_path(rel) or has_unsafe_win_name_or_ads(rel):
+                continue
             stage_f = Path(meta_f.get("stage_abs") or (Path(stage_dir) / rel))
-            dst_f = shadow_dir / rel
-            if stage_f.is_file():
-                dst_f.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(stage_f, dst_f)
-            elif bool(meta_f.get("existed")) and dst_f.exists():
-                dst_f.unlink(missing_ok=True)
+            if stage_f.is_file() and not _is_reparse_or_link(stage_f):
+                try:
+                    st = stage_f.stat()
+                    desired[rel] = ("stage", str(stage_f), int(st.st_mtime_ns), int(st.st_size), None, "")
+                except OSError:
+                    pass
+            elif bool(meta_f.get("existed")):
+                desired.pop(rel, None)
 
+    # Load previous incremental shadow manifest if valid and same mode
+    prev_manifest: dict[str, Any] = {}
+    prev_files: dict[str, Any] = {}
+    can_incremental = False
+    if shadow_dir.is_dir() and not _is_reparse_or_link(shadow_dir) and manifest_path.is_file() and not _is_reparse_or_link(manifest_path):
+        try:
+            loaded_m = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if (
+                isinstance(loaded_m, dict)
+                and loaded_m.get("version") == ACE_VERSION
+                and loaded_m.get("mode") == shadow_mode
+                and isinstance(loaded_m.get("files"), dict)
+            ):
+                prev_manifest = loaded_m
+                prev_files = loaded_m["files"]
+                can_incremental = True
+        except Exception:
+            can_incremental = False
+
+    if not can_incremental:
+        _rmtree_force(shadow_dir)
+        shadow_dir.mkdir(parents=True, exist_ok=True)
+        prev_files = {}
+        if shadow_mode == "src":
+            try:
+                for entry in os.scandir(repo_abs):
+                    if _is_reparse_or_link(entry.path):
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        low = entry.name.lower()
+                        if low == "src" or low in src_top_dirs or low in staged_top_dirs or low in (".git", "__pycache__"):
+                            continue
+                        dst = shadow_dir / entry.name
+                        subprocess.run(
+                            ["cmd", "/c", "mklink", "/J", str(dst), entry.path],
+                            stdin=subprocess.DEVNULL,
+                            capture_output=True,
+                            creationflags=CREATE_NO_WINDOW,
+                        )
+            except OSError:
+                pass
+
+    # Delete files that were previously in shadow_dir but removed/tombstoned now
+    for old_rel in list(prev_files.keys()):
+        if old_rel not in desired:
+            old_dst = shadow_dir / old_rel
+            if old_dst.exists() or _is_reparse_or_link(old_dst):
+                try:
+                    if _is_reparse_or_link(old_dst):
+                        if old_dst.is_dir():
+                            os.rmdir(old_dst)
+                        else:
+                            old_dst.unlink(missing_ok=True)
+                    elif old_dst.is_file():
+                        old_dst.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    # Copy ONLY new or changed files (mtime_ns, size_bytes, source, or sha256 delta)
+    new_manifest_files: dict[str, list[Any]] = {}
+    for rel, (src_kind, src_fp, mt_ns, sz_b, raw_b, sha_s) in desired.items():
+        sig = [mt_ns, sz_b, src_kind, sha_s]
+        dst_f = shadow_dir / rel
+        prev_sig = prev_files.get(rel)
+        if can_incremental and prev_sig == sig and dst_f.is_file() and not _is_reparse_or_link(dst_f):
+            new_manifest_files[rel] = sig
+            continue
+        if _is_reparse_or_link(dst_f):
+            try:
+                dst_f.unlink(missing_ok=True)
+            except OSError:
+                continue
+        dst_f.parent.mkdir(parents=True, exist_ok=True)
+        if raw_b is not None:
+            dst_f.write_bytes(raw_b)
+        elif src_fp is not None:
+            shutil.copy2(src_fp, dst_f)
+        new_manifest_files[rel] = sig
+
+    # Persist updated manifest atomically
+    manifest_payload = json.dumps(
+        {"version": ACE_VERSION, "mode": shadow_mode, "files": new_manifest_files},
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    _atomic_write_bytes(manifest_path, manifest_payload, jail_root=shadow_dir)
     return str(shadow_dir)
 
 
@@ -1463,25 +1694,32 @@ _SAFE_VERIFY_ENV_KEYS: tuple[str, ...] = (
     "TEMP",
     "TMP",
     "LOCALAPPDATA",
+    "APPDATA",
     "USERPROFILE",
     "PYTHONUTF8",
     "PYTHONIOENCODING",
     "PYTHONDONTWRITEBYTECODE",
     "JAVA_HOME",
     "GRADLE_USER_HOME",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+    "GOPATH",
+    "GOROOT",
+    "GOCACHE",
+    "DOTNET_ROOT",
 )
 
 ALLOWED_ISOLATED_BINS: frozenset[str] = frozenset({
-    "python", "python.exe",
+    "python", "python3", "python.exe",
     "py", "py.exe",
     "pytest", "pytest.exe",
     "gradlew", "gradlew.bat",
+    "mvnw", "mvnw.cmd",
     "gradle", "gradle.bat",
     "mvn", "mvn.cmd",
     "cargo", "cargo.exe",
     "rustc", "rustc.exe",
     "npm", "npm.cmd",
-    "npx", "npx.cmd",
     "node", "node.exe",
     "go", "go.exe",
     "dotnet", "dotnet.exe",
@@ -1492,7 +1730,7 @@ ALLOWED_ISOLATED_BINS: frozenset[str] = frozenset({
     "ruff", "ruff.exe",
     "mypy", "mypy.exe",
     "flake8", "flake8.exe",
-    "tsc", "tsc.cmd",
+    "tsc", "tsc.cmd", "tsc.exe",
     "eslint", "eslint.cmd",
     "vitest",
     "jest",
@@ -1518,7 +1756,37 @@ ALLOWED_ISOLATED_GIT_SUBCOMMANDS: frozenset[str] = frozenset({
     "show",
 })
 
-_FORBIDDEN_SHELL_CHARS: frozenset[str] = frozenset(";&|><`$%!^(){}\n\r#~")
+_CARGO_SAFE_FLAGS: frozenset[str] = frozenset({
+    "--quiet", "-q", "--verbose", "-v", "--locked", "--offline", "--frozen",
+    "--workspace", "--all-targets", "--all-features", "--no-default-features",
+    "--lib", "--bins", "--tests", "--examples", "--no-fail-fast",
+    "--message-format=short", "--message-format=human", "--message-format=json",
+})
+_CARGO_PKG_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+_CARGO_FEAT_RE = re.compile(r"^[A-Za-z0-9_.,:-]+$")
+_CARGO_CLIPPY_LINT_RE = re.compile(r"^[A-Za-z0-9_:-]+$")
+_CARGO_TEST_NAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_:.-]*$")
+_GO_TEST_BOOL_FLAGS: frozenset[str] = frozenset({"-v", "-short", "-race"})
+_GO_VET_BOOL_FLAGS: frozenset[str] = frozenset({"-v", "-n", "-x", "-json", "-race", "-all"})
+_GO_TAGS_RE = re.compile(r"^[A-Za-z0-9_,.-]+$")
+_GO_TIMEOUT_RE = re.compile(r"^(?:0|\d+(?:ns|us|\u00b5s|ms|s|m|h)(?:\d+(?:ns|us|\u00b5s|ms|s|m|h))*)$")
+_TSC_SAFE_FLAGS: frozenset[str] = frozenset({
+    "--noEmit", "--pretty", "--strict", "--skipLibCheck",
+    "--noUnusedLocals", "--noUnusedParameters",
+})
+_DOTNET_BOOL_FLAGS: frozenset[str] = frozenset({"--no-restore", "--no-build", "--nologo", "--blame"})
+_DOTNET_CONFIGS: frozenset[str] = frozenset({"Debug", "Release"})
+_DOTNET_VERBOSITIES: frozenset[str] = frozenset({"q", "quiet", "m", "minimal", "n", "normal", "d", "detailed"})
+_DOTNET_FILTER_RE = re.compile(r"^[A-Za-z0-9_.=~-]+$")
+_NPM_SCRIPT_RE = re.compile(r"^[A-Za-z0-9:_-]+$")
+_WRAPPER_BINS: frozenset[str] = frozenset({"gradlew", "gradlew.bat", "mvnw", "mvnw.cmd"})
+_WRAPPER_SAFE_FLAGS: frozenset[str] = frozenset({
+    "--no-daemon", "--offline", "--info", "--stacktrace", "--console=plain",
+    "-q", "--quiet", "--rerun-tasks", "-B", "--batch-mode", "-o", "--version",
+})
+_WRAPPER_TASK_RE = re.compile(r"^[A-Za-z0-9:_-]+$")
+
+_FORBIDDEN_SHELL_CHARS: frozenset[str] = frozenset(";&|><`$%!^(){}\n\r#")
 _SMART_QUOTE_CHARS: frozenset[str] = frozenset(
     "\u2018\u2019\u201a\u201b\u201c\u201d\u201e\u201f\u00ab\u00bb\u2032\u2033"
 )
@@ -1534,7 +1802,7 @@ _INLINE_EVAL_FLAGS_GLOBAL: frozenset[str] = frozenset({
     "-command",
     "-encodedcommand",
 })
-_PY_INTERP_BINS: frozenset[str] = frozenset({"python", "python.exe", "py", "py.exe"})
+_PY_INTERP_BINS: frozenset[str] = frozenset({"python", "python3", "python.exe", "py", "py.exe"})
 _NODE_INTERP_BINS: frozenset[str] = frozenset({"node", "node.exe"})
 _GIT_BINS: frozenset[str] = frozenset({"git", "git.exe"})
 _PY_SAFE_SHORT_FLAGS: frozenset[str] = frozenset("BEIOsSuvqbhV")
@@ -1551,9 +1819,9 @@ def parse_and_validate_isolated_argv(
 ) -> tuple[bool, list[str], str]:
     """Parse and strictly validate an isolated branch command for direct shell=False argv execution.
 
-    Returns (ok: bool, argv: list[str], reason: str).
-    Rejects ALL shells, shell metacharacters, traversal ('..'), root/UNC/out-of-jail paths,
-    and inline code-evaluation flags.
+    Enforces strict POSITIVE allowlists (Section 4.4 parity with ace_vm & quota_guard),
+    blocks ALL shells, shell metacharacters, @responsefiles, / switches, traversal ('..'),
+    root/UNC/out-of-jail paths, and inline code-evaluation flags.
     """
     if not cmd or not str(cmd).strip():
         return False, [], "empty command"
@@ -1574,20 +1842,14 @@ def parse_and_validate_isolated_argv(
     if re.search(r"\bace_repo_root\b", cmd_s, re.IGNORECASE):
         return False, [], "ACE_REPO_ROOT reference is forbidden in isolated command"
 
-    # 2. ALL shell metacharacters / redirection / chaining / expansion / scope operators / UNC
+    # 2. ALL shell metacharacters / redirection / chaining / expansion / UNC
     for ch in cmd_s:
         if ch in _FORBIDDEN_SHELL_CHARS:
             return False, [], f"shell metacharacter '{ch}' is forbidden in isolated command"
-    if "::" in cmd_s:
-        return False, [], "operator '::' is forbidden in isolated command"
     if "\\\\" in cmd_s:
         return False, [], "UNC network/extended path ('\\\\') is blocked in isolated command"
 
-    # 3. Parent-directory traversal ('..') ANYWHERE
-    if ".." in cmd_s:
-        return False, [], "parent-directory traversal ('..') is blocked in isolated command"
-
-    # 4. Strict argv parsing via shlex.split(..., posix=False) with quote hygiene
+    # 3. Strict argv parsing via shlex.split(..., posix=False) with quote hygiene
     try:
         raw_tokens = shlex.split(cmd_s, posix=False)
     except ValueError as exc:
@@ -1613,8 +1875,6 @@ def parse_and_validate_isolated_argv(
             if '"' in tok or "'" in tok:
                 return False, [], f"embedded quote in unquoted argument '{tok[:40]}'"
             arg = tok
-        if ".." in arg:
-            return False, [], "parent-directory traversal ('..') is blocked in isolated command"
         argv.append(arg)
 
     if not argv or not argv[0]:
@@ -1630,13 +1890,62 @@ def parse_and_validate_isolated_argv(
             f"executable '{exe_tok[:60]}' is not in ALLOWED_ISOLATED_BINS (shell/interpreter/unknown binary blocked)",
         )
 
-    # 6. Interpreter & subcommand restrictions (block inline eval, arbitrary modules, mutating git)
+    # 5b. Parent-directory traversal ('..') blocked EVERYWHERE except Go's './...' and './<clean_sub>/...' package patterns;
+    #     tilde '~' blocked EVERYWHERE except validated dotnet --filter expressions!
+    is_go_exe = exe_base in ("go", "go.exe")
+    is_dotnet_exe = exe_base in ("dotnet", "dotnet.exe")
+    for idx_a, arg in enumerate(argv):
+        if ".." in arg:
+            allow_go_pkg = (
+                is_go_exe
+                and idx_a >= 2
+                and (
+                    arg == "./..."
+                    or (arg.startswith("./") and arg.endswith("/...") and bool(arg[2:-4]) and ".." not in arg[2:-4])
+                )
+            )
+            if not allow_go_pkg:
+                return False, [], "parent-directory traversal ('..') is blocked in isolated command"
+        if "~" in arg:
+            allow_dotnet_tilde = (
+                is_dotnet_exe
+                and (
+                    (idx_a >= 3 and argv[idx_a - 1] == "--filter" and _DOTNET_FILTER_RE.fullmatch(arg))
+                    or (arg.startswith("--filter=") and bool(_DOTNET_FILTER_RE.fullmatch(arg.split("=", 1)[1])))
+                )
+            )
+            if not allow_dotnet_tilde:
+                return False, [], "shell metacharacter '~' is forbidden in isolated command"
+
+    # Allow '::' strictly for pytest nodeids and cargo clippy/test lint/module specs (block PowerShell '[...]::' always)
+    if "::" in cmd_s:
+        if "[" in cmd_s or "]" in cmd_s:
+            # Allow pytest parameterized nodeids only when exe is pytest/python -m pytest
+            is_pytest_cmd = exe_base in ("pytest", "pytest.exe") or (
+                exe_base in _PY_INTERP_BINS and "-m" in argv[1:3] and "pytest" in argv[2:4]
+            )
+            if not is_pytest_cmd or "]::" in cmd_s:
+                return False, [], "operator '::' is forbidden in isolated command"
+        else:
+            allow_cc = (
+                exe_base in ("pytest", "pytest.exe", "cargo", "cargo.exe")
+                or (exe_base in _PY_INTERP_BINS and "-m" in argv[1:3] and "pytest" in argv[2:4])
+            )
+            if not allow_cc:
+                return False, [], "operator '::' is forbidden in isolated command"
+
+    # 6. Global @responsefile and inline code-evaluation blocks
     for a in argv[1:]:
+        if a.startswith("@"):
+            return False, [], f"response/argfile '{a[:40]}' is blocked in isolated command"
         al = a.lower()
         if al in _INLINE_EVAL_FLAGS_GLOBAL or al.startswith(
             ("-enc", "--eval=", "--print=", "-command=", "-encodedcommand=")
         ):
             return False, [], f"inline code-evaluation flag '{a[:40]}' is blocked in isolated command"
+
+    def _is_drive_rel_tok(t: str) -> bool:
+        return len(t) >= 2 and t[0].isalpha() and t[1] == ":" and (len(t) == 2 or t[2] != ":")
 
     if exe_base in _PY_INTERP_BINS:
         if len(argv) < 2:
@@ -1685,7 +1994,6 @@ def parse_and_validate_isolated_argv(
                     return False, [], f"python interpreter flag '{a[:40]}' is blocked in isolated command"
                 idx += 1
                 continue
-            # First positional arg = script path inside jail (validated in step 7)
             break
     elif exe_base in _NODE_INTERP_BINS:
         if len(argv) < 2:
@@ -1694,7 +2002,7 @@ def parse_and_validate_isolated_argv(
             al = a.lower()
             if al in (
                 "-", "-e", "-p", "-c", "-i", "-r",
-                "--eval", "--print", "--check", "--interactive",
+                "--eval", "--print", "--interactive",
                 "--require", "--import", "--loader", "--experimental-loader",
             ) or al.startswith(
                 ("-e", "-p", "-r", "--eval=", "--print=", "--require=", "--import=", "--loader=", "--experimental-loader=")
@@ -1720,38 +2028,290 @@ def parse_and_validate_isolated_argv(
             ):
                 return False, [], f"git flag '{a[:40]}' is blocked in isolated command"
     elif exe_base in ("npm", "npm.cmd"):
-        if len(argv) < 2 or argv[1].lower() not in ("test", "run", "--version", "-v"):
-            return False, [], f"npm subcommand '{argv[1][:40] if len(argv) > 1 else ''}' is blocked (allowed: test, run, --version)"
-        for a in argv[1:]:
-            al = a.lower()
-            if al in ("-c", "--call", "-p", "--package", "-g", "--global", "-y", "--yes", "--script-shell", "--prefix", "--userconfig") or al.startswith(
-                ("-c", "--call=", "-p", "--package=", "--script-shell=", "--prefix=", "--userconfig=")
-            ):
-                return False, [], f"npm flag '{a[:40]}' is blocked in isolated command"
-    elif exe_base in ("npx", "npx.cmd"):
-        for a in argv[1:]:
-            al = a.lower()
-            if al in ("-c", "--call", "-p", "--package", "-y", "--yes", "-g", "--global", "--script-shell", "--prefix", "--userconfig") or al.startswith(
-                ("-c", "--call=", "-p", "--package=", "--script-shell=", "--prefix=", "--userconfig=")
-            ):
-                return False, [], f"npx flag '{a[:40]}' is blocked in isolated command"
+        if len(argv) == 2 and argv[1] in ("test", "--version", "-v"):
+            pass
+        elif len(argv) == 3 and argv[1] == "run" and _NPM_SCRIPT_RE.fullmatch(argv[2]):
+            pass
+        else:
+            return False, [], f"npm command '{' '.join(argv[1:])[:50]}' is blocked (allowed: 'npm test' or 'npm run <name>')"
     elif exe_base in ("cmake", "cmake.exe"):
         for a in argv[1:]:
             if a.startswith(("-P", "-E")):
                 return False, [], f"cmake script/command flag '{a[:40]}' is blocked in isolated command"
-    elif exe_base in ("go", "go.exe"):
-        if len(argv) < 2 or argv[1].lower() not in ("test", "build", "vet", "version"):
-            return False, [], f"go subcommand '{argv[1][:40] if len(argv) > 1 else ''}' is blocked (allowed: test, build, vet, version)"
-        for a in argv[2:]:
-            al = a.lower()
-            if al in ("-exec", "-toolexec") or al.startswith(("-exec=", "-toolexec=")):
-                return False, [], f"go flag '{a[:40]}' is blocked in isolated command"
-    elif exe_base in ("dotnet", "dotnet.exe"):
-        if len(argv) < 2 or argv[1].lower() not in ("test", "build", "--version"):
-            return False, [], f"dotnet subcommand '{argv[1][:40] if len(argv) > 1 else ''}' is blocked (allowed: test, build, --version)"
+    elif exe_base in ("javac", "javac.exe"):
+        args_j = argv[1:]
+        has_proc_none = False
+        java_cnt = 0
+        i_j = 0
+        while i_j < len(args_j):
+            tok = args_j[i_j]
+            if tok == "-proc:none":
+                has_proc_none = True
+                i_j += 1
+                continue
+            if tok == "--release":
+                if i_j + 1 >= len(args_j) or not re.fullmatch(r"\d+", args_j[i_j + 1]):
+                    return False, [], f"javac --release requires digits: '{tok}'"
+                i_j += 2
+                continue
+            if tok.startswith("--release="):
+                if not re.fullmatch(r"\d+", tok.split("=", 1)[1]):
+                    return False, [], f"javac --release requires digits: '{tok}'"
+                i_j += 1
+                continue
+            if tok == "-d":
+                if i_j + 1 >= len(args_j) or args_j[i_j + 1].startswith("-"):
+                    return False, [], "javac -d requires an in-jail output directory"
+                i_j += 2
+                continue
+            if tok.startswith("-") or not tok.lower().endswith(".java"):
+                return False, [], f"javac flag/arg '{tok[:40]}' is not in positive allowlist"
+            java_cnt += 1
+            i_j += 1
+        if not has_proc_none or java_cnt == 0:
+            return False, [], "javac requires '-proc:none' and at least one .java source file"
     elif exe_base in ("cargo", "cargo.exe"):
-        if len(argv) < 2 or argv[1].lower() not in ("test", "check", "build", "clippy", "--version"):
-            return False, [], f"cargo subcommand '{argv[1][:40] if len(argv) > 1 else ''}' is blocked (allowed: test, check, build, clippy, --version)"
+        if len(argv) < 2 or argv[1] not in ("check", "test", "clippy", "--version"):
+            return False, [], f"cargo subcommand '{argv[1][:40] if len(argv) > 1 else ''}' is blocked (allowed: check, test, clippy, --version)"
+        sub_c = argv[1]
+        args_c = argv[2:]
+        seen_dd = False
+        i_c = 0
+        while i_c < len(args_c):
+            tok = args_c[i_c]
+            if not seen_dd:
+                if tok == "--":
+                    seen_dd = True
+                    i_c += 1
+                    continue
+                if tok in _CARGO_SAFE_FLAGS:
+                    i_c += 1
+                    continue
+                if tok == "--message-format":
+                    if i_c + 1 >= len(args_c) or args_c[i_c + 1] not in ("short", "human", "json"):
+                        return False, [], "cargo --message-format must be short|human|json"
+                    i_c += 2
+                    continue
+                if tok in ("-p", "--package"):
+                    if i_c + 1 >= len(args_c) or not _CARGO_PKG_RE.fullmatch(args_c[i_c + 1]) or args_c[i_c + 1].startswith("-"):
+                        return False, [], f"invalid cargo package name for '{tok}'"
+                    i_c += 2
+                    continue
+                if tok.startswith("--package="):
+                    val = tok.split("=", 1)[1]
+                    if not val or not _CARGO_PKG_RE.fullmatch(val) or val.startswith("-"):
+                        return False, [], f"invalid cargo package name in '{tok[:40]}'"
+                    i_c += 1
+                    continue
+                if tok == "--features":
+                    if i_c + 1 >= len(args_c) or not _CARGO_FEAT_RE.fullmatch(args_c[i_c + 1]) or args_c[i_c + 1].startswith("-"):
+                        return False, [], "invalid cargo --features value"
+                    i_c += 2
+                    continue
+                if tok.startswith("--features="):
+                    val = tok.split("=", 1)[1]
+                    if not val or not _CARGO_FEAT_RE.fullmatch(val) or val.startswith("-"):
+                        return False, [], f"invalid cargo --features value in '{tok[:40]}'"
+                    i_c += 1
+                    continue
+                if tok.startswith("-"):
+                    return False, [], f"cargo flag '{tok[:40]}' is not in positive allowlist"
+                if sub_c == "clippy" or not _CARGO_TEST_NAME_RE.fullmatch(tok) or _is_drive_rel_tok(tok):
+                    return False, [], f"invalid cargo positional arg '{tok[:40]}'"
+                i_c += 1
+            else:
+                if sub_c == "clippy":
+                    if tok in ("-D", "-W", "-A", "-F"):
+                        if i_c + 1 >= len(args_c):
+                            return False, [], f"cargo clippy '{tok}' requires lint name"
+                        lint_nm = args_c[i_c + 1]
+                        if not _CARGO_CLIPPY_LINT_RE.fullmatch(lint_nm) or lint_nm.startswith("-") or _is_drive_rel_tok(lint_nm):
+                            return False, [], f"invalid cargo clippy lint '{lint_nm[:40]}'"
+                        i_c += 2
+                        continue
+                    return False, [], f"cargo clippy post-'--' arg '{tok[:40]}' is not in positive allowlist"
+                if tok.startswith("-") or not _CARGO_TEST_NAME_RE.fullmatch(tok) or _is_drive_rel_tok(tok):
+                    return False, [], f"invalid cargo post-'--' arg '{tok[:40]}'"
+                i_c += 1
+    elif exe_base in ("go", "go.exe"):
+        if len(argv) < 2 or argv[1] not in ("test", "vet", "version"):
+            return False, [], f"go subcommand '{argv[1][:40] if len(argv) > 1 else ''}' is blocked (allowed: test, vet, version)"
+        sub_g = argv[1]
+        args_g = argv[2:]
+        i_g = 0
+        if sub_g == "vet":
+            while i_g < len(args_g):
+                tok = args_g[i_g]
+                if tok in _GO_VET_BOOL_FLAGS:
+                    i_g += 1
+                    continue
+                if tok == "-tags":
+                    if i_g + 1 >= len(args_g) or not _GO_TAGS_RE.fullmatch(args_g[i_g + 1]) or args_g[i_g + 1].startswith("-"):
+                        return False, [], "invalid go vet -tags value"
+                    i_g += 2
+                    continue
+                if tok.startswith("-tags="):
+                    val = tok.split("=", 1)[1]
+                    if not val or not _GO_TAGS_RE.fullmatch(val) or val.startswith("-"):
+                        return False, [], f"invalid go vet -tags value in '{tok[:40]}'"
+                    i_g += 1
+                    continue
+                if tok.startswith("-"):
+                    return False, [], f"go vet flag '{tok[:40]}' is not in positive allowlist"
+                i_g += 1
+        elif sub_g == "test":
+            while i_g < len(args_g):
+                tok = args_g[i_g]
+                if tok in _GO_TEST_BOOL_FLAGS:
+                    i_g += 1
+                    continue
+                if tok == "-run":
+                    if i_g + 1 >= len(args_g) or args_g[i_g + 1].startswith("-"):
+                        return False, [], "invalid go test -run value"
+                    i_g += 2
+                    continue
+                if tok.startswith("-run="):
+                    i_g += 1
+                    continue
+                if tok == "-count":
+                    if i_g + 1 >= len(args_g) or not re.fullmatch(r"\d+", args_g[i_g + 1]):
+                        return False, [], "invalid go test -count value"
+                    i_g += 2
+                    continue
+                if tok.startswith("-count="):
+                    if not re.fullmatch(r"\d+", tok.split("=", 1)[1]):
+                        return False, [], "invalid go test -count value"
+                    i_g += 1
+                    continue
+                if tok == "-timeout":
+                    if i_g + 1 >= len(args_g) or not _GO_TIMEOUT_RE.fullmatch(args_g[i_g + 1]):
+                        return False, [], "invalid go test -timeout value"
+                    i_g += 2
+                    continue
+                if tok.startswith("-timeout="):
+                    if not _GO_TIMEOUT_RE.fullmatch(tok.split("=", 1)[1]):
+                        return False, [], "invalid go test -timeout value"
+                    i_g += 1
+                    continue
+                if tok.startswith("-"):
+                    return False, [], f"go test flag '{tok[:40]}' is not in positive allowlist"
+                i_g += 1
+    elif exe_base in ("tsc", "tsc.cmd", "tsc.exe"):
+        args_t = argv[1:]
+        has_no_emit = False
+        i_t = 0
+        while i_t < len(args_t):
+            tok = args_t[i_t]
+            if tok == "--noEmit":
+                has_no_emit = True
+                i_t += 1
+                continue
+            if tok in _TSC_SAFE_FLAGS:
+                i_t += 1
+                continue
+            if tok in ("-p", "--project"):
+                if i_t + 1 >= len(args_t) or args_t[i_t + 1].startswith(("-", "@", "/")):
+                    return False, [], f"tsc '{tok}' requires an in-jail tsconfig.json path"
+                pval = args_t[i_t + 1]
+                if not (pval.lower().endswith(".json") or pval == "."):
+                    return False, [], f"tsc '{tok}' target must be a tsconfig .json file: '{pval[:40]}'"
+                p_rem = pval[2:] if (len(pval) >= 3 and pval[0].isalpha() and pval[1] == ":" and pval[2] in ("\\", "/")) else pval
+                if p_rem not in (".", "./") and has_unsafe_win_name_or_ads(p_rem):
+                    return False, [], f"unsafe Windows reserved name or ADS in tsc '{tok}': '{pval[:40]}'"
+                i_t += 2
+                continue
+            if tok.startswith("--project="):
+                val = tok.split("=", 1)[1]
+                if not val or val.startswith(("-", "@", "/")):
+                    return False, [], f"invalid tsc --project value: '{tok[:40]}'"
+                if not (val.lower().endswith(".json") or val == "."):
+                    return False, [], f"tsc --project target must be a tsconfig .json file: '{val[:40]}'"
+                v_rem = val[2:] if (len(val) >= 3 and val[0].isalpha() and val[1] == ":" and val[2] in ("\\", "/")) else val
+                if v_rem not in (".", "./") and has_unsafe_win_name_or_ads(v_rem):
+                    return False, [], f"unsafe Windows reserved name or ADS in tsc --project: '{val[:40]}'"
+                i_t += 1
+                continue
+            if tok.startswith("-"):
+                return False, [], f"tsc flag '{tok[:40]}' is not in positive allowlist"
+            if not tok.lower().endswith((".ts", ".tsx")):
+                return False, [], f"tsc positional arg '{tok[:40]}' is blocked"
+            i_t += 1
+        if not has_no_emit:
+            return False, [], "tsc verification MUST include '--noEmit'"
+    elif exe_base in ("dotnet", "dotnet.exe"):
+        if len(argv) < 2 or argv[1] not in ("test", "build", "--version"):
+            return False, [], f"dotnet subcommand '{argv[1][:40] if len(argv) > 1 else ''}' is blocked (allowed: test, build, --version)"
+        if argv[1] in ("test", "build"):
+            args_d = argv[2:]
+            has_no_restore = False
+            proj_count = 0
+            i_d = 0
+            while i_d < len(args_d):
+                tok = args_d[i_d]
+                if tok == "--no-restore":
+                    has_no_restore = True
+                    i_d += 1
+                    continue
+                if tok in _DOTNET_BOOL_FLAGS:
+                    i_d += 1
+                    continue
+                if tok in ("-c", "--configuration"):
+                    if i_d + 1 >= len(args_d) or args_d[i_d + 1] not in _DOTNET_CONFIGS:
+                        return False, [], "dotnet --configuration must be Debug or Release"
+                    i_d += 2
+                    continue
+                if tok.startswith("--configuration="):
+                    if tok.split("=", 1)[1] not in _DOTNET_CONFIGS:
+                        return False, [], "dotnet --configuration must be Debug or Release"
+                    i_d += 1
+                    continue
+                if tok in ("-v", "--verbosity"):
+                    if i_d + 1 >= len(args_d) or args_d[i_d + 1] not in _DOTNET_VERBOSITIES:
+                        return False, [], "invalid dotnet --verbosity value"
+                    i_d += 2
+                    continue
+                if tok.startswith("--verbosity="):
+                    if tok.split("=", 1)[1] not in _DOTNET_VERBOSITIES:
+                        return False, [], "invalid dotnet --verbosity value"
+                    i_d += 1
+                    continue
+                if tok == "--filter":
+                    if i_d + 1 >= len(args_d) or not _DOTNET_FILTER_RE.fullmatch(args_d[i_d + 1]) or args_d[i_d + 1].startswith("-"):
+                        return False, [], "invalid dotnet --filter value"
+                    i_d += 2
+                    continue
+                if tok.startswith("--filter="):
+                    val = tok.split("=", 1)[1]
+                    if not val or not _DOTNET_FILTER_RE.fullmatch(val) or val.startswith("-"):
+                        return False, [], f"invalid dotnet --filter value in '{tok[:40]}'"
+                    i_d += 1
+                    continue
+                if tok.startswith("-"):
+                    return False, [], f"dotnet flag '{tok[:40]}' is not in positive allowlist"
+                if not tok.lower().endswith((".csproj", ".sln")) or proj_count >= 1:
+                    return False, [], f"dotnet target '{tok[:40]}' must be at most one in-jail .csproj/.sln"
+                proj_count += 1
+                i_d += 1
+            if not has_no_restore:
+                return False, [], "dotnet test/build verification MUST include '--no-restore'"
+    elif exe_base in _WRAPPER_BINS:
+        args_w = argv[1:]
+        i_w = 0
+        while i_w < len(args_w):
+            tok = args_w[i_w]
+            if tok in _WRAPPER_SAFE_FLAGS:
+                i_w += 1
+                continue
+            if tok == "--tests":
+                if i_w + 1 >= len(args_w) or not re.fullmatch(r"[A-Za-z0-9_.*$-]+", args_w[i_w + 1]) or args_w[i_w + 1].startswith("-"):
+                    return False, [], "invalid wrapper --tests filter"
+                i_w += 2
+                continue
+            if tok.startswith("-"):
+                return False, [], f"wrapper flag '{tok[:40]}' is not in positive allowlist"
+            if not _WRAPPER_TASK_RE.fullmatch(tok):
+                return False, [], f"wrapper task '{tok[:40]}' is blocked"
+            i_w += 1
 
     # 7. Per-argument path, root-slash, drive-letter, and primary repo_root checks (including argv[0])
     def _norm_bs(p: str) -> str:
@@ -1791,7 +2351,10 @@ def parse_and_validate_isolated_argv(
             if not any(_is_subpath(tok_norm, an) for an in allowed_norms):
                 return False, [], f"Windows drive-letter path outside jail_root is blocked ('{raw_tok[:60]}')"
 
-        if _DRIVE_REL_RE.search(arg) or re.search(r"^-[A-Za-z0-9_-]+[A-Za-z]:(?![\\/])", arg):
+        is_javac_proc_none = exe_base in ("javac", "javac.exe") and arg == "-proc:none"
+        if not is_javac_proc_none and (
+            _DRIVE_REL_RE.search(arg) or re.search(r"^-[A-Za-z0-9_-]+[A-Za-z]:(?![\\/])", arg)
+        ):
             return False, [], f"drive-relative Windows path '{arg[:60]}' is blocked in isolated command"
 
         norm_arg = re.sub(r"\\+", r"\\", arg.replace("/", "\\")).lower()
@@ -1802,6 +2365,46 @@ def parse_and_validate_isolated_argv(
             if rn and rn in rem_arg:
                 return False, [], "isolated command references primary repo_root outside jail_root"
 
+    # 7b. SEC-1/2 parity: reject Windows reserved device names (CON/PRN/AUX/NUL/COM1-9/LPT1-9) & NTFS ADS (':') on path arguments
+    _NON_PATH_VAL_FLAGS = frozenset({"-k", "-m", "-run", "-count", "-timeout", "-tags", "-c", "--configuration", "-v", "--verbosity", "--filter", "--tests", "--release", "--features", "--package", "--message-format"})
+    _PATH_EXEMPT_EXES = frozenset({"npm", "npm.cmd", "cargo", "cargo.exe"}) | _WRAPPER_BINS
+    if exe_base not in _PATH_EXEMPT_EXES:
+        is_pytest_arg_mode = exe_base in ("pytest", "pytest.exe") or (
+            exe_base in _PY_INTERP_BINS and "-m" in argv[1:3] and "pytest" in argv[2:4]
+        )
+        for idx_p in range(1, len(argv)):
+            p_arg = argv[idx_p]
+            if not p_arg:
+                continue
+            if p_arg.startswith("-"):
+                if "=" in p_arg:
+                    fk, fv = p_arg.split("=", 1)
+                    if fk.lower() in ("--project", "--start-directory", "--top-level-directory"):
+                        fv_rem = fv[2:] if (len(fv) >= 3 and fv[0].isalpha() and fv[1] == ":" and fv[2] in ("\\", "/")) else fv
+                        if fv_rem not in (".", "./") and has_unsafe_win_name_or_ads(fv_rem):
+                            return False, [], f"unsafe Windows reserved name or ADS in '{p_arg[:60]}'"
+                continue
+            prev_f = argv[idx_p - 1] if idx_p >= 2 else ""
+            if prev_f.startswith("-") and prev_f.lower() in _NON_PATH_VAL_FLAGS:
+                continue
+            # Skip subcommands (e.g. go test/vet, dotnet test/build, git status, unittest discover)
+            if idx_p == 1 and exe_base in (frozenset({"go", "go.exe", "dotnet", "dotnet.exe"}) | _GIT_BINS):
+                continue
+            if p_arg == "discover" and exe_base in _PY_INTERP_BINS:
+                continue
+            chk_val = p_arg
+            if is_go_exe:
+                if chk_val in (".", "./..."):
+                    continue
+                if chk_val.startswith("./") and chk_val.endswith("/..."):
+                    chk_val = chk_val[2:-4]
+            if is_pytest_arg_mode and "::" in chk_val:
+                chk_val = chk_val.partition("::")[0]
+            if len(chk_val) >= 3 and chk_val[0].isalpha() and chk_val[1] == ":" and chk_val[2] in ("\\", "/"):
+                chk_val = chk_val[2:]
+            if chk_val not in (".", "./") and has_unsafe_win_name_or_ads(chk_val):
+                return False, [], f"unsafe Windows reserved name or ADS '{p_arg[:60]}' is blocked in isolated command"
+
     norm_cmd = re.sub(r"\\+", r"\\", cmd_s.replace("/", "\\")).lower()
     rem_cmd = norm_cmd
     for safe_p in sorted(allowed_norms, key=len, reverse=True):
@@ -1810,7 +2413,166 @@ def parse_and_validate_isolated_argv(
         if rn and rn in rem_cmd:
             return False, [], "isolated command references primary repo_root outside jail_root"
 
+    # 8. SEC-2 Parity: recursive discovery commands MUST fail closed if ANY symlink/NTFS junction exists in subtree!
+    needs_subtree_scan = False
+    if exe_base in ("cargo", "cargo.exe", "go", "go.exe", "tsc", "tsc.cmd", "tsc.exe", "dotnet", "dotnet.exe", "npm", "npm.cmd", "pytest", "pytest.exe") or exe_base in _WRAPPER_BINS:
+        needs_subtree_scan = True
+    elif exe_base in _PY_INTERP_BINS and "-m" in argv[1:3]:
+        m_idx = argv.index("-m", 1, 3)
+        if m_idx + 1 < len(argv) and argv[m_idx + 1] in ("pytest", "unittest"):
+            needs_subtree_scan = True
+    if needs_subtree_scan:
+        scan_root = allowed_cwd or jail_root
+        if scan_root and os.path.isdir(scan_root):
+            sr_abs = os.path.abspath(scan_root)
+            if is_reparse_or_link(sr_abs):
+                return False, [], f"symlink/NTFS junction at discovery root blocked: '{sr_abs}'"
+            stack_sc = [sr_abs]
+            seen_sc = 0
+            while stack_sc:
+                cur_d = stack_sc.pop()
+                try:
+                    with os.scandir(cur_d) as it:
+                        for ent in it:
+                            seen_sc += 1
+                            if seen_sc > 25000:
+                                stack_sc.clear()
+                                break
+                            fp = ent.path
+                            if is_reparse_or_link(fp):
+                                return False, [], f"symlink/NTFS junction inside discovery subtree blocked: '{fp}'"
+                            if ent.is_dir(follow_symlinks=False):
+                                if ent.name == ".git":
+                                    continue
+                                stack_sc.append(fp)
+                except OSError:
+                    continue
+
     return True, argv, ""
+
+
+def _is_inside_any_forbidden_root(path_str: str, forbidden_roots: list[str]) -> bool:
+    if not path_str or not forbidden_roots:
+        return False
+    p_norm = norm_path_key(path_str)
+    try:
+        p_real = norm_path_key(os.path.realpath(path_str))
+    except OSError:
+        return True  # Fail closed on probe failure
+    for fr in forbidden_roots:
+        if _is_subpath(p_norm, fr) or _is_subpath(p_real, fr):
+            return True
+    return False
+
+
+def _verify_repo_wrapper_integrity(
+    wrapper_rel: str,
+    run_cwd: str,
+    repo_root: str,
+    staged_map: dict[str, Any] | None = None,
+    changed_files: list[str] | None = None,
+) -> tuple[bool, str]:
+    """SEC-2: Verify repo wrapper (gradlew/mvnw) & companion dir (gradle/wrapper/* or .mvn/wrapper/*) are 100% unmodified.
+
+    Checks:
+      (a) is_reparse_or_link is False on wrapper AND companion dir (and every file inside) in both run_cwd & repo_root.
+      (b) ZERO staged/added/modified entries exist in staged_map or changed_files for wrapper OR companion dir.
+      (c) Wrapper + EVERY file in companion dir match repo_root's unmodified SHA-256 byte-for-byte with identical file sets.
+    """
+    w_low = wrapper_rel.lower()
+    if w_low in ("gradlew", "gradlew.bat"):
+        top_parent = "gradle"
+        comp_rel = "gradle/wrapper"
+    elif w_low in ("mvnw", "mvnw.cmd"):
+        top_parent = ".mvn"
+        comp_rel = ".mvn/wrapper"
+    else:
+        return False, f"unsupported wrapper '{wrapper_rel}'"
+
+    if not repo_root or not os.path.isdir(repo_root):
+        return False, "repo_root required for wrapper integrity verification"
+
+    # (b) Reject if ANY staged/changed entry touches wrapper or companion dir
+    def _norm_rel_dot_safe(raw_p: str) -> str:
+        s = str(raw_p).replace("\\", "/")
+        while s.startswith("./"):
+            s = s[2:]
+        return s.lstrip("/").lower()
+
+    comp_prefix = comp_rel + "/"
+    touched_rels: set[str] = set()
+    if isinstance(staged_map, dict):
+        for k in staged_map:
+            if k not in _RESERVED_STAGE_KEYS:
+                touched_rels.add(_norm_rel_dot_safe(k))
+    if changed_files:
+        for cf in changed_files:
+            touched_rels.add(_norm_rel_dot_safe(cf))
+    for trel in touched_rels:
+        if trel == w_low or trel == comp_rel or trel.startswith(comp_prefix):
+            return False, f"SEC-2 wrapper integrity violation: branch staged/modified '{trel}'"
+
+    cwd_wrapper = os.path.join(run_cwd, wrapper_rel)
+    repo_wrapper = os.path.join(repo_root, wrapper_rel)
+    if is_reparse_or_link(cwd_wrapper) or is_reparse_or_link(repo_wrapper):
+        return False, f"SEC-2 reparse/symlink wrapper rejected: '{wrapper_rel}'"
+    if not os.path.isfile(cwd_wrapper) or not os.path.isfile(repo_wrapper):
+        return False, f"SEC-2 wrapper '{wrapper_rel}' missing from run_cwd or unmodified repo_root"
+    try:
+        if _sha256_file(cwd_wrapper) != _sha256_file(repo_wrapper):
+            return False, f"SEC-2 wrapper '{wrapper_rel}' SHA-256 mismatch against unmodified repo_root"
+    except OSError as exc:
+        return False, f"SEC-2 wrapper read error: {exc}"
+
+    # (a) & (c) Check companion dir (gradle/wrapper or .mvn/wrapper) in both run_cwd and repo_root
+    for base_d in (run_cwd, repo_root):
+        top_d = os.path.join(base_d, top_parent)
+        comp_d = os.path.join(base_d, *comp_rel.split("/"))
+        if is_reparse_or_link(top_d) or is_reparse_or_link(comp_d):
+            return False, f"SEC-2 reparse/symlink in companion dir '{comp_rel}' rejected"
+
+    cwd_comp = os.path.join(run_cwd, *comp_rel.split("/"))
+    repo_comp = os.path.join(repo_root, *comp_rel.split("/"))
+    if not os.path.isdir(cwd_comp) or not os.path.isdir(repo_comp):
+        return False, f"SEC-2 companion dir '{comp_rel}' missing in run_cwd or repo_root"
+
+    def _collect_comp_hashes(comp_root: str) -> tuple[bool, dict[str, str], str]:
+        out_h: dict[str, str] = {}
+        stack_c: list[tuple[str, str]] = [(comp_root, "")]
+        while stack_c:
+            cur_d, pref = stack_c.pop()
+            if is_reparse_or_link(cur_d):
+                return False, {}, f"SEC-2 reparse dir inside '{comp_rel}'"
+            try:
+                with os.scandir(cur_d) as it:
+                    for ent in it:
+                        fp = ent.path
+                        if is_reparse_or_link(fp):
+                            return False, {}, f"SEC-2 reparse entry '{ent.name}' inside '{comp_rel}'"
+                        rel_c = f"{pref}/{ent.name}" if pref else ent.name
+                        st = ent.stat(follow_symlinks=False)
+                        if stat.S_ISDIR(st.st_mode):
+                            stack_c.append((fp, rel_c))
+                        elif stat.S_ISREG(st.st_mode):
+                            out_h[rel_c.lower()] = _sha256_file(fp)
+                        else:
+                            return False, {}, f"SEC-2 non-regular entry '{rel_c}' inside '{comp_rel}'"
+            except OSError as exc:
+                return False, {}, f"SEC-2 error reading '{comp_rel}': {exc}"
+        return True, out_h, ""
+
+    ok_c1, cwd_hashes, err_c1 = _collect_comp_hashes(cwd_comp)
+    if not ok_c1:
+        return False, err_c1
+    ok_c2, repo_hashes, err_c2 = _collect_comp_hashes(repo_comp)
+    if not ok_c2:
+        return False, err_c2
+    if not repo_hashes:
+        return False, f"SEC-2 companion dir '{comp_rel}' is empty in repo_root"
+    if cwd_hashes != repo_hashes:
+        return False, f"SEC-2 companion dir '{comp_rel}' files/hashes differ from unmodified repo_root"
+
+    return True, ""
 
 
 def _resolve_isolated_executable(
@@ -1818,37 +2580,114 @@ def _resolve_isolated_executable(
     run_cwd: str,
     run_env: dict[str, str],
     jail_root: str = "",
+    *,
+    repo_root: str = "",
+    staged_map: dict[str, Any] | None = None,
+    changed_files: list[str] | None = None,
 ) -> tuple[str | None, str]:
-    """Resolve an already-allowlisted argv[0] for shell=False execution without invoking cmd/PowerShell."""
+    """SEC-2 fail-closed executable resolver for shell=False isolated execution.
+
+    - Bare executables resolve STRICTLY on absolute system PATH dirs outside
+      run_cwd / jail_root / repo_root (never CWD, never in-jail/in-repo binaries).
+    - Path-qualified executables are REJECTED EXCEPT:
+        1. Exact sys.executable strictly outside jail/repo, OR
+        2. Top-level repo wrappers (gradlew, gradlew.bat, mvnw, mvnw.cmd) whose
+           wrapper AND companion dir (gradle/wrapper/* or .mvn/wrapper/*) pass
+           byte-for-byte SHA-256 + zero-reparse + zero-staged integrity checks!
+    """
     if not exe_tok:
         return None, "empty executable"
-    has_sep = ("/" in exe_tok) or ("\\" in exe_tok) or (":" in exe_tok)
+
+    forbidden_roots: list[str] = []
+    for rt in (run_cwd, jail_root, repo_root):
+        if not rt:
+            continue
+        for variant in (os.path.abspath(rt), os.path.realpath(rt)):
+            nk = norm_path_key(variant)
+            if nk and nk not in forbidden_roots:
+                forbidden_roots.append(nk)
+
+    has_sep = ("/" in exe_tok) or ("\\" in exe_tok) or (":" in exe_tok) or os.path.isabs(exe_tok)
     if has_sep:
+        # Exception 1: Exact sys.executable outside jail/repo
+        sys_exe = sys.executable or ""
+        if sys_exe and os.path.isfile(exe_tok):
+            try:
+                if norm_path_key(os.path.realpath(exe_tok)) == norm_path_key(os.path.realpath(sys_exe)):
+                    if _is_inside_any_forbidden_root(exe_tok, forbidden_roots) or _is_inside_any_forbidden_root(sys_exe, forbidden_roots):
+                        return None, f"SEC-2 python executable inside jail/repo rejected: '{exe_tok}'"
+                    return os.path.abspath(sys_exe), ""
+            except OSError:
+                return None, f"SEC-2 failed to verify executable '{exe_tok}'"
+
+        # Exception 2: Verified unmodified top-level repo wrapper (gradlew/mvnw ONLY)
+        exe_base = os.path.basename(exe_tok.replace("\\", "/")).lower()
+        if exe_base not in _WRAPPER_BINS:
+            return None, f"SEC-2 path-qualified in-jail/repo executable '{exe_tok}' is blocked (only trusted system PATH or verified gradlew/mvnw wrapper allowed)"
+
         cand = os.path.abspath(exe_tok if os.path.isabs(exe_tok) else os.path.join(run_cwd, exe_tok))
         if not os.path.isfile(cand) and os.name == "nt":
-            for ext in (".exe", ".bat", ".cmd"):
-                if os.path.isfile(cand + ext):
-                    cand = cand + ext
-                    break
-        if not os.path.isfile(cand):
-            return None, f"in-jail executable '{exe_tok}' not found"
-        real_cand = norm_path_key(os.path.realpath(cand))
-        allowed_roots = [
-            norm_path_key(os.path.realpath(r))
-            for r in (run_cwd, jail_root)
-            if r and os.path.isdir(r)
-        ]
-        if not any(_is_subpath(real_cand, ar) for ar in allowed_roots):
-            return None, f"executable '{exe_tok}' resolves outside isolated jail_root"
+            if exe_base == "gradlew" and os.path.isfile(cand + ".bat"):
+                cand = cand + ".bat"
+            elif exe_base == "mvnw" and os.path.isfile(cand + ".cmd"):
+                cand = cand + ".cmd"
+        rel_w = _safe_relpath_posix(cand, run_cwd)
+        if not rel_w or "/" in rel_w or rel_w.lower() not in _WRAPPER_BINS:
+            return None, f"SEC-2 wrapper '{exe_tok}' must be a top-level repo wrapper without reparse/traversal"
+        ok_w, why_w = _verify_repo_wrapper_integrity(
+            rel_w,
+            run_cwd,
+            repo_root,
+            staged_map=staged_map,
+            changed_files=changed_files,
+        )
+        if not ok_w:
+            return None, why_w
         return cand, ""
 
     low = exe_tok.lower()
-    if low in ("python", "python.exe"):
-        return sys.executable, ""
-    found = shutil.which(exe_tok, path=run_env.get("PATH"))
-    if not found:
-        return None, f"executable '{exe_tok}' not found on PATH"
-    return found, ""
+    if low in ("python", "python3", "python.exe"):
+        sys_exe = sys.executable or ""
+        if not sys_exe or _is_inside_any_forbidden_root(sys_exe, forbidden_roots):
+            return None, f"SEC-2 python executable '{sys_exe}' rejected (inside jail/repo)"
+        return os.path.abspath(sys_exe), ""
+
+    raw_path = run_env.get("PATH") or os.environ.get("PATH", "")
+    if not raw_path:
+        return None, f"executable '{exe_tok}' not found on system PATH"
+
+    if os.name == "nt":
+        if low.endswith((".exe", ".cmd", ".bat")):
+            cand_names: tuple[str, ...] = (low,)
+        elif low in ("npm", "tsc", "eslint", "mvn", "mvnw"):
+            cand_names = (low + ".exe", low + ".cmd")
+        elif low in ("gradle", "gradlew"):
+            cand_names = (low + ".exe", low + ".bat")
+        else:
+            cand_names = (low + ".exe",)
+    else:
+        cand_names = (low,)
+
+    for entry in raw_path.split(os.pathsep):
+        d = entry.strip().strip('"')
+        if not d or d in (".", "..") or not os.path.isabs(d):
+            continue
+        if _is_inside_any_forbidden_root(d, forbidden_roots):
+            continue
+        if not os.path.isdir(d):
+            continue
+        for cname in cand_names:
+            cand = os.path.join(d, cname)
+            if not os.path.isfile(cand):
+                continue
+            if os.name != "nt" and not os.access(cand, os.X_OK):
+                continue
+            cand_abs = os.path.abspath(cand)
+            if _is_inside_any_forbidden_root(cand_abs, forbidden_roots):
+                continue
+            return cand_abs, ""
+
+    return None, f"executable '{exe_tok}' not found on trusted system PATH outside jail/repo"
 
 
 def validate_isolated_cmd(
@@ -1873,9 +2712,9 @@ def run_branch_verify(
     timeout: float = 180.0,
     planned_ops: dict[str, tuple[str, bytes | None]] | None = None,
     persist_verify: bool = True,
-    allow_repo_root_placeholder: bool = True,
+    allow_repo_root_placeholder: bool = False,
 ) -> dict[str, Any]:
-    """Execute verify_cmd in isolated branch context (stdin=DEVNULL) and optionally persist verify_rc/output."""
+    """Execute verify_cmd in isolated branch context (shell=False fail-closed by default, stdin=DEVNULL) and persist verify_rc/output."""
     row = get_branch(branch_id)
     if not row:
         raise ValueError(f"branch not found: {branch_id}")
@@ -1917,24 +2756,25 @@ def run_branch_verify(
                     "persisted": False,
                 }
 
-    # Refresh exact branch patch hash before verifying so verify_patch_sha256 binds strictly to tested bytes
+    # Refresh exact branch patch hash & changed files before verifying so verify_patch_sha256 binds strictly to tested bytes
     verified_patch_sha = ""
-    if persist_verify:
-        if isolation in ("cow", "git_worktree") and jail_root and os.path.isdir(jail_root):
-            try:
-                diff_now = capture_branch_diff(branch_id)
-                verified_patch_sha = hashlib.sha256(
-                    (diff_now.get("patch_diff") or "").encode("utf-8", errors="replace")
-                ).hexdigest()
-                row = get_branch(branch_id) or row
-            except Exception:
-                verified_patch_sha = hashlib.sha256(
-                    (row.get("patch_diff") or "").encode("utf-8", errors="replace")
-                ).hexdigest()
-        else:
+    changed_files_now: list[str] = []
+    if isolation in ("cow", "git_worktree") and jail_root and os.path.isdir(jail_root):
+        try:
+            diff_now = capture_branch_diff(branch_id)
+            changed_files_now = list(diff_now.get("changed_files") or [])
+            verified_patch_sha = hashlib.sha256(
+                (diff_now.get("patch_diff") or "").encode("utf-8", errors="replace")
+            ).hexdigest()
+            row = get_branch(branch_id) or row
+        except Exception:
             verified_patch_sha = hashlib.sha256(
                 (row.get("patch_diff") or "").encode("utf-8", errors="replace")
             ).hexdigest()
+    else:
+        verified_patch_sha = hashlib.sha256(
+            (row.get("patch_diff") or "").encode("utf-8", errors="replace")
+        ).hexdigest()
     staged_map = _load_staged_map(row["staged_files_json"])
 
     if isolation == "git_worktree" and jail_root and os.path.isdir(jail_root):
@@ -1980,12 +2820,13 @@ def run_branch_verify(
             }
     if allow_repo_root_placeholder:
         expanded_cmd = expanded_cmd.replace("{repo_root}", repo_root)
-        run_env = os.environ.copy()
+        run_env = {k: os.environ[k] for k in _SAFE_VERIFY_ENV_KEYS if k in os.environ}
         run_env["ACE_REPO_ROOT"] = repo_root
     else:
         run_env = {k: os.environ[k] for k in _SAFE_VERIFY_ENV_KEYS if k in os.environ}
-        run_env["PYTHONUTF8"] = "1"
-        run_env["PYTHONIOENCODING"] = "utf-8"
+    run_env["PYTHONUTF8"] = "1"
+    run_env["PYTHONIOENCODING"] = "utf-8"
+    run_env["NoDefaultCurrentDirectoryInExePath"] = "1"
     run_env["ACE_BRANCH_ID"] = branch_id
     run_env["ACE_JAIL_ROOT"] = jail_root or ""
     run_env["ACE_VERIFY_CWD"] = run_cwd
@@ -1995,7 +2836,13 @@ def run_branch_verify(
     if not allow_repo_root_placeholder:
         assert parsed_isolated_argv is not None
         resolved_exe, why_exe = _resolve_isolated_executable(
-            parsed_isolated_argv[0], run_cwd, run_env, jail_root=jail_root or ""
+            parsed_isolated_argv[0],
+            run_cwd,
+            run_env,
+            jail_root=jail_root or "",
+            repo_root=repo_root,
+            staged_map=staged_map,
+            changed_files=changed_files_now,
         )
         if not resolved_exe:
             return {
@@ -2097,6 +2944,107 @@ def run_branch_verify(
     }
 
 
+def verify_and_maybe_merge(
+    branch_id: str,
+    verify_cmd: str = "",
+    auto_merge: bool = False,
+    *,
+    timeout: float = 120.0,
+    force: bool = False,
+    dry_run: bool = False,
+    cleanup_workspace: bool = True,
+) -> dict[str, Any]:
+    """Frozen Section 4.6 one-shot CoW/worktree lifecycle: capture diff -> fail-closed verify -> optional atomic merge.
+
+    Collapses multi-turn `diff` -> `verify` -> `merge` into a single turn with zero `.pyc` drift
+    and full Gate-1..6 rollback integrity.
+    """
+    t0 = time.perf_counter()
+    row = get_branch(branch_id)
+    if not row:
+        return {
+            "ok": False,
+            "branch_id": branch_id,
+            "verified": False,
+            "merged": False,
+            "verify_rc": None,
+            "error": f"branch not found: {branch_id}",
+        }
+
+    eff_cmd = str(verify_cmd or "").strip() or str(row.get("verify_cmd") or "").strip()
+    ver_res: dict[str, Any] = {
+        "branch_id": branch_id,
+        "skipped": not bool(eff_cmd),
+        "verify_cmd": eff_cmd,
+        "verify_rc": 0,
+        "verify_output": "",
+        "duration_ms": 0.0,
+    }
+    if eff_cmd:
+        ver_res = run_branch_verify(
+            branch_id,
+            verify_cmd=eff_cmd,
+            timeout=float(timeout),
+            persist_verify=True,
+            allow_repo_root_placeholder=False,
+        )
+        if int(ver_res.get("verify_rc", -1)) != 0:
+            return {
+                "ok": False,
+                "branch_id": branch_id,
+                "verified": False,
+                "merged": False,
+                "verify_cmd": eff_cmd,
+                "verify_rc": ver_res.get("verify_rc"),
+                "verify_output": str(ver_res.get("verify_output") or "")[-2000:],
+                "verify_duration_ms": ver_res.get("duration_ms", 0.0),
+                "merge_result": None,
+                "error": f"verify_cmd failed with rc={ver_res.get('verify_rc')}; merge not attempted",
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            }
+    else:
+        capture_branch_diff(branch_id)
+
+    if not auto_merge:
+        return {
+            "ok": True,
+            "branch_id": branch_id,
+            "verified": True,
+            "merged": False,
+            "skipped": bool(ver_res.get("skipped")),
+            "verify_cmd": eff_cmd,
+            "verify_rc": ver_res.get("verify_rc", 0),
+            "verify_output": str(ver_res.get("verify_output") or "")[-2000:],
+            "verify_duration_ms": ver_res.get("duration_ms", 0.0),
+            "merge_result": None,
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        }
+
+    merge_res = merge_branch(
+        branch_id,
+        force=force,
+        dry_run=dry_run,
+        cleanup_workspace=cleanup_workspace,
+        timeout=float(timeout),
+    )
+    return {
+        "ok": bool(merge_res.get("ok")),
+        "branch_id": branch_id,
+        "verified": True,
+        "merged": bool(merge_res.get("ok")) and not dry_run,
+        "dry_run": bool(dry_run),
+        "verify_cmd": eff_cmd,
+        "verify_rc": merge_res.get("verify_rc", ver_res.get("verify_rc", 0)),
+        "verify_output": str(ver_res.get("verify_output") or "")[-1500:],
+        "verify_duration_ms": ver_res.get("duration_ms", 0.0),
+        "merged_files": merge_res.get("merged_files", []),
+        "diff_stat": merge_res.get("diff_stat", ""),
+        "merge_result": merge_res,
+        "error": merge_res.get("error", "") if not merge_res.get("ok") else "",
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+    }
+
+
 def update_branch_audit(
     branch_id: str,
     status: str | None = None,
@@ -2143,16 +3091,14 @@ def merge_branch(
     force: bool = False,
     dry_run: bool = False,
     cleanup_workspace: bool = True,
+    *,
+    verify_cmd: str = "",
+    timeout: float = 180.0,
 ) -> dict[str, Any]:
     """Run the 6-Gate Deterministic 0-Token Merge Gate on `branch_id`.
 
-    Gates:
-      1. 3-way conflict & drift check (`git merge-tree --write-tree` or `git merge-file -p`)
-      2. Patch sanity (non-empty, strictly inside `repo_root`, no `..`, secret-pattern scan)
-      3. Verification (`verify_cmd` must pass `rc == 0`)
-      4. Atomic apply + `revert_diff` & per-file backup persistence (`status='merged'`)
-      5. Mandatory post-merge `ace_state.db:file_mutations` sync (`time.time_ns()`)
-      6. Worktree/stage cleanup (preserving `revert/` backup + full SQLite audit row)
+    When `verify_cmd` is non-empty, executes fail-closed `run_branch_verify` first
+    and executes Gate-4 atomic merge ONLY on pass (`verify_rc == 0`).
     """
     t0 = time.perf_counter()
     row = get_branch(branch_id)
@@ -2194,6 +3140,13 @@ def merge_branch(
         }
 
     for rel in changed_files:
+        if has_unsafe_win_name_or_ads(rel):
+            return {
+                "ok": False,
+                "gate": 2,
+                "branch_id": branch_id,
+                "error": f"SEC-1 path-jail violation: unsafe Windows name or ADS '{rel}'",
+            }
         target_abs = os.path.abspath(os.path.join(repo_root, rel.replace("/", os.sep)))
         validated = _safe_relpath_posix(target_abs, repo_root)
         if validated != rel:
@@ -2360,20 +3313,31 @@ def merge_branch(
         }
 
     # ---------- GATE 3: Verification (`verify_cmd`, bound to exact current patch hash + drift check) ----------
-    verify_cmd = (row["verify_cmd"] or "").strip()
+    explicit_verify = str(verify_cmd or "").strip()
+    eff_verify_cmd = explicit_verify or (row["verify_cmd"] or "").strip()
     verify_rc = row["verify_rc"]
     verified_sha = str(row.get("verify_patch_sha256") or "")
     cur_patch_sha = hashlib.sha256((diff_info.get("patch_diff") or "").encode("utf-8", errors="replace")).hexdigest()
     need_verify = bool(
-        verify_cmd
+        eff_verify_cmd
         and not force
-        and (verify_rc != 0 or not verified_sha or verified_sha != cur_patch_sha or did_3way_drift)
+        and (
+            bool(explicit_verify and explicit_verify != (row["verify_cmd"] or "").strip())
+            or verify_rc != 0
+            or not verified_sha
+            or verified_sha != cur_patch_sha
+            or did_3way_drift
+        )
     )
     verify_res: dict[str, Any] | None = None
     if need_verify:
         verify_res = run_branch_verify(
             branch_id,
+            verify_cmd=eff_verify_cmd,
+            timeout=float(timeout),
             planned_ops=planned_ops if (did_3way_drift and isolation == "cow") else None,
+            persist_verify=True,
+            allow_repo_root_placeholder=False,
         )
         verify_rc = verify_res["verify_rc"]
         if verify_rc != 0:
@@ -2381,11 +3345,13 @@ def merge_branch(
                 "ok": False,
                 "gate": 3,
                 "branch_id": branch_id,
-                "verify_cmd": verify_cmd,
+                "verify_cmd": eff_verify_cmd,
                 "verify_rc": verify_rc,
                 "verify_output": verify_res["verify_output"][-2000:],
                 "error": f"verify_cmd failed with rc={verify_rc}; merge blocked",
             }
+        row = get_branch(branch_id) or row
+        verified_sha = str(row.get("verify_patch_sha256") or "")
 
     if dry_run:
         return {
@@ -2400,7 +3366,34 @@ def merge_branch(
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
 
-    # ---------- GATE 4: Atomic Apply + Exact `revert_diff` & Backup ----------
+    # ---------- GATE 4: SEC-1 TOCTOU Re-Verify + Atomic Apply + Exact `revert_diff` & Backup ----------
+    # Re-verify verify_patch_sha256 against ACTUAL staged/worktree bytes right before Gate 4 apply (SEC-1 TOCTOU!)
+    if eff_verify_cmd and not force and verified_sha:
+        recheck_diff = capture_branch_diff(branch_id)
+        recheck_sha = hashlib.sha256(
+            (recheck_diff.get("patch_diff") or "").encode("utf-8", errors="replace")
+        ).hexdigest()
+        if recheck_sha != verified_sha:
+            return {
+                "ok": False,
+                "gate": 4,
+                "branch_id": branch_id,
+                "error": "SEC-1 TOCTOU violation: staged branch bytes mutated after verify_cmd passed; merge aborted",
+            }
+
+    # Re-verify EVERY target path has zero reparse/junction/symlink & valid relpath right before backup/apply
+    for rel in sorted(planned_ops.keys()):
+        prim_abs = os.path.abspath(os.path.join(repo_root, rel.replace("/", os.sep)))
+        try:
+            _assert_no_reparse_path_under(prim_abs, repo_root)
+        except PermissionError as exc:
+            return {
+                "ok": False,
+                "gate": 4,
+                "branch_id": branch_id,
+                "error": f"SEC-1 Gate-4 TOCTOU reparse/path violation on '{rel}': {exc}",
+            }
+
     revert_dir = ACE_BRANCHES_DIR / branch_id / "revert"
     _rmtree_force(revert_dir)
     revert_dir.mkdir(parents=True, exist_ok=True)
@@ -2410,6 +3403,7 @@ def merge_branch(
 
     for rel, (op_kind, new_bytes) in sorted(planned_ops.items()):
         prim_abs = os.path.abspath(os.path.join(repo_root, rel.replace("/", os.sep)))
+        _assert_no_reparse_path_under(prim_abs, repo_root)
         pre_exists = os.path.isfile(prim_abs)
         pre_bytes = Path(prim_abs).read_bytes() if pre_exists else None
         backup_abs = ""
@@ -2442,11 +3436,15 @@ def merge_branch(
     try:
         for rel, (op_kind, new_bytes) in sorted(planned_ops.items()):
             prim_abs = os.path.abspath(os.path.join(repo_root, rel.replace("/", os.sep)))
+            # Immediate pre-write / pre-unlink SEC-1 reparse & path-jail check
+            _assert_no_reparse_path_under(prim_abs, repo_root)
             if op_kind == "write":
                 assert new_bytes is not None
-                _atomic_write_bytes(prim_abs, new_bytes)
+                _atomic_write_bytes(prim_abs, new_bytes, jail_root=repo_root)
             elif op_kind == "delete":
-                if os.path.exists(prim_abs):
+                if os.path.lexists(prim_abs):
+                    if is_reparse_or_link(prim_abs):
+                        raise PermissionError(f"SEC-1 refusing to unlink reparse/symlink target: {prim_abs}")
                     os.unlink(prim_abs)
             applied_rels.append(rel)
             mutated_abs_paths.append(prim_abs)
@@ -2456,9 +3454,10 @@ def merge_branch(
             finfo = revert_manifest["files"][done_rel]
             p_abs = finfo["primary_abs"]
             try:
+                _assert_no_reparse_path_under(p_abs, repo_root)
                 if finfo["pre_existed"] and finfo["backup_abs"] and os.path.isfile(finfo["backup_abs"]):
-                    _atomic_write_bytes(p_abs, Path(finfo["backup_abs"]).read_bytes())
-                elif not finfo["pre_existed"] and os.path.exists(p_abs):
+                    _atomic_write_bytes(p_abs, Path(finfo["backup_abs"]).read_bytes(), jail_root=repo_root)
+                elif not finfo["pre_existed"] and os.path.exists(p_abs) and not is_reparse_or_link(p_abs):
                     os.unlink(p_abs)
             except Exception:
                 pass
@@ -2583,6 +3582,7 @@ def revert_branch(branch_id: str, force: bool = False) -> dict[str, Any]:
             if _is_ignored_bytecode_path(rel):
                 continue
             p_abs = finfo["primary_abs"]
+            _assert_no_reparse_path_under(p_abs, repo_root)
             if finfo.get("pre_existed"):
                 bk = finfo.get("backup_abs") or ""
                 if not bk or not os.path.isfile(bk):
@@ -2591,9 +3591,11 @@ def revert_branch(branch_id: str, force: bool = False) -> dict[str, Any]:
                         "branch_id": branch_id,
                         "error": f"backup blob missing for {rel}; fallback to git apply revert_diff",
                     }
-                _atomic_write_bytes(p_abs, Path(bk).read_bytes())
+                _atomic_write_bytes(p_abs, Path(bk).read_bytes(), jail_root=repo_root)
             else:
-                if os.path.exists(p_abs):
+                if os.path.lexists(p_abs):
+                    if is_reparse_or_link(p_abs):
+                        raise PermissionError(f"SEC-1 refusing to unlink reparse/symlink target during revert: {p_abs}")
                     os.unlink(p_abs)
             reverted_files.append(rel)
             mutated_abs.append(p_abs)
@@ -2691,7 +3693,7 @@ def check_breakeven(
 
     c_cold = 17_000  # Empirically measured median run_workflow turn-1 cold-start
     s_ret = 1_200    # Compact branch return summary tokens
-    out_tok = 1_500  # Typical Neon XHigh output+think tokens per turn
+    out_tok = 1_500  # Typical full-model output+think tokens per turn
     nat_growth = 2_000
 
     def _turn_cost(ctx: float, new_in: float, out_t: float) -> tuple[float, float]:
@@ -2990,11 +3992,25 @@ def handle_branch_tool(args: dict[str, Any], meta: dict[str, Any] | None = None)
         if action == "verify":
             if not bid:
                 return "ERROR: 'branch_id' is required for action='verify'."
-            v_cmd = args.get("verify_cmd")
+            v_cmd = str(args.get("verify_cmd") or "").strip()
+            auto_m = bool(args.get("auto_merge", False))
+            if auto_m:
+                res = verify_and_maybe_merge(
+                    bid,
+                    verify_cmd=v_cmd,
+                    auto_merge=True,
+                    timeout=float(args.get("timeout") or 120.0),
+                    force=bool(args.get("force", False)),
+                    dry_run=bool(args.get("dry_run", False)),
+                )
+                if not res.get("ok"):
+                    return _clamp_text("ERROR: " + json.dumps(res, ensure_ascii=False))
+                return _clamp_text(json.dumps(res, ensure_ascii=False, indent=2))
             res = run_branch_verify(
                 bid,
-                verify_cmd=str(v_cmd) if v_cmd is not None else None,
+                verify_cmd=v_cmd if args.get("verify_cmd") is not None else None,
                 timeout=float(args.get("timeout") or 180.0),
+                allow_repo_root_placeholder=False,
             )
             return _clamp_text(json.dumps(res, ensure_ascii=False, indent=2))
 
@@ -3005,6 +4021,8 @@ def handle_branch_tool(args: dict[str, Any], meta: dict[str, Any] | None = None)
                 bid,
                 force=bool(args.get("force", False)),
                 dry_run=bool(args.get("dry_run", False)),
+                verify_cmd=str(args.get("verify_cmd") or "").strip(),
+                timeout=float(args.get("timeout") or 180.0),
             )
             if not res.get("ok"):
                 return _clamp_text("ERROR: " + json.dumps(res, ensure_ascii=False))
@@ -3045,7 +4063,7 @@ def handle_branch_tool(args: dict[str, Any], meta: dict[str, Any] | None = None)
 # -------------------- CLI Entrypoint --------------------
 
 def _cli_main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="ace_branch.py", description="ACE v6.0 Branch-and-Merge Isolation Engine")
+    parser = argparse.ArgumentParser(prog="ace_branch.py", description="AntiLimity v0.1.1 ACE Branch-and-Merge Isolation Engine")
     sub = parser.add_subparsers(dest="action", required=True)
 
     p_list = sub.add_parser("list", help="List/search branches")
@@ -3076,10 +4094,12 @@ def _cli_main(argv: list[str] | None = None) -> int:
     p_ver = sub.add_parser("verify", help="Run branch verify_cmd")
     p_ver.add_argument("branch_id")
     p_ver.add_argument("--verify-cmd", default=None)
+    p_ver.add_argument("--auto-merge", action="store_true")
     p_ver.add_argument("--timeout", type=float, default=180.0)
 
     p_mrg = sub.add_parser("merge", help="Run 6-gate merge on branch")
     p_mrg.add_argument("branch_id")
+    p_mrg.add_argument("--verify-cmd", default="")
     p_mrg.add_argument("--force", action="store_true")
     p_mrg.add_argument("--dry-run", action="store_true")
 
@@ -3117,9 +4137,9 @@ def _cli_main(argv: list[str] | None = None) -> int:
     elif ns.action == "stage":
         call_args.update({"branch_id": ns.branch_id, "paths": ns.paths})
     elif ns.action == "verify":
-        call_args.update({"branch_id": ns.branch_id, "verify_cmd": ns.verify_cmd, "timeout": ns.timeout})
+        call_args.update({"branch_id": ns.branch_id, "verify_cmd": ns.verify_cmd, "auto_merge": ns.auto_merge, "timeout": ns.timeout})
     elif ns.action == "merge":
-        call_args.update({"branch_id": ns.branch_id, "force": ns.force, "dry_run": ns.dry_run})
+        call_args.update({"branch_id": ns.branch_id, "verify_cmd": ns.verify_cmd, "force": ns.force, "dry_run": ns.dry_run})
     elif ns.action == "revert":
         call_args.update({"branch_id": ns.branch_id, "force": ns.force})
     elif ns.action == "abandon":

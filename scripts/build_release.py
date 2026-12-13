@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-AntiLimity v0.1.0 — Reproducible Windows Release Packager.
+AntiLimity v0.1.1 — Reproducible Windows Release Packager.
 
 Builds:
   - dist/AntiLimity-v<VERSION>-win64.zip
@@ -13,8 +13,10 @@ Resolves quota_guard_fast.exe & vendor_py312/ from:
 If quota_guard_fast.exe is not found in any prebuilt directory, compiles it directly from
 payload/scripts/src/quota_guard_fast.cpp via payload/scripts/src/build_fast.bat.
 
-Always strips __pycache__/, *.pyc, *.pyo, pyvenv.cfg, and *.db* from the archive, and
-immediately validates the built ZIP using scripts/check_repo_hygiene.py --check-zip.
+Generates a deterministic sorted `vendor_py312/MANIFEST.sha256` inside the release bundle
+(and updates `<repo>/build/prebuilt/vendor_py312/MANIFEST.sha256` when packaging from build/),
+strips __pycache__/, *.pyc, *.pyo, pyvenv.cfg, and *.db* from the archive, and immediately
+validates the built ZIP using scripts/check_repo_hygiene.py --check-zip.
 """
 from __future__ import annotations
 
@@ -58,9 +60,15 @@ ROOT_AUDIT_BAT = (
     "exit /b %ERRORLEVEL%\r\n"
 )
 
+ROOT_DOCTOR_BAT = (
+    "@echo off\r\n"
+    "call \"%~dp0installer\\doctor.bat\" %*\r\n"
+    "exit /b %ERRORLEVEL%\r\n"
+)
+
 SKIP_VENDOR_DIRS = {"__pycache__"}
 SKIP_VENDOR_EXTS = {".pyc", ".pyo", ".pdb", ".tmp"}
-SKIP_VENDOR_FILES = {"pyvenv.cfg"}
+SKIP_VENDOR_FILES = {"pyvenv.cfg", "MANIFEST.sha256"}
 
 
 def resolve_prebuilt_exe(repo: Path, prebuilt_dirs: list[Path], tmp_dir: Path) -> Path:
@@ -135,7 +143,8 @@ def build_release(repo: Path, prebuilt_dir: str, output_dir: Path, run_hygiene: 
             add_bytes_to_zip(zf, ROOT_INSTALL_BAT.format(ver=ver).encode("utf-8"), f"{archive_stem}/install.bat")
             add_bytes_to_zip(zf, ROOT_UNINSTALL_BAT.format(ver=ver).encode("utf-8"), f"{archive_stem}/uninstall.bat")
             add_bytes_to_zip(zf, ROOT_AUDIT_BAT.encode("utf-8"), f"{archive_stem}/check_quota_audit.bat")
-            file_count += 3
+            add_bytes_to_zip(zf, ROOT_DOCTOR_BAT.encode("utf-8"), f"{archive_stem}/doctor.bat")
+            file_count += 4
 
             # 2. Root docs & legal metadata (include README/CHANGELOG if present)
             for doc in ("VERSION", "LICENSE", "THIRD_PARTY_NOTICES.md", "README.md", "README.ru.md", "CHANGELOG.md"):
@@ -170,8 +179,9 @@ def build_release(repo: Path, prebuilt_dir: str, output_dir: Path, run_hygiene: 
             add_file_to_zip(zf, exe_path, f"{archive_stem}/payload/scripts/quota_guard_fast.exe")
             file_count += 1
 
-            # 6. Clean offline vendor_py312/ (zero __pycache__, *.pyc, pyvenv.cfg)
+            # 6. Clean offline vendor_py312/ (zero __pycache__, *.pyc, pyvenv.cfg) + deterministic MANIFEST.sha256
             vendor_count = 0
+            manifest_entries: list[tuple[str, str]] = []
             for dirpath, dirnames, filenames in os.walk(vendor_dir):
                 dirnames[:] = sorted(d for d in dirnames if d not in SKIP_VENDOR_DIRS)
                 for fn in sorted(filenames):
@@ -179,9 +189,26 @@ def build_release(repo: Path, prebuilt_dir: str, output_dir: Path, run_hygiene: 
                         continue
                     fp = Path(dirpath) / fn
                     rel_v = fp.relative_to(vendor_dir).as_posix()
-                    add_file_to_zip(zf, fp, f"{archive_stem}/payload/scripts/vendor_py312/{rel_v}")
+                    raw_v = fp.read_bytes()
+                    digest = hashlib.sha256(raw_v).hexdigest()
+                    manifest_entries.append((rel_v, digest))
+                    add_bytes_to_zip(zf, raw_v, f"{archive_stem}/payload/scripts/vendor_py312/{rel_v}")
                     vendor_count += 1
                     file_count += 1
+
+            manifest_entries.sort(key=lambda pair: pair[0])
+            manifest_bytes = "".join(f"{dg}  {rp}\n" for rp, dg in manifest_entries).encode("utf-8")
+            add_bytes_to_zip(zf, manifest_bytes, f"{archive_stem}/payload/scripts/vendor_py312/MANIFEST.sha256")
+            file_count += 1
+
+            # Also persist deterministic MANIFEST.sha256 into <repo>/build/prebuilt/vendor_py312/ when local
+            try:
+                build_dir = (repo / "build").resolve()
+                vendor_resolved = vendor_dir.resolve()
+                if build_dir in vendor_resolved.parents:
+                    (vendor_resolved / "MANIFEST.sha256").write_bytes(manifest_bytes)
+            except OSError:
+                pass
 
     sha256 = hashlib.sha256(zip_path.read_bytes()).hexdigest()
     sums_path.write_bytes(f"{sha256}  {zip_path.name}\n".encode("utf-8"))

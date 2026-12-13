@@ -1,4 +1,4 @@
-"""ACE v6.0 Branch-and-Merge Native Saved Library Workflow (`workflows/ace_branch`).
+"""AntiLimity v0.1.1 (ACE) Branch-and-Merge Native Saved Library Workflow (`workflows/ace_branch`).
 
 Works identically in BOTH modes:
   1. Native Antigravity Library Workflow (`import ace_branch` via `_LibraryFinder`
@@ -6,17 +6,17 @@ Works identically in BOTH modes:
      automatically injected into module globals).
   2. Dual-mode fallback from `scripts/ace_branch_runner.py` via `bind(globals())`.
 
-Mandatory Invariants Enforced (Critic A & Critic B):
+Mandatory Invariants Enforced:
   - Places `[ACE_BRANCH_JAIL:<branch_id>]` at BYTE 0 (line 1) of BOTH
     `standing_instructions` AND `turn1_prompt` on every branch agent.
   - Uses FIXED cumulative `with_budget` (1,500,000 for investigate/implement;
     4,000,000 for compete) and ALWAYS constructs agents via `scope.agent(...)`.
-  - NEVER hardcodes unregistered `v6_specialist` or MCP-less `research`:
+  - NEVER hardcodes unregistered or MCP-less agent types:
     reads `type_name = str(opts.get("type_name") or "self")`.
   - Deterministically captures `patch_diff` + `verify_rc` inside `try ... finally`
     even if a child hits `TimeoutError` or `BudgetExceeded`.
   - Injects compact Tier-0 `world_brief` (<= 1,500 tok) ONLY when repo has
-    >= 10 code files and `include_map=True`.
+    >= 10 code files and `include_map=True`, reusing validated `repo_world_snapshots`.
 """
 
 from __future__ import annotations
@@ -225,22 +225,28 @@ def _try_load_graph_module() -> Any:
 
 def _is_link_or_junction(path: str) -> bool:
     try:
-        if os.path.islink(path):
-            return True
-        isj = getattr(os.path, "isjunction", None)
-        if callable(isj) and isj(path):
-            return True
-    except OSError:
-        pass
-    return False
+        engine = _load_engine()
+        return bool(engine.is_reparse_or_link(path))
+    except Exception:
+        return True
+
+
+def _should_skip_dir_wf(dir_name: str, rel_parts_lower: tuple[str, ...]) -> bool:
+    try:
+        engine = _load_engine()
+        return bool(engine.should_skip_dir(dir_name, rel_parts_lower))
+    except Exception:
+        return dir_name.lower() in SKIP_DIRS
 
 
 def _count_code_files_capped(repo_root: str, stop_at: int = WORLD_BRIEF_MIN_CODE_FILES) -> int:
     count = 0
     for cur_root, dirs, files in os.walk(repo_root, topdown=True, followlinks=False):
+        rel_dp = os.path.relpath(cur_root, repo_root)
+        dp_parts_low = () if rel_dp in (".", "") else tuple(p.lower() for p in rel_dp.replace("\\", "/").split("/"))
         dirs[:] = [
             d for d in dirs
-            if d not in SKIP_DIRS and not _is_link_or_junction(os.path.join(cur_root, d))
+            if not _should_skip_dir_wf(d, dp_parts_low) and not _is_link_or_junction(os.path.join(cur_root, d))
         ]
         for fn in files:
             ext = os.path.splitext(fn)[1].lower()
@@ -260,7 +266,28 @@ def build_world_brief(repo_root: str, query: str = "", max_tokens: int = 1500) -
 
     char_cap = min(WORLD_BRIEF_MAX_CHARS, max(800, int(max_tokens) * 4))
 
-    # Prefer Pillar A `ace_graph.py` Layer-1 map when available
+    # Fast-path: check validated cached repo_world_snapshots in ace_state.db first (<15 ms)
+    engine = _load_engine()
+    repo_id, _ = engine.ace_repo_id(repo_root)
+    try:
+        cur_head = engine.ace_common.read_git_head_fast(repo_root)
+        cur_fp, _ = engine.ace_common.compute_repo_fingerprint(repo_root)
+        con_ws = engine.open_sqlite_wal(engine._resolve_state_db(), init_wal=False, timeout=3.0)
+        try:
+            row_ws = con_ws.execute(
+                "SELECT git_head, repo_fp, summary_md FROM repo_world_snapshots WHERE repo_id=?",
+                (repo_id,),
+            ).fetchone()
+            if row_ws and str(row_ws[2] or "").strip():
+                snap_head, snap_fp, snap_md = str(row_ws[0] or ""), str(row_ws[1] or ""), str(row_ws[2] or "")
+                if snap_fp == cur_fp and (not cur_head or not snap_head or snap_head == cur_head):
+                    return snap_md[:char_cap]
+        finally:
+            con_ws.close()
+    except Exception:
+        pass
+
+    # Prefer `ace_graph.py` Layer-1 map when available
     gmod = _try_load_graph_module()
     if gmod is not None and hasattr(gmod, "handle_graph_tool"):
         try:
@@ -274,14 +301,12 @@ def build_world_brief(repo_root: str, query: str = "", max_tokens: int = 1500) -
             pass
 
     # Fallback zero-dependency Tier-0 brief (manifests + top dirs + repo_knowledge + recent branches)
-    engine = _load_engine()
-    repo_id, _ = engine.ace_repo_id(repo_root)
     has_head, head_sha = engine._git_has_head(repo_root)
     top_dirs: list[str] = []
     manifests: list[str] = []
     try:
         for entry in sorted(os.scandir(repo_root), key=lambda e: e.name.lower()):
-            if entry.name in SKIP_DIRS or _is_link_or_junction(entry.path):
+            if _should_skip_dir_wf(entry.name, ()) or _is_link_or_junction(entry.path):
                 continue
             if entry.is_dir(follow_symlinks=False):
                 top_dirs.append(entry.name + "/")
@@ -299,7 +324,7 @@ def build_world_brief(repo_root: str, query: str = "", max_tokens: int = 1500) -
 
     # Pull top fresh Layer-2 repo_knowledge entries if table exists
     try:
-        con = engine.open_sqlite_wal(engine.ACE_STATE_DB, init_wal=False, timeout=5.0)
+        con = engine.open_sqlite_wal(engine._resolve_state_db(), init_wal=False, timeout=5.0)
         try:
             rk_rows = con.execute(
                 "SELECT kind, key, value FROM repo_knowledge WHERE repo_id=? "
@@ -347,7 +372,7 @@ def _build_investigate_prompts(
     tag = _make_jail_tag(branch_id)
     standing = (
         f"{tag}\n"
-        f"You are an isolated READ-ONLY investigation branch ({branch_id}) for ACE v6.0.\n"
+        f"You are an isolated READ-ONLY investigation branch ({branch_id}) for AntiLimity v0.1.1 (ACE).\n"
         f"RULES:\n"
         f"1. Primary repo (READ-ONLY): {repo_root}\n"
         f"2. NEVER edit, write, or delete any file. Any write attempt is blocked by Path-Jail.\n"
@@ -397,7 +422,7 @@ def _build_implement_prompts(
 
     standing = (
         f"{tag}\n"
-        f"You are an isolated implementation branch ({branch_id}) managed by ACE v6.0.\n"
+        f"You are an isolated implementation branch ({branch_id}) managed by AntiLimity v0.1.1 (ACE).\n"
         f"MANDATORY RULES:\n"
         f"1. Primary repo (DO NOT MODIFY DIRECTLY): {repo_root}\n"
         f"{iso_rule}\n"
@@ -433,7 +458,7 @@ def _build_critic_prompts(
     tag = _make_jail_tag(judge_branch_id)
     standing = (
         f"{tag}\n"
-        f"You are an adversarial Neon XHigh Critic Judge ({judge_branch_id}) selecting the best verified candidate branch.\n"
+        f"You are an adversarial Critic Judge ({judge_branch_id}) selecting the best verified candidate branch.\n"
         f"RULES:\n"
         f"1. Strictly READ-ONLY: NEVER modify any file in `{repo_root}`.\n"
         f"2. Judge strictly on correctness, safety, minimal blast radius, verification pass (`verify_rc == 0`), and maintainability.\n"
@@ -465,7 +490,7 @@ def _build_critic_prompts(
 # -------------------- Core Orchestration Modes --------------------
 
 def _resolve_type_name(opts: dict[str, Any]) -> str:
-    # NEVER hardcode unregistered 'v6_specialist' or MCP-less 'research'!
+    # NEVER hardcode unregistered or MCP-less agent types!
     tn = str(opts.get("type_name") or "self").strip()
     return tn if tn else "self"
 
@@ -823,7 +848,7 @@ async def branch_implement(
     merge_res: dict[str, Any] | None = None
     if auto_merge and res["changed_files"] and res["verify_rc"] in (None, 0):
         _phase("merge")
-        merge_res = engine.merge_branch(res["branch_id"])
+        merge_res = engine.merge_branch(res["branch_id"], verify_cmd=verify_cmd)
 
     return {
         "mode": "implement",
@@ -850,7 +875,7 @@ async def branch_compete(
     verify_cmd: str = "",
     **opts: Any,
 ) -> dict[str, Any]:
-    """Run 2-3 competing isolated branches -> deterministic verify_cmd -> Neon Critic judge."""
+    """Run 2-3 competing isolated branches -> deterministic verify_cmd -> adversarial Critic Judge."""
     engine = _load_engine()
     if not repo_root:
         repo_root, parent_cid = _resolve_root_and_cid(opts)
@@ -917,7 +942,7 @@ async def branch_compete(
             _phase("compete_judge")
             judge_br = engine.create_branch(
                 repo_root=repo_root,
-                goal=f"Neon Critic Judge for: {goal}",
+                goal=f"Critic Judge for: {goal}",
                 mode="investigate",
                 root_cid=parent_cid,
                 parent_cid=parent_cid,
@@ -926,7 +951,7 @@ async def branch_compete(
             j_standing, j_turn1 = _build_critic_prompts(j_bid, judge_br["repo_root"], goal, pool)
             judge_worker = None
             try:
-                # Critic Judge ALWAYS inherits full Neon XHigh (model=None)!
+                # Critic Judge ALWAYS inherits full primary model (model=None)!
                 judge_worker = scope.agent(
                     prompt=j_standing,
                     role="critic_judge",
@@ -1010,7 +1035,7 @@ async def branch_compete(
     merge_res: dict[str, Any] | None = None
     if auto_merge and winner_obj and winner_obj["verify_rc"] in (None, 0):
         _phase("merge")
-        merge_res = engine.merge_branch(winner_id)
+        merge_res = engine.merge_branch(winner_id, verify_cmd=verify_cmd)
 
     compact_cands = [
         {

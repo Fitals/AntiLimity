@@ -1,15 +1,16 @@
-"""Hardened Lexer-Aware Multi-Line Outliner & Symbol Extractor for ACE v5.0.
+"""Hardened Lexer-Aware Multi-Line Outliner & Symbol Extractor for AntiLimity v0.1.1 (ACE).
 
-Zero external dependencies (Python 3.12 stdlib only).
-Handles all 7 GATE-2 verified language traps:
+Zero external dependencies (Python 3.10-3.14 stdlib only).
+Handles 15+ languages with full structural parity and all 7 language traps:
   1. Rust lifetimes ('a, 'static, '_) vs char literals ('x', '\\'', '\\u{...}') & nested /* /* */ */
   2. C++14+ numeric digit separators (1'000'000, 0xDEAD'BEEF) lexed BEFORE char literals
   3. C++20 ctor member brace-init (Foo() : a{1}, b{2} { ... }) & expression brace-init
   4. C++ raw strings ([u8|u|U|L]?R"d(...)d"), Rust raw strings (r#"..."#), multiline #define\\
   5. JS/TS regex literals (/foo}/g) and nested template literals (`${ {a: `b ${1}`} }`)
-  6. Java annotations with brace arrays (@Anno(arr={"a"})), records, qualified return types
-  7. GLSL layout(...) uniform/buffer/in/out blocks
+  6. Java/Kotlin annotations with brace arrays (@Anno(arr={"a"})), records, qualified return types
+  7. GLSL layout(...) uniform/buffer/in/out blocks & WGSL fn/struct blocks
   + Python ast.parse with decorator start_line inclusion (min(lineno, decorators))
+  + Go type struct/interface & receiver methods, Lua block-depth tracking, C/C++ header prototypes
   + Explicit brace_balanced diagnostic so callers are never misled on #ifdef-split files.
 """
 
@@ -21,6 +22,8 @@ import os
 import re
 from dataclasses import dataclass
 from typing import Optional
+
+ACE_OUTLINER_VERSION = "0.1.1"
 
 BRACE_LANG_EXTS: dict[str, str] = {
     ".c": "c",
@@ -34,13 +37,16 @@ BRACE_LANG_EXTS: dict[str, str] = {
     ".inl": "cpp",
     ".cs": "csharp",
     ".java": "java",
-    ".kt": "java",
+    ".kt": "kotlin",
+    ".kts": "kotlin",
     ".rs": "rust",
     ".js": "js",
     ".mjs": "js",
     ".cjs": "js",
     ".jsx": "js",
     ".ts": "ts",
+    ".mts": "ts",
+    ".cts": "ts",
     ".tsx": "ts",
     ".go": "go",
     ".glsl": "glsl",
@@ -58,8 +64,10 @@ BRACE_LANG_EXTS: dict[str, str] = {
     ".rahit": "glsl",
     ".hlsl": "glsl",
     ".fx": "glsl",
-    ".wgsl": "glsl",
+    ".wgsl": "wgsl",
 }
+
+_CPP_HEADER_EXTS: frozenset[str] = frozenset({".h", ".hh", ".hpp", ".hxx", ".inl"})
 
 _REGEX_PREV_KEYWORDS = frozenset({
     "return", "case", "throw", "yield", "await", "typeof", "void",
@@ -192,7 +200,7 @@ def mask_brace_language(text: str, lang: str) -> str:
     is_rust = lang == "rust"
     is_js_ts = lang in ("js", "ts")
     is_csharp = lang == "csharp"
-    is_java = lang == "java"
+    is_java = lang in ("java", "kotlin")
 
     # For JS/TS regex disambiguation & nested template literals
     last_tok_kind = "delim"  # "delim" | "ident" | "num" | "close" | "kw"
@@ -701,7 +709,11 @@ def _classify_header(header_raw: str, lang: str) -> Optional[tuple[str, str, str
     if re.search(r"\bnew\s+[A-Za-z0-9_.$<>]+\s*\([^)]*\)\s*$", h_flat):
         return ("__anon__", "", "")
 
-    # Reject trailing binary operators/open delimiters (ALLOW trailing ',' in Rust 'where' clauses!)
+    # Reject trailing binary operators/open delimiters (ALLOW trailing ',' in Rust 'where' clauses, and TS 'type Foo = {'!)
+    if lang == "ts":
+        m_tstype = re.match(r"^(?:export\s+)?type\s+([A-Za-z_$][A-Za-z0-9_$]*)(?:\s*<[^>]*>)?\s*=\s*$", h_flat)
+        if m_tstype:
+            return ("type", m_tstype.group(1), h_flat[:140])
     if h_flat.endswith(("=", "(", "[", "?", "&&", "||", "+", "-", "*", "/")):
         return None
     if h_flat.endswith(","):
@@ -713,6 +725,44 @@ def _classify_header(header_raw: str, lang: str) -> Optional[tuple[str, str, str
         m_glsl = re.search(r"\b(uniform|buffer|in|out|shared)\s+([A-Za-z_][A-Za-z0-9_]*)\s*$", h_flat)
         if m_glsl:
             return ("glsl_block", m_glsl.group(2), h_flat[:140])
+
+    # WGSL struct / fn
+    if lang == "wgsl":
+        m_wstruct = re.search(r"\bstruct\s+([A-Za-z_][A-Za-z0-9_]*)\b", h_flat)
+        if m_wstruct:
+            return ("struct", m_wstruct.group(1), h_flat[:140])
+        m_wfn = re.search(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(", h_flat)
+        if m_wfn:
+            return ("fn", m_wfn.group(1), h_flat[:140])
+        return None
+
+    # Go type struct/interface & func (MUST precede generic _CONTAINER_KINDS because 'struct'/'interface' follows name in Go!)
+    if lang == "go":
+        m_gtype = re.search(r"\btype\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s*\[[^\]]*\])?\s+(struct|interface)\b", h_flat)
+        if m_gtype:
+            return (m_gtype.group(2), m_gtype.group(1), h_flat[:140])
+        m_gfn = re.search(r"\bfunc\s+(?:\(([^)]*)\)\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[[^\]]*\])?\s*\(", h_flat)
+        if m_gfn:
+            recv = m_gfn.group(1)
+            fn_name = m_gfn.group(2)
+            if recv:
+                recv_type = recv.strip().split()[-1].lstrip("*")
+                recv_type = recv_type.split("[", 1)[0]
+                return ("method", f"{recv_type}.{fn_name}", h_flat[:140])
+            return ("fn", fn_name, h_flat[:140])
+        return None
+
+    # Kotlin object / companion object / fun
+    if lang == "kotlin":
+        m_kfn = re.search(r"\bfun\s+(?:<[^>]*>\s+)?(?:[A-Za-z_][A-Za-z0-9_<>?]*\.)?([A-Za-z_][A-Za-z0-9_]*)\s*\(", h_flat)
+        if m_kfn:
+            return ("fn", m_kfn.group(1), h_flat[:140])
+        m_comp = re.search(r"\bcompanion\s+object(?:\s+([A-Za-z_][A-Za-z0-9_]*))?\b", h_flat)
+        if m_comp:
+            return ("object", m_comp.group(1) or "Companion", h_flat[:140])
+        m_obj = re.search(r"\bobject\s+([A-Za-z_][A-Za-z0-9_]*)\b", h_flat)
+        if m_obj and "(" not in h_flat[:m_obj.start()]:
+            return ("object", m_obj.group(1), h_flat[:140])
 
     # Strip leading balanced C++ 'template <...>' BEFORE container matching so '<class T>' never triggers class match!
     h_for_cont = _strip_leading_cpp_templates(h_flat) if lang in ("c", "cpp") else h_flat
@@ -732,11 +782,13 @@ def _classify_header(header_raw: str, lang: str) -> Optional[tuple[str, str, str
             m_tmp = rx.search(h_for_cont)
             if m_tmp and kind != "record":
                 after = h_for_cont[m_tmp.end():].lstrip()
-                if after.startswith("(") or re.match(r"^[*\s&]*[A-Za-z_][A-Za-z0-9_:]*\s*\(", after):
-                    continue
-                if re.search(r"\)\s*(?:const|noexcept|override|final|->|throws|where|:|$)", h_for_cont):
-                    if not re.match(r"^(?:alignas\(|__declspec\()", h_for_cont):
+                # Allow Kotlin primary constructor: 'data class Foo(val x: Int)'
+                if lang != "kotlin":
+                    if after.startswith("(") or re.match(r"^[*\s&]*[A-Za-z_][A-Za-z0-9_:]*\s*\(", after):
                         continue
+                    if re.search(r"\)\s*(?:const|noexcept|override|final|->|throws|where|:|$)", h_for_cont):
+                        if not re.match(r"^(?:alignas\(|__declspec\()", h_for_cont):
+                            continue
         m = rx.search(h_for_cont)
         if m:
             if kind == "impl":
@@ -756,26 +808,8 @@ def _classify_header(header_raw: str, lang: str) -> Optional[tuple[str, str, str
         if m_fn:
             return ("fn", m_fn.group(1), h_flat[:140])
 
-    # Rust fn
+    # Rust non-matched items
     if lang == "rust":
-        m_rfn = re.search(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\b", h_flat)
-        if m_rfn:
-            return ("fn", m_rfn.group(1), h_flat[:140])
-        m_rmod = re.search(r"\bmod\s+([A-Za-z_][A-Za-z0-9_]*)\b", h_flat)
-        if m_rmod:
-            return ("mod", m_rmod.group(1), h_flat[:140])
-        return None
-
-    # Go func
-    if lang == "go":
-        m_gfn = re.search(r"\bfunc\s+(?:\(([^)]*)\)\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[[^\]]*\])?\s*\(", h_flat)
-        if m_gfn:
-            recv = m_gfn.group(1)
-            fn_name = m_gfn.group(2)
-            if recv:
-                recv_type = recv.strip().split()[-1].lstrip("*")
-                return ("method", f"{recv_type}.{fn_name}", h_flat[:140])
-            return ("fn", fn_name, h_flat[:140])
         return None
 
     # Reject '=' assignment blocks (like C++ 'static const int arr[] =') that are not JS/TS arrow functions
@@ -938,7 +972,7 @@ def _outline_python(text: str, total_lines: int, total_bytes: int) -> OutlineRes
                     if depth < 2:
                         _visit(node.body, parents + [node.name], depth + 1)
             elif depth == 0 and isinstance(node, (ast.Assign, ast.AnnAssign)):
-                # ACE v5.2: Index top-level UPPER_CASE regexes, tables, schemas & multi-line constants
+                # Index top-level UPPER_CASE regexes, tables, schemas & multi-line constants
                 # so outline + mode='symbol' never hide logic living in module constants!
                 target = node.targets[0] if isinstance(node, ast.Assign) and len(node.targets) == 1 else (
                     node.target if isinstance(node, ast.AnnAssign) else None
@@ -968,7 +1002,14 @@ def _outline_python(text: str, total_lines: int, total_bytes: int) -> OutlineRes
     return OutlineResult("python", total_lines, total_bytes, True, "", symbols)
 
 
-def _outline_brace_language(text: str, lang: str, total_lines: int, total_bytes: int) -> OutlineResult:
+def _outline_brace_language(
+    text: str,
+    lang: str,
+    total_lines: int,
+    total_bytes: int,
+    *,
+    is_header: bool = False,
+) -> OutlineResult:
     masked = mask_brace_language(text, lang)
     line_starts = _build_line_starts(text)
     n = len(masked)
@@ -1018,8 +1059,11 @@ def _outline_brace_language(text: str, lang: str, total_lines: int, total_bytes:
 
     # Stack of active scopes: (close_idx, kind, name, is_container)
     scope_stack: list[tuple[int, str, str, bool]] = []
-    container_kinds = {"namespace", "class", "struct", "interface", "trait", "impl", "record", "union", "mod"}
-    orig_lines = text.splitlines()  # NB #3: hoist out of loop (O(L) instead of O(N*L))
+    container_kinds = {"namespace", "class", "struct", "interface", "trait", "impl", "record", "union", "mod", "object", "type"}
+    orig_lines = text.splitlines()  # hoist out of loop (O(L) instead of O(N*L))
+    # Record brace spans of containers and non-container bodies for Pass 2b declaration scanning
+    container_spans: list[tuple[int, int, str, str, int]] = []  # (open_idx, close_idx, kind, qual, depth)
+    fn_body_spans: list[tuple[int, int]] = []
 
     for o_idx in sorted_opens:
         c_idx = open_to_close[o_idx]
@@ -1162,9 +1206,245 @@ def _outline_brace_language(text: str, lang: str, total_lines: int, total_bytes:
             end_line=end_line,
             depth=len(parent_names),
         ))
+        if is_cont:
+            container_spans.append((o_idx, c_idx, kind, qualname, len(parent_names) + 1))
+        else:
+            fn_body_spans.append((o_idx, c_idx))
         scope_stack.append((c_idx, kind, name, is_cont))
 
+    # Pass 2b: Semicolon-terminated declarations (C/C++ header prototypes, Rust trait fn sigs, TS expr arrows/types)
+    if lang in ("c", "cpp", "rust", "ts", "js"):
+        existing_keys = {(s.qualname, s.start_line) for s in symbols}
+        sep = "::" if lang in ("c", "cpp", "rust") else "."
+
+        def _in_fn_body(pos: int) -> bool:
+            for fo, fc in fn_body_spans:
+                if fo < pos < fc:
+                    return True
+            return False
+
+        def _enclosing_container(pos: int) -> tuple[str, str, int]:
+            best_kind, best_qual, best_depth, best_len = "", "", 0, n + 1
+            for co, cc, ck, cq, cd in container_spans:
+                if co < pos < cc and (cc - co) < best_len:
+                    best_kind, best_qual, best_depth, best_len = ck, cq, cd, (cc - co)
+            return best_kind, best_qual, best_depth
+
+        # Scan top-level / container-level semicolon statements (outside (), [], function bodies)
+        p_d = 0
+        b_d = 0
+        stmt_start = 0
+        idx = 0
+        while idx < n:
+            ch = masked[idx]
+            if ch == "(":
+                p_d += 1
+            elif ch == ")":
+                p_d = max(0, p_d - 1)
+            elif ch == "[":
+                b_d += 1
+            elif ch == "]":
+                b_d = max(0, b_d - 1)
+            elif ch == "{" and p_d == 0 and b_d == 0:
+                if idx in open_to_close and any(fo == idx for fo, _ in fn_body_spans):
+                    idx = open_to_close[idx] + 1
+                    stmt_start = idx
+                    continue
+                stmt_start = idx + 1
+            elif ch == "}" and p_d == 0 and b_d == 0:
+                stmt_start = idx + 1
+            elif ch == ";" and p_d == 0 and b_d == 0:
+                if not _in_fn_body(idx):
+                    seg = masked[stmt_start:idx]
+                    s_off = stmt_start
+                    while s_off < idx and masked[s_off] in " \t\r\n":
+                        s_off += 1
+                    seg_flat = _collapse_ws(re.sub(r"^(?:(?:public|private|protected)\s*:\s*)+", "", seg))
+                    if seg_flat and len(seg_flat) <= 260:
+                        ck, cq, cd = _enclosing_container(idx)
+                        ln_s = _offset_to_line(line_starts, s_off)
+                        ln_e = _offset_to_line(line_starts, idx)
+                        if lang in ("c", "cpp") and (is_header or ck in ("class", "struct", "namespace")):
+                            # Prototype: return_type name(params) [const] [= 0 | = default | = delete]
+                            proto_clean = re.sub(r"\s*=\s*(?:0|default|delete)\s*$", "", seg_flat).strip()
+                            if "(" in proto_clean and ")" in proto_clean and not re.match(
+                                r"^(?:return|typedef|using|friend\s+class|friend\s+struct|static_assert|delete|throw)\b",
+                                proto_clean,
+                            ):
+                                cl = _classify_header(proto_clean, lang)
+                                if cl and cl[0] == "fn":
+                                    nm = cl[1]
+                                    qn = f"{cq}{sep}{nm}" if (cq and sep not in nm) else nm
+                                    if (qn, ln_s) not in existing_keys:
+                                        existing_keys.add((qn, ln_s))
+                                        symbols.append(SymbolItem("decl", nm, qn, seg_flat[:140], ln_s, ln_e, cd))
+                        elif lang == "rust" and ck == "trait":
+                            m_tfn = re.search(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\b", seg_flat)
+                            if m_tfn:
+                                nm = m_tfn.group(1)
+                                qn = f"{cq}::{nm}" if cq else nm
+                                if (qn, ln_s) not in existing_keys:
+                                    existing_keys.add((qn, ln_s))
+                                    symbols.append(SymbolItem("method", nm, qn, seg_flat[:140], ln_s, ln_e, cd))
+                        elif lang in ("ts", "js") and not ck:
+                            # Single-expression named arrow: export const foo = (...) => expr;
+                            m_ar = re.match(
+                                r"^(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)(?:\s*:[^=]+)?\s*=\s*(?:async\s+)?(?:\([^)]*\)|[A-Za-z_$][A-Za-z0-9_$]*)\s*(?::[^=]+)?=>",
+                                seg_flat,
+                            )
+                            if m_ar:
+                                nm = m_ar.group(1)
+                                if (nm, ln_s) not in existing_keys:
+                                    existing_keys.add((nm, ln_s))
+                                    symbols.append(SymbolItem("fn", nm, nm, seg_flat[:140], ln_s, ln_e, 0))
+                            elif lang == "ts":
+                                m_ta = re.match(r"^(?:export\s+)?type\s+([A-Za-z_$][A-Za-z0-9_$]*)(?:\s*<[^>]*>)?\s*=", seg_flat)
+                                if m_ta:
+                                    nm = m_ta.group(1)
+                                    if (nm, ln_s) not in existing_keys:
+                                        existing_keys.add((nm, ln_s))
+                                        symbols.append(SymbolItem("type", nm, nm, seg_flat[:140], ln_s, ln_e, 0))
+                stmt_start = idx + 1
+            idx += 1
+
+        symbols.sort(key=lambda s: (s.start_line, s.depth))
+
     return OutlineResult(lang, total_lines, total_bytes, brace_balanced, warning, symbols)
+
+
+def _mask_lua(text: str) -> str:
+    """Mask Lua comments (-- and --[=[...]=]) and strings (', ", [=[...]=]) preserving newlines."""
+    n = len(text)
+    out: list[str] = []
+    i = 0
+    while i < n:
+        ch = text[i]
+        # Long comment --[=*[ ... ]=*] or line comment --
+        if ch == "-" and i + 1 < n and text[i + 1] == "-":
+            if i + 2 < n and text[i + 2] == "[":
+                k = i + 3
+                while k < n and text[k] == "=":
+                    k += 1
+                if k < n and text[k] == "[":
+                    eqs = "=" * (k - (i + 3))
+                    close_m = "]" + eqs + "]"
+                    end_p = text.find(close_m, k + 1)
+                    j = (end_p + len(close_m)) if end_p != -1 else n
+                    out.append(_blank_preserve_newlines(text[i:j]))
+                    i = j
+                    continue
+            nl = text.find("\n", i + 2)
+            j = nl if nl != -1 else n
+            out.append(" " * (j - i))
+            i = j
+            continue
+        # Long string [=*[ ... ]=*]
+        if ch == "[" and i + 1 < n and text[i + 1] in ("[", "="):
+            k = i + 1
+            while k < n and text[k] == "=":
+                k += 1
+            if k < n and text[k] == "[":
+                eqs = "=" * (k - (i + 1))
+                close_m = "]" + eqs + "]"
+                end_p = text.find(close_m, k + 1)
+                j = (end_p + len(close_m)) if end_p != -1 else n
+                out.append(_blank_preserve_newlines(text[i:j]))
+                i = j
+                continue
+        if ch in ('"', "'"):
+            q = ch
+            j = i + 1
+            while j < n:
+                sc = text[j]
+                if sc == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if sc == q:
+                    j += 1
+                    break
+                if sc == "\n":
+                    break
+                j += 1
+            out.append(_blank_preserve_newlines(text[i:j]))
+            i = j
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _outline_lua(text: str, total_lines: int, total_bytes: int) -> OutlineResult:
+    """Lexer-aware Lua outliner tracking accurate function..end line spans."""
+    masked = _mask_lua(text)
+    orig_lines = text.splitlines()
+    masked_lines = masked.splitlines()
+    symbols: list[SymbolItem] = []
+
+    fn_decl_re = re.compile(r"^\s*(?:local\s+)?function\s+([A-Za-z_][A-Za-z0-9_.:]*)\s*\(")
+    fn_assign_re = re.compile(r"^\s*(?:local\s+)?([A-Za-z_][A-Za-z0-9_.:]*)\s*=\s*function\s*\(")
+    tok_re = re.compile(r"\b(?:function|if|for|while|repeat|do|end|until)\b")
+
+    # Stack entries: (kind: "fn"|"blk"|"repeat", sym_idx_or_none)
+    blk_stack: list[tuple[str, int | None]] = []
+
+    for idx, mln in enumerate(masked_lines, 1):
+        raw_ln = orig_lines[idx - 1].strip() if idx - 1 < len(orig_lines) else ""
+        m_decl = fn_decl_re.match(mln)
+        m_asgn = fn_assign_re.match(mln) if not m_decl else None
+        declared_sym_idx: int | None = None
+        if m_decl or m_asgn:
+            fname = (m_decl or m_asgn).group(1)
+            short = fname.split(":")[-1].split(".")[-1]
+            kind = "method" if (":" in fname or "." in fname) else "fn"
+            depth = sum(1 for k, _ in blk_stack if k == "fn")
+            symbols.append(SymbolItem(kind, short, fname, raw_ln[:140], idx, idx, depth))
+            declared_sym_idx = len(symbols) - 1
+
+        tokens = tok_re.findall(mln)
+        used_decl = False
+        # Track loop/conditional 'do' so 'for ... do' / 'while ... do' counts as 1 block, not 2
+        skip_next_do = False
+        for tok in tokens:
+            if tok in ("for", "while"):
+                blk_stack.append(("blk", None))
+                skip_next_do = True
+            elif tok == "do":
+                if skip_next_do:
+                    skip_next_do = False
+                else:
+                    blk_stack.append(("blk", None))
+            elif tok == "if":
+                blk_stack.append(("blk", None))
+                skip_next_do = False
+            elif tok == "repeat":
+                blk_stack.append(("repeat", None))
+                skip_next_do = False
+            elif tok == "function":
+                skip_next_do = False
+                if declared_sym_idx is not None and not used_decl:
+                    blk_stack.append(("fn", declared_sym_idx))
+                    used_decl = True
+                else:
+                    blk_stack.append(("blk", None))
+            elif tok == "until":
+                skip_next_do = False
+                for k in range(len(blk_stack) - 1, -1, -1):
+                    if blk_stack[k][0] == "repeat":
+                        blk_stack.pop(k)
+                        break
+            elif tok == "end":
+                skip_next_do = False
+                if blk_stack:
+                    bk, sidx = blk_stack.pop()
+                    if bk == "fn" and sidx is not None:
+                        symbols[sidx].end_line = idx
+
+    # Close any unclosed functions at EOF
+    for bk, sidx in blk_stack:
+        if bk == "fn" and sidx is not None:
+            symbols[sidx].end_line = total_lines
+
+    return OutlineResult("lua", total_lines, total_bytes, len(blk_stack) == 0, "", symbols)
 
 
 def _outline_fallback(text: str, lang: str, total_lines: int, total_bytes: int) -> OutlineResult:
@@ -1184,11 +1464,7 @@ def _outline_fallback(text: str, lang: str, total_lines: int, total_bytes: int) 
             if m:
                 symbols.append(SymbolItem("fn", m.group(1), m.group(1), ln.strip()[:120], idx, idx, 0))
     elif lang == "lua":
-        rx = re.compile(r"^\s*(?:local\s+)?function\s+([A-Za-z0-9_.:]+)\s*\(")
-        for idx, ln in enumerate(lines, 1):
-            m = rx.match(ln)
-            if m:
-                symbols.append(SymbolItem("fn", m.group(1), m.group(1), ln.strip()[:120], idx, idx, 0))
+        return _outline_lua(text, total_lines, total_bytes)
     elif lang == "json":
         for idx, ln in enumerate(lines, 1):
             m = re.match(r'^  "([^"]+)"\s*:', ln)
@@ -1208,7 +1484,8 @@ def _outline_fallback(text: str, lang: str, total_lines: int, total_bytes: int) 
 
 def outline_file(path: str) -> tuple[OutlineResult, str]:
     """Read file with UTF-8 fallback and produce OutlineResult + decoded text."""
-    raw = open(path, "rb").read()
+    with open(path, "rb") as fh:
+        raw = fh.read()
     total_bytes = len(raw)
     try:
         text = raw.decode("utf-8-sig")
@@ -1220,11 +1497,14 @@ def outline_file(path: str) -> tuple[OutlineResult, str]:
 
     total_lines = text.count("\n") + (0 if text.endswith("\n") or not text else 1)
     lang = detect_language(path)
+    ext = os.path.splitext(path)[1].lower()
 
     if lang == "python":
         res = _outline_python(text, total_lines, total_bytes)
+    elif lang == "lua":
+        res = _outline_lua(text, total_lines, total_bytes)
     elif lang in set(BRACE_LANG_EXTS.values()):
-        res = _outline_brace_language(text, lang, total_lines, total_bytes)
+        res = _outline_brace_language(text, lang, total_lines, total_bytes, is_header=(ext in _CPP_HEADER_EXTS))
     else:
         res = _outline_fallback(text, lang, total_lines, total_bytes)
     return res, text
@@ -1265,8 +1545,9 @@ def find_symbols(res: OutlineResult, query: str) -> list[SymbolItem]:
     if not q:
         return []
     ql = q.lower()
+    ql_dot = ql.replace("::", ".")
 
-    exact_qual = [s for s in res.symbols if s.qualname.lower() == ql]
+    exact_qual = [s for s in res.symbols if s.qualname.lower() == ql or s.qualname.lower().replace("::", ".") == ql_dot]
     if exact_qual:
         return exact_qual
 
@@ -1275,7 +1556,11 @@ def find_symbols(res: OutlineResult, query: str) -> list[SymbolItem]:
         return exact_name
 
     # Suffix match (e.g. 'Foo::bar' or 'Foo.bar')
-    suffix = [s for s in res.symbols if s.qualname.lower().endswith(ql)]
+    suffix = [
+        s for s in res.symbols
+        if s.qualname.lower().endswith(ql)
+        or s.qualname.lower().replace("::", ".").endswith("." + ql_dot)
+    ]
     if suffix:
         return suffix
 

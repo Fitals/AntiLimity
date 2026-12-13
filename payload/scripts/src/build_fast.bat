@@ -42,7 +42,8 @@ if "%~1"=="" (
 )
 set "OBJ=%SCRIPT_SRC_DIR%quota_guard_fast.obj"
 
-cl /nologo /O2 /std:c++20 /MT /utf-8 /EHsc /W4 /Fo"%OBJ%" "%SRC%" /link /OUT:"%OUT%" winsqlite3.lib bcrypt.lib
+for %%D in ("%OUT%") do if not exist "%%~dpD" mkdir "%%~dpD"
+cl /nologo /O2 /std:c++20 /MT /utf-8 /EHsc /W4 /Fo"%OBJ%" "%SRC%" /link /DEBUG:NONE /OPT:REF /OPT:ICF /OUT:"%OUT%" winsqlite3.lib bcrypt.lib
 set "RC=%ERRORLEVEL%"
 if exist "%OBJ%" del /q "%OBJ%"
 exit /b %RC%

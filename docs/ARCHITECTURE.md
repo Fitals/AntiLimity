@@ -1,9 +1,9 @@
-# AntiLimity Architecture (`v0.1.0`)
+# AntiLimity Architecture (`v0.1.1`)
 
-AntiLimity (`v0.1.0`) is a 100% local context engine and hook runtime for Antigravity IDE composed of two tightly coordinated subsystems:
+AntiLimity (`v0.1.1`) is a 100% local context engine and hook runtime for Antigravity IDE composed of two tightly coordinated subsystems:
 
-1. **ACE (Antigravity Context Engine)** — a consolidated stdio MCP server (`ace_mcp.py`) backed by Tree-sitter contract extraction, an incremental AST semantic graph, a pure-Python stdlib `JVMS §4` bytecode oracle, a zero-false-positive deterministic report verifier, atomic patch-and-verify execution, Copy-on-Write (CoW) / Git-worktree branch isolation, a hardened sandboxed Python VM, and Proof-Carrying State Capsules (`PCSC`).
-2. **QuotaGuard** — a portable static-CRT native C++20 hook dispatcher (`quota_guard_fast.exe`) paired with a fail-closed Python slow-path (`quota_guard.py`) that enforces loop breaking, branch path-jails, velocity-aware predictive pre-cliff telemetry, and detached asynchronous edit syntax diagnostics.
+1. **ACE (Antigravity Context Engine)** — a consolidated stdio MCP server (`ace_mcp.py`) backed by 15-language guard-enriched Tree-sitter contract extraction, a zero-blindspot incremental AST semantic graph, a unified source-aware SQLite FTS5 index, a self-validating Repo World Model, a pure-Python stdlib `JVMS §4` bytecode oracle, a polyglot zero-false-positive deterministic report verifier, atomic patch-and-verify execution (`dry_run` + polyglot verifiers), incremental Copy-on-Write (CoW) / Git-worktree branch isolation, a warm pre-injected sandboxed Python VM, and non-spilling Proof-Carrying State Capsules (`PCSC`).
+2. **QuotaGuard** — a portable static-CRT native C++20 hook dispatcher (`quota_guard_fast.exe`, strictly 3 OS DLLs, `/DEBUG:NONE`) paired with a fail-closed Python slow-path (`quota_guard.py`) that enforces loop breaking, branch path-jails, adaptive velocity-aware predictive pre-cliff telemetry (`user_version = 9`), and two-tier 14-language detached asynchronous post-edit diagnostics (including zero-spawn in-process C++20 JSON validation).
 
 **Non-Negotiable Quality Invariant:** AntiLimity operates exclusively through Antigravity's official `~/.gemini/config/` hooks and MCP server protocol — zero IDE binary patching, zero external network calls, zero token-diet prompts, zero Chain-of-Thought throttling, zero context truncation, and zero silent model downgrades. Full reasoning depth and the full `512k` context window remain permanently unlocked.
 
@@ -15,37 +15,37 @@ AntiLimity (`v0.1.0`) is a 100% local context engine and hook runtime for Antigr
 flowchart LR
     Host["Antigravity IDE Host\n(Official Hooks + MCP Stdio JSON-RPC)"]
 
-    subgraph Hooks["QuotaGuard Hook Layer (~14-30 ms C++20)"]
-        QGCPP["quota_guard_fast.exe\n(C++20 Static-CRT /MT)\nPreToolUse / PreInvocation / PostToolUse"]
-        QGPY["quota_guard.py\n(Fail-Closed Python Slow-Path)\nBranch Path-Jail + Complex Policy"]
-        QSTATE["state.db (SQLite WAL)\nconv_state / tool_history /\ntext_reads / pending_edit_diags"]
-        TRANS["transcript_full.jsonl\n(1 MiB Tail Read ->\nPredictive Pre-Cliff L1/L2)"]
-        ASYNC["Detached Syntax Worker\n(py_compile / javac / cl / node)\n-> PreInvocation.injectSteps"]
+    subgraph Hooks["QuotaGuard Hook Layer (~11-22 ms C++20)"]
+        QGCPP["quota_guard_fast.exe\n(C++20 Static-CRT /MT, /DEBUG:NONE)\nPreToolUse (12 native tools) / PreInvocation / PostToolUse"]
+        QGPY["quota_guard.py\n(Fail-Closed Python Slow-Path)\nBranch Path-Jail + Complex Policy + 9-Family Cmd Guard"]
+        QSTATE["state.db (SQLite WAL, user_version=9)\nconv_state / tool_history / text_reads /\npending_edit_diags + Triplet Self-Heal"]
+        TRANS["transcript_full.jsonl\n(Progressive Tail Read ->\nAdaptive Pre-Cliff L1/L2 + Bloat Attribution)"]
+        ASYNC["Two-Tier Async Edit Diags (edit_file|write_file)\nIn-Process C++20 JSON (0 spawns) + 14-Lang AST\n-> PreInvocation.injectSteps"]
     end
 
     subgraph MCP["ACE MCP Server (ace_mcp.py)"]
-        EAGER["6 Eager Tools = 3,316 B Wire Schema\nread | grep | graph | exec | memory | vm\nHard Cap: MAX_MCP_UTF8_BYTES = 9,600"]
-        LAZY["2 Lazy Tools (0 B Turn-0 Overhead)\nbranch | media"]
+        EAGER["6 Eager Tools <= 3,316 B Wire Schema\nread | grep | graph | exec | memory | vm\nHard Cap: MAX_MCP_UTF8_BYTES = 9,600"]
+        LAZY["2 Lazy Tools (0 B Turn-0 Overhead)\nbranch (verify_cmd/auto_merge) | media"]
     end
 
     subgraph Core["Semantic Core & Storage"]
-        CONTRACTS["ace_contracts.py + ace_fts.py\nTyped Contract Cards + [comment] Grep"]
-        GRAPH["ace_graph.py\nAST Graph + Cross-Ecosystem Manifest + Shader DAG"]
-        ORACLE["ace_ext_oracle.py\nPure-Python JVMS §4 (.class/.jar/.jmod)"]
-        VERIFY["ace_verify.py\nZero-FP On-Demand Report Verifier"]
-        PCSC["ace_pcsc.py\nPCSC (<=9,400 B Inline + Disk Capsule)"]
-        VM["ace_vm.py + ace_branch.py\nJob-Object + PEP 578 VM | Atomic patch_verify | CoW"]
-        POOL["BufferedAceStatePool (ace_common.py)\nSingle WAL Writer + Per-TLS PRAGMA data_version"]
-        VENDOR["vendor_py312 (14 Tree-sitter Grammars)\nZero-Crash Stdlib Fallback (3.11/3.13/3.14)"]
+        CONTRACTS["ace_contracts.py + ace_fts.py\nGuard-Enriched 15-Lang Contracts + Unified FTS5"]
+        GRAPH["ace_graph.py\nFQN/:: Call-Graph + OVERRIDES + Monorepo Manifest"]
+        ORACLE["ace_ext_oracle.py\nPure-Python JVMS §4 (Ephemeral ZipFile Reads)"]
+        VERIFY["ace_verify.py\n15-Lang Zero-FP Report Verifier 2.0"]
+        PCSC["ace_pcsc.py\nNon-Spilling PCSC (<=8,400 B / brief <=9,200 B)"]
+        VM["ace_vm.py + ace_branch.py\nPre-Warmed Job-Object VM | dry_run | Incremental CoW"]
+        POOL["ace_common.py\nBufferedAceStatePool + repo_world_snapshots +\nFile-Level Repo Fingerprint + TTL HotRepoCacheRegistry"]
+        VENDOR["vendor_py312 (14 Tree-sitter Grammars + MANIFEST.sha256)\nFirst-Class Stdlib Fallback (>=85% Recall / >=80% Prec)"]
     end
 
     Host <-->|"PreToolUse / PreInvocation / PostToolUse"| QGCPP
     QGCPP -->|"Fail-Closed DELEGATE_PY:*"| QGPY
     QGCPP <--> QSTATE
     QGPY <--> QSTATE
-    TRANS -->|"1 MiB Tail"| QGCPP
-    QGCPP -->|"CreateProcessW Detached"| ASYNC
-    ASYNC -->|"Stale-Guarded UPDATE"| QSTATE
+    TRANS -->|"Tail Scan"| QGCPP
+    QGCPP -->|"In-Process JSON / Detached Worker"| ASYNC
+    ASYNC -->|"Double mutated_at_ns CAS"| QSTATE
 
     Host <-->|"Stdio JSON-RPC (<=9,600 B)"| EAGER
     Host -.->|"On-Demand Load"| LAZY
@@ -128,15 +128,15 @@ Contract cards, declarative graph bundles, and `PCSC` handoff capsules eliminate
 
 | Tool | Load Tier | Wire Schema Size | Primary Capabilities |
 | :--- | :---: | :---: | :--- |
-| `read` | Eager | `535 B` | Batch `items: string[]` (`rel@contract`, `rel::Symbol`, `rel:start-end`), Typed Contract Cards, Enclosing-Symbol Breadcrumbs, `@h:xx` handle reads, diffs |
-| `grep` | Eager | `474 B` | Zero-staleness SQLite FTS5 trigram/regex search, multi-query `queries: string[]` under `root`, enclosing-symbol + `[comment]` tagging |
-| `graph` | Eager | `624 B` | `dossier`, `impact`, `query`, adaptive `bundle`, cross-ecosystem `manifest`, `ext_type` bytecode oracle, on-demand `verify`, `map`, `status` |
-| `exec` | Eager | `636 B` | `run`, inline-symbol `diagnose`, atomic `patch_verify(edits + cmd)`, disjoint `slice` (`stdout#<n> \|`), `grep`, `list` |
-| `memory` | Eager | `658 B` | Repo-scoped symbol-anchored invariants, multi-agent tree memory (`put`/`get`/`search`/`brief`), `PCSC` `pack_handoff` & `verify` |
-| `vm` | Eager | `382 B` | Self-healing Job-Object + PEP 578 sandboxed Python VM (`mode="query"\|"patch"`, `G`/`S`/`P`/`C`/`H` APIs) |
-| **Total Eager** | **6 tools** | **`3,316 B`** | Exact compact JSON array incl. `_meta` (`3,076 B` excl. `_meta`) |
-| `media` | Lazy | `424 B` (`0 B` eager) | High-density `video_sheet`, `folder_sheet`, and `crop` visual inspection |
-| `branch` | Lazy | `534 B` (`0 B` eager) | Isolated `git worktree` / CoW branch lifecycle (`create`, `status`, `diff`, `verify`, `merge`, `revert`) |
+| `read` | Eager | `<= 535 B` | Batch `items: string[]` (`rel@contract`, `rel::Symbol`, `rel:start-end`, `rel:start-end@lines`), Guard-Enriched 15-Lang Contract Cards, Enclosing-Symbol Breadcrumbs (up to 12 methods + nested class), AST Overflow Downgrade, Warm Caller Footer, passive `[ACE invariant]` |
+| `grep` | Eager | `<= 474 B` | Unified source-aware SQLite FTS5 trigram/regex search (zero duplicate `batch_fts_*.db`), multi-query `queries: string[]` under `root`, live `[Class.method(Ls-Le)]` + `[comment]` tags, omitted-file rollups |
+| `graph` | Eager | `<= 624 B` | `dossier`, `impact`, `query`, adaptive `bundle`, polyglot monorepo `manifest`, `ext_type` bytecode oracle, 15-lang on-demand `verify`, `map`, `status` (auto-seeding `repo_world_snapshots`) |
+| `exec` | Eager | `<= 636 B` | `run`, context-window inline-symbol `diagnose`, atomic `patch_verify(edits + cmd)` (incl. `cmd="dry_run"` and 9 positive command families), disjoint `slice` (`stdout#<n> \|`), `grep`, `list` |
+| `memory` | Eager | `<= 658 B` | Self-validating Repo World Snapshot (`brief`, `scope="repo"`), symbol-anchored invariants, multi-agent tree memory (`put`/`get`/`search`), non-spilling `PCSC` `pack_handoff` (`<= 8,400 B`) & `brief(HO2-...)` (`<= 9,200 B`, `0` spills) |
+| `vm` | Eager | `<= 382 B` | Pre-warmed Job-Object + PEP 578 sandboxed Python VM (`mode="query"\|"patch"`, pre-injected `collections`/stdlib, `S.read_raw()`, `G.guards()`, `G.overrides()`) |
+| **Total Eager** | **6 tools** | **`<= 3,316 B`** | Zero Turn-0 schema growth over `v0.1.0` (`0` new eager tools/fields) |
+| `media` | Lazy | `0 B` eager | High-density `video_sheet`, `folder_sheet`, and `crop` visual inspection |
+| `branch` | Lazy | `0 B` eager | Isolated `git worktree` / incremental CoW branch lifecycle (`create`, `status`, `diff`, `verify`, `merge`, `revert`) with composite `verify_cmd` & `auto_merge` |
 
 ### Hard `MAX_MCP_UTF8_BYTES = 9,600` Transport Cap & Adaptive `<= 9,200 B` Budgeting
 
@@ -149,93 +149,68 @@ Antigravity enforces a `10,240 B` ceiling on individual MCP tool outputs, silent
 
 ## 4. Semantic Engine Subsystems
 
-### 4.1 Tree-sitter Typed Contract Cards & `[comment]` Grep Tagging (`ace_contracts.py`, `ace_fts.py`)
+### 4.1 Guard-Enriched Contracts 2.0, 15-Language Parity & Unified FTS5 (`ace_contracts.py`, `ace_fts.py`)
 
-- **Typed Contract Cards (`read(mode="contract")`):** Extracts the complete structural API surface of a source file in a single compact card (`~3.2 ms` warm stdio RPC): package/namespace, inheritance (`extends`/`implements`), **every field** with full modifiers (`public`, `private`, `protected`, `static`, `final`, `volatile`, `abstract`, `synchronized`) and types, **every method** with parameter signatures and `[Lstart-Lend]` spans, all annotations (`@Mixin`, `@Inject`, `@Redirect`, `@Overwrite`, `@Shadow`, `@At`, etc.) with exact counts, static initializer (`<clinit>`) hazards, and `[MIXIN:REGISTERED/UNREGISTERED]` status.
-- **Canonical `string[]` Batch DSL:** `items` accepts a flat Gemini-safe `string[]` relative to `root` (`path/File.java@contract`, `path/File.java::methodName`, `path/File.java:40-120`, plus `:contract` and `#Symbol` aliases), avoiding deeply nested object arrays that inflate tool-call `vis_out_tok`.
-- **Enclosing-Symbol Breadcrumbs (`mode="lines"`):** Every ranged slice prepends a one-line header:
-  ```text
-  // [file: src/main/java/com/example/Renderer.java (total 412 lines) | enclosing: Renderer.renderFrame(L120-L198)]
-  ```
-  If the requested end line exceeds the file length, an explicit `[CLAMPED: requested L>N]` marker is emitted so agents never cite out-of-bounds line numbers.
-- **`[comment]` Grep Tagging:** Both `ace_contracts.batch_grep` and `ace_fts.py` classify matched lines against comment spans and append `[comment]` alongside the enclosing symbol tag (`rel:L42 [Class.method] [comment]: ...`), preventing commented-out references or docblocks from being cited as active code paths.
-- **Portable Tree-sitter Loader (`vendor_py312`):** `ace_common.load_portable_treesitter()` resolves grammars lazily in deterministic priority order (`vendor_py{XY}` -> `vendor_core_{py_tag} + vendor_abi3` -> `.venv_ace` -> system `site-packages`), verifies `tree_sitter >= 0.25` (`LANGUAGE_VERSION >= 14`, `QueryCursor`), and activates 14 bundled offline grammars on Python 3.12 (`python`, `java`, `c`, `cpp`, `c_sharp`, `rust`, `go`, `javascript`, `typescript`, `tsx`, `lua`, `glsl`, `json`, `kotlin`). On Python 3.11 / 3.13 / 3.14 without matching native wheels, all modules degrade cleanly with zero crashes to stdlib AST/outliner parsers.
+- **Guard-Enriched 15-Language Contract Cards (`read(mode="contract")`):** Extracts full typed signatures, visibility/storage modifiers, annotations, `<clinit>` hazards, `[MIXIN:REGISTERED/UNREGISTERED]` status, **deterministic control-flow guard / early-exit summaries** (`[guards: L56:!config.has("vertex")->ret; ...]`, `<= 3` guards/method, `<= 180 B`/file at `level=0` ONLY, dropped at `level=1/2` to preserve multi-file packing), and **pure literal / `sysprop` / `env` constant values** (`const_val <= 44 chars`) across Java, Python (`ast.parse`), C/C++ (prototypes, templates, paired `.h`/`.cpp`), TS/JS/TSX (exports, barrels, CJS), Rust (`pub`, `#[derive]`, `impl Trait for Type`), Go (grouped receivers, interfaces), C#, Kotlin, Lua, and GLSL. Backed by TLS-WAL `ContractCache` (`contract_cache_v2`) with an `os.stat`-verified 2,048-card LRU (`<= 1.5 ms` warm in-process).
+- **Unambiguous `explicit_mode` & `@lines` DSL:** When `mode` is omitted (`explicit_mode=False`), bare `rel` -> `contract`, `rel:10-80` -> `lines`, `rel::Sym` -> `symbol`. When `mode="contract"` or `"outline"` is explicitly passed (`explicit_mode=True`), `rel:start-end` renders a **line-scoped AST contract** (header + overlapping types/methods with guards & constants), while `rel:start-end@lines` ALWAYS selects raw source lines.
+- **Compact Non-Redundant Headers, AST Overflow Downgrade & Warm Caller Footer:** Enclosing-symbol headers factor shared directory prefixes across batch items, raise the enclosing method cap to `12` with nested-class disambiguation (`Outer.Inner.method inside class Inner`), and omit redundant `class_fields` at `L1`. Severely budget-capped code slices (`< 15` lines or `< 450 B`) automatically downgrade to their guard-enriched contract card. On `mode="symbol"` reads, `query_callers_if_warm()` appends a compact 1-line `[callers(N): ...]` footer with zero cold graph build.
+- **Unified Single FTS5 Engine (`ace_fts.py`):** Eliminates duplicate `batch_fts_*.db` files (~50% less cache disk usage), repairs regex anchor extraction via `_extract_regex_anchor()`, reads candidate text directly from `files_fts.content`, passes hot `ContractCache` + `AceFtsEngine` from `ace_mcp.py` so `[Class.method(Ls-Le)]` and `[comment]` tags appear live on every hit, and reserves ~180 B on truncation for an inline omitted-files rollup.
+- **Portable Tree-sitter Loader (`vendor_py312` + `MANIFEST.sha256`):** `ace_common.load_portable_treesitter()` resolves 14 bundled offline grammars on Python 3.12 and degrades cleanly on Python 3.10–3.14 to first-class stdlib AST/lexical parsers (`>= 85%` recall and `>= 80%` precision even with comment/string decoys).
 
-### 4.2 AST Semantic Graph & Cross-Ecosystem Manifest (`ace_graph.py`, `ace_contracts.py`)
+### 4.2 Zero-Blindspot Semantic Call-Graph, Repo Fingerprinting & Handle-Safe Hot Caches (`ace_graph.py`, `ace_common.py`, `ace_ext_oracle.py`)
 
-- **Source-Tree-Aware Directory Filtering:** Build directories (`target`, `build`, `dist`, `out`, `bin`, `obj`) are skipped **only outside `src/`**, ensuring packages such as `src/main/java/.../render/target/*` are never silently dropped from the AST graph or mixin scans.
-- **Full Modifier Fidelity:** Symbol nodes retain visibility and storage modifiers alongside annotations, eliminating visibility blind spots during refactoring and review.
-- **Cross-Ecosystem Manifest (`graph(action="manifest")`):** Generates a compact (`<= 4,500 B`) repository map covering mixin manifests (including nested `$` classes and mixin plugin rules), build descriptors (`build.gradle`, `mods.toml`, `package.json`, `Cargo.toml`, `CMakeLists.txt`, `pyproject.toml`), transitive GLSL `#include` / `#moj_import` DAGs, and test-suite inventories with AST hints. On an open-source 614-file Java/Forge-Mixin/Vulkan-GLSL benchmark codebase, `manifest` returns complete AST mixin & shader DAGs in `~252–388 ms` (`cache_hit=True`) with `100%` bit-for-bit parity in its pure-Python fallback mode.
+- **Canonical Source-Aware Directory Filter (`ace_common.should_skip_dir`):** Adopted across all 7 repository walkers — skips build output directories (`target`, `build`, `dist`, `out`, `bin`, `obj`, `run`, `logs`) **only when no ancestor is in `SOURCE_ANCESTOR_NAMES` (`src`, `sources`, `app`, `pkg`, `crates`, `lib`)**, restoring `100%` recall for packages like `src/.../target/*`.
+- **Zero-Blindspot Call-Graph & Cross-Language Module DAG:**
+  - Resolves FQN static calls (`ast_fqn_exact`), Java `::` and callback `method_ref` edges, and method-level `OVERRIDES` edges (`query_overrides()`, `query_callers_if_warm()`, polymorphic expansion in `dossier`/`impact`).
+  - Resolves TS/JS 2-hop `REEXPORTS` barrels + `tsconfig.json` `paths` + CJS `require`, Rust `mod`/`use`/`impl Trait for Struct`, Go same-dir packages + receivers + structural interfaces, and C/C++ transitive `#include` DAGs.
+  - Pure-Python stdlib fallback (`ast.parse()` for Python + comment-and-string-stripped lexical extraction for brace languages) maintains `>= 85%` recall and `>= 80%` precision without binary wheels.
+- **File-Level `os.scandir` Repo Fingerprint & Handle-Safe `HotRepoCacheRegistry`:** Replaces directory-only mtime caching with `compute_repo_fingerprint()` collecting `(rel_posix, st_mtime_ns, st_size)` straight from `os.scandir` with reparse/cycle guards, guaranteeing instant invalidation on external NTFS/POSIX in-place file edits. `HotRepoCacheRegistry` (`max_repos=8`, `180 s` idle TTL reaper, `check_same_thread=False` SQLite handles) never pins ephemeral temp/branch paths and closes every handle cleanly (`0 WinError 32` on `shutil.rmtree`).
+- **Polyglot Monorepo Manifest (`graph(action="manifest")`):** Reuses shared `ContractCache` + file-level `repo_fp`, discovers polyglot test suites and nested manifests (`go.mod`, `*.csproj`/`*.sln`, `pom.xml`, `build.gradle.kts`, `tsconfig.json`, `Makefile`), and emits compact `DevFlags` + `Mixin Target -> Mixin` reverse indexes.
 
 ### 4.3 Pure-Python Stdlib `JVMS §4` External-Type Oracle (`ace_ext_oracle.py`)
 
-External library classes (JDK standard library, Vulkan/LWJGL bindings, JOML math types, Fastutil collections, Minecraft/Forge APIs) live outside repository source trees. Rather than spawning slow `javap` subprocesses or heavy Java LSP daemons, `ace_ext_oracle.py` parses binary `JVMS §4` `.class` files directly inside `.jar` and `.jmod` archives using only Python's standard library (`struct` + `zipfile`):
+External library classes (JDK standard library, Vulkan/LWJGL bindings, JOML math types, Fastutil collections, Minecraft/Forge APIs) live outside repository source trees. `ace_ext_oracle.py` parses binary `JVMS §4` `.class` files directly inside `.jar` and `.jmod` archives using only Python's standard library (`struct` + `zipfile`) and opens archives strictly **ephemerally** (`with zipfile.ZipFile(...)`) on cache miss — never holding persistent Windows file handles across calls (`0 WinError 32`) while caching decoded signatures in per-repo SQLite (`ext_oracle_<repo_id>.db`).
 
-- Decodes constant pools, class/field/method access flags, and JVM type descriptors (`([Ljava/nio/ByteBuffer;I)V` -> `void (ByteBuffer[], int)`).
-- Auto-discovers JDK `jmods` (`JAVA_HOME`, `PATH`, standard vendor install paths, `~/.gradle/jdks`, `~/.jdks`), project-local mapped JARs (`.gradle/loom-cache`, `build/jarjar`, `libs`), Gradle module caches (`~/.gradle/caches/modules-2/files-2.1`), and local Maven repositories (`~/.m2/repository`).
-- Caches decoded signatures in per-repo SQLite (`ext_oracle_<repo_id>.db`), achieving **`~0.33 ms`** warm in-process lookup (`3.4–6.6 ms` end-to-end over stdio JSON-RPC).
+### 4.4 Polyglot Zero-FP Report Verifier 2.0 (`ace_verify.py`)
 
-### 4.4 Zero-FP Deterministic Report Verifier (`ace_verify.py`)
+`ace_verify.py` validates technical audit reports strictly **on demand** via `mcp_ace_graph(action="verify", path=repo_root, target=report_path)` across **all 15 languages** in `EXT_TO_LANG` (cached by file-level `repo_fp`, instant invalidation on in-place edits, mandatory live `os.path.isfile()` checks):
 
-`ace_verify.py` validates technical audit reports strictly **on demand** via `mcp_ace_graph(action="verify", path=repo_root, target=report_path)` (it never hard-denies `write_file`).
+- Masks CommonMark backtick/tilde/4-space code blocks and tracks bilingual EN/RU section headings and qualifiers (`0%` FP across clean EN/RU docs).
+- Adds 4 deterministic checks on top of the 7 core `HARD_ERROR_CODES`: `INNER_CLASS_SPAN_FOR_METHOD` (Hard Error), `SYMBOL_RANGE_BLEEDS_SIBLING` (Hard Error), `WRONG_FILE_LINE_COUNT` (Hard Error), and `COMMENT_ONLY_CITE` + `AMBIGUOUS_BASENAME_CITE` (Advisory Warnings + `OOB_LINE` hard error when out of range across all candidates).
 
-- **Lazy Cited-Files-Only Lookup + Live Disk Check:** Parses cited paths from the Markdown first and fetches only cited contracts and manifest metadata from SQLite (`~10–155 ms` warm), while running a mandatory live `os.path.isfile()` check so deleted files can never pass through stale cache rows.
-- **Zero-False-Positive Markdown Context Engine:** Masks CommonMark 3+/4+ backtick fences, `~~~` tilde fences, and 4-space indented code blocks; tracks hierarchical section headings (distinguishing `### Unregistered`, proposed new files, patch plans, and defect quotes from active claims); recognizes English and Russian qualifiers; disambiguates `GENERIC_BASENAMES` (`build.gradle`, `settings.gradle`, `pom.xml`, etc.); and scopes table-row checks strictly to relevant columns.
-- **Seven Aligned Hard-Error Codes:** `MISSING_FILE`, `OOB_LINE`, `UNREGISTERED_MIXIN_AS_ACTIVE`, `NONEXISTENT_SYMBOL_AT_RANGE`, `SYMBOL_RANGE_DISJOINT` (methods-only alignment), `SHADOW_COUNT_CONTRADICTION`, and `MIXIN_ANNOTATION_LINE_WRONG`. Verified at **`0 / 10` false positives** on bilingual EN/RU technical documentation and **`0 / 5` false positives** on ACE documentation while preserving full true-positive recall.
+### 4.5 Polyglot `patch_verify`, `dry_run`, Context-Window `diagnose` & Incremental CoW (`ace_mcp.py`, `ace_vm.py`, `ace_branch.py`)
 
-### 4.5 Atomic Multi-Hunk `patch_verify`, Inline-Symbol `diagnose`, & CoW Branches (`ace_mcp.py`, `ace_vm.py`, `ace_branch.py`)
+- **`exec(action="patch_verify")`:** Applies multi-file hunks atomically with BOM/CRLF/LF preservation and guaranteed SHA-256 rollback, adds **Tier-1 offline `auto_check`** (`.py`/`.json`/`.toml` + Tree-sitter AST across all languages), **`cmd="dry_run"`** zero-write diff preview, and strict positive allowlists across 9 families (adding `cargo clippy`, `go vet`, system-PATH `tsc --noEmit`, `dotnet test/build --no-restore`).
+- **`exec(action="diagnose")`:** Context-window `_extract_error_sites` attaches multi-line diagnostics for Rust (`error[E####]`/`help:`/`note:`), Java (`symbol:`/`location:`), `pytest` (repo-local frames first), MSVC/clang/gcc, Go, and TypeScript, enriched with hot `ContractCache` enclosing symbol + guards within `<= 9,200 B`.
+- **Incremental CoW & Composite Branch Verify+Merge (`ace_branch.py`):** Persists `.ace_shadow_manifest.json` (`<= 20 ms` repeat CoW shadow overlay prep), runs CoW `patch_verify` inside the incremental shadow overlay, and exposes `verify_and_maybe_merge()` / `merge_branch(..., verify_cmd=...)` wired to the lazy `branch` tool (`verify_cmd`, `auto_merge`, `0 B` eager schema).
 
-- **`exec(action="patch_verify")`:** Applies multi-file structured hunks atomically and runs verification in one turn:
-  - Resolves all edits against `active_root = jail_root if branch_id else repo_root`. In an active CoW branch, unstaged target files are staged on demand from `repo_root` into `jail_root` without touching `repo_root`.
-  - Preserves exact original UTF-8 BOM, mixed per-line `\r\n` vs `\n` line endings (splitting via regex `\r\n|\n`, never lossy `splitlines()`), and empty-string blanking vs explicit `delete: true`.
-  - Writes via **atomic temp file + `os.replace`**, runs an allowlisted verification command (or automatic syntax check when `cmd` is omitted), and executes **guaranteed SHA-256 rollback** (including unlinking newly created files) inside `try / except (TimeoutExpired, OSError, Exception)` on any apply, syntax, test, timeout, or OS error.
-- **`exec(action="diagnose")`:** Runs the build/test command once, parses failing `file:line` stacktrace or compiler diagnostics, and automatically appends the exact enclosing AST symbol body for each failure site within `<= 9,200 B`.
-- **`exec(action="slice")`:** Prefixes captured command logs with `stdout#<n> | <text>`, syntactically disjoint from source line numbers `L<n>` to prevent log-line vs source-line confusion.
-- **Branch-and-Merge Isolation (`ace_branch.py`, `ace_branch_runner.py`):** Git repositories isolate parallel tracks in detached `git worktree` checkouts; non-Git repositories use zero-bloat CoW staging directories under `%TEMP%\ace_branches\` with `.ace_tombstones.json` deletion tracking, 3-way merge, and a 6-gate `merge_branch` verification audit.
+### 4.6 Pre-Warmed Sandboxed Python VM (`ace_vm.py`)
 
-### 4.6 Self-Healing Sandboxed Python VM (`ace_vm.py`)
+- Runs guest code inside a Win32 Job-Object (`ActiveProcessLimit=1`, `256 MiB`, `KILL_ON_JOB_CLOSE`) + PEP 578 `sys.addaudithook` worker with background daemon pre-warming (`180 s` idle TTL reaper) for `<= 1 ms` warm acquire.
+- Pre-injects sealed `collections` (`Counter`, `defaultdict`, `OrderedDict`, `deque`), `re`, `json`, `math`, `itertools`, and `functools`; adds `S.read_raw()` / `ReadResult.raw`, `G.guards()`, `G.overrides()`, and a 1-line deterministic API hint on `SecurityError`/`NameError` alongside the full `G/S/P/C/H` API Card.
 
-- **Isolation:** Runs guest code inside a warm CPython worker confined by a Win32 Job Object (`ActiveProcessLimit=1`, `256 MiB` memory limit, `KILL_ON_JOB_CLOSE`), stripped `SAFE_IMPORTS`, and a permanent PEP 578 `sys.addaudithook`.
-- **Self-Healing Diagnostics:** Whenever the AST sandbox blocks a forbidden import or builtin (e.g., `import os`, `pathlib`, `dir(G)`), it immediately returns the complete `G/S/P/C/H` API Card (including method signatures and allowed stdlib modules) so the agent recovers on the next turn without trial-and-error stalls.
-- **Host-Broker `G.*` & `S.*` Helpers:** Preserves backward-compatible `G.mixins(target, limit) -> SymSet` while adding `G.mixin_audit()`, `G.files()`, `G.contracts()`, `G.includes()`, and `G.count(pattern, glob, regex)`. All host-broker file access enforces CoW branch overlay, `.ace_tombstones.json`, reparse/junction blocking, `2 MiB`/binary skips, and an isolated timeout-killed child worker (`1.5 s`, `CREATE_NO_WINDOW`) for `G.count(..., regex=True)`.
+### 4.7 Self-Validating Repo World Model, Non-Spilling PCSC & `BufferedAceStatePool` (`ace_common.py`, `ace_pcsc.py`, `ace_mcp.py`)
 
-### 4.7 Proof-Carrying State Capsules (`PCSC`, `ace_pcsc.py`) & `BufferedAceStatePool` (`ace_common.py`)
-
-- **`PCSC` (`memory(action="pack_handoff")`):**
-  - Promotes **100%** of `seen_files` (`lines`, `symbol`, `contract`, `read_file`, `outline`) and focus files via AST `enclosing_symbols_for_range()` into exact `[Lstart-Lend]` + `body_sha1` cryptographic freshness anchors.
-  - Drops the `47%` duplicate JSON blob from Markdown (persisting structured JSON in SQLite `handoff_capsules`).
-  - Writes the full `~11.8 KB` 10-card capsule atomically to `<artifacts_dir>/ACE_HANDOFF_<id>.md` and enforces a strict **`<= 9,400 B`** inline MCP return (`< MAX_MCP_UTF8_BYTES = 9,600`) carrying the artifact pointer and top prefix-factored Core Contract Cards.
-  - Pre-flight `verify` re-checks `body_sha1`, `mtime_ns`/`size_bytes`, and `Git HEAD` anchors in `< 15 ms` warm. Out-of-band CLI recovery (`ace_pcsc.py extract <cid> --repo <path>`) recovers cold conversations with **zero LLM tokens**.
-- **`BufferedAceStatePool` (`ace_common.py`):**
-  - Replaces per-call `BEGIN IMMEDIATE` SQLite connections (which caused 15 concurrent reads to run `23%` slower than sequential reads) with a single persistent thread-safe WAL writer (`busy_timeout=5000`, `synchronous=NORMAL`, `foreign_keys=ON`) backed by a daemon flusher deque (`0.25 s` interval + weakref `atexit` flush).
-  - Read operations use thread-local read-only WAL connections tracking `PRAGMA data_version` **strictly per thread-local connection (`self._tls.data_ver`)** — never sharing version counters across threads — so file mutation caches auto-refresh cleanly across concurrent readers.
-  - `flush()` retains the queued `seen_files` batch until `COMMIT` succeeds; on any transient exception it executes an explicit `ROLLBACK` and keeps rows queued for retry (`0` dropped rows, `0` wedged transactions).
+- **Auto-Seeded Repo World Model:** `graph(map|manifest)` atomically populates `repo_world_snapshots` in `ace_state.db`. `memory(action="brief", scope="repo")` validates `(git_head, repo_fp)` using pure-Python `read_git_head_fast()` (`< 0.1 ms`, zero `git.exe` subprocess) + `compute_repo_fingerprint()` and returns the snapshot plus symbol-anchored invariants in a single call. `BufferedAceStatePool.get_repo_invariants_snapshot()` (`PRAGMA data_version`-guarded) passively appends matching `[ACE invariant: ...]` notes during `read`.
+- **Non-Spilling `PCSC` (`ace_pcsc.py`, `ace_mcp.py`):** `pack_handoff` reuses hot `ContractCache`, factors shared path prefixes (`@base:`), embeds `[guards: ...]` and constant flags, enforces `MAX_PCSC_INLINE_BYTES = 8,400`, and writes the full capsule atomically to disk. `memory(action="brief", scope="HO2-...")` omits duplicate `seen_lines` and enforces `<= 9,200 B` with `allow_spill=False` (**`0` `@h:xx` spills**).
+- **`BufferedAceStatePool` (`ace_common.py`):** Single persistent WAL writer with `busy_timeout`-first retries, `ROLLBACK`-safe batch retention, per-TLS `PRAGMA data_version` read caching, and full `ACE_CACHE_DIR` environment override support.
 
 ---
 
-## 5. QuotaGuard Native C++20 Telemetry & Async Hook Engine
+## 5. QuotaGuard Native C++20 Telemetry & Two-Tier Async Diagnostics
 
-`quota_guard_fast.exe` (`payload/scripts/src/quota_guard_fast.cpp`) replaces Python startup overhead on hot Antigravity hook events (`p50 ~14.1 ms` `PreToolUse`, `p50 ~14.8 ms` `PreInvocation`, `p50 ~30.0 ms` `PostToolUse` vs `~157.6 ms` Python — a `> 5x` speedup) while delegating complex or edge-case decisions fail-closed to `quota_guard.py`.
+`quota_guard_fast.exe` (`payload/scripts/src/quota_guard_fast.cpp`) eliminates Python startup overhead across hot Antigravity hooks (measured under active Windows Defender: `11.2–22.3 ms` p50 `pre_tool` across 12 native tools, `12.4 ms` steady `pre_invocation`, `24.8 ms` `post_tool .py`, `19.8 ms` `post_tool .json` with `0` Python spawns — see `docs/BENCHMARKS.md`) while delegating complex or ambiguous cases fail-closed to `quota_guard.py`.
 
-### 5.1 Velocity-Aware Predictive Pre-Cliff Telemetry (`PreInvocation`)
+### 5.1 Hot-Path Expansion, 16-Way Contention Immunity & Adaptive Predictive Telemetry (`user_version = 9`)
 
-Naive reactive monitors read Antigravity's truncated `transcript.jsonl` (`-39.5%` missing tool payload bytes) and lag by one full turn behind `prompt_tokens`, causing sessions to cross the `200k` 2x cliff blind. QuotaGuard solves this structurally:
+1. **Expanded Native Routing:** Routes `edit_file`, all 6 ACE tools, full paginated `read_file` (`46k` effective-end + `0.85` overlap tracking), AND 5 newly-native high-frequency tools (`write_file`, `run_command`, `search_web`, `manage_task`, `send_message`) through `quota_guard_fast.exe` with lazy `ResolvePythonExeW()`, single-open conditional-write RO `PreInvocation`, progressive tail scan (`64 KiB -> 256 KiB -> 1 MiB`), and lazy `PostToolUse` DDL.
+2. **16-Way Contention Immunity & Corrupt-DB Triplet Self-Heal:** Enforces `busy_timeout=3000ms` + bounded jittered `BEGIN IMMEDIATE` retries (`max 12` attempts), atomic `tool_history` check-and-insert, idempotent concurrent `user_version 8 -> 9` migration, and atomic `state.db` + `-wal` + `-shm` triplet quarantine & rebuild on `SQLITE_CORRUPT`/`SQLITE_NOTADB`.
+3. **Adaptive Predictive Quota Intelligence (`PreInvocation`):** Persists calibrated `bpt_ema` (`[2.4, 4.2]`), `prev_pending_bytes`, `exploratory_streak`, and complete-line-0 `jail_line0_checked`. Emits velocity-gated early L1 (`>= 145k` when projected `>= 195k` and velocity `>= 18k`), **direct single-shot L2 jump at `>= 188k`** (eliminating L1+L2 double-fire), zero-IO tool-bloat attribution, and a non-blocking exploratory streak advisory at `>= 12` pure read/search turns (`>= 120k` on subagents; `512k` stays unlocked).
 
-1. **Full Transcript `1 MiB` Tail Read:** Reads `transcript_full.jsonl` via a fast `1 MiB` (`1,048,576 B`) tail read (falling back to `transcript.jsonl` only if absent).
-2. **Rolling Velocity Persistence:** Persists `(last_pr_step, last_pt, delta_1, delta_2, delta_3, cliff_alert_level, cliff_alert_cp)` inside SQLite `conv_state`.
-3. **Post-`CHECKPOINT` Compaction Reset:** Whenever compaction advances (`effective_cp >= 0` and `pr_step <= effective_cp`), QuotaGuard immediately resets rolling deltas and alert levels (`last_pr_step = -1`, `last_pt = 0`, `deltas = (0, 0, 0)`, `cliff_alert_level = 0`, `cliff_alert_cp = effective_cp`) and suppresses alerts (`0` false post-compaction advisories). Identical `pr_step` retries are deduplicated.
-4. **Effective & Projected Prompt Estimation:**
-   ```text
-   effective_pt   = last_pt + last_out_tok + (pending_tool_bytes / 2.8)
-   projected_next = effective_pt + max(mean(last_3_deltas), cur_delta) + 18,000
-   ```
-5. **Non-Blocking L1 / L2 Advisories:** Fires strictly non-blocking advisories via `PreInvocation.injectSteps` at **L1** (`effective_pt >= 175,000` or `effective_pt >= 160,000 && projected_next >= 198,000`) and **L2** (`effective_pt >= 185,000`), giving the agent clean headroom to checkpoint via `PCSC v2` or wrap up before crossing `200k` while keeping `512k` completely unlocked.
+### 5.2 Two-Tier Multi-Language Async Post-Edit Diagnostics (`edit_file|write_file`)
 
-### 5.2 Detached Async `PostToolUse(edit_file)` Piggyback
+Enabled for both `edit_file` and `write_file` (excluding `> 1 MiB`, binary, scratch, and `Append=true`):
 
-When `edit_file` modifies a supported source file (`.py`, `.java`, `.c`/`.cpp`, `.js`/`.mjs`/`.cjs`):
-
-1. `quota_guard_fast.exe` stamps `pending_edit_diags` in `state.db` and `file_mutations` in `ace_state.db` using `GetSystemTimePreciseAsFileTime` with SQLite `BEGIN IMMEDIATE` monotonic `MAX(?, COALESCE(old, 0) + 1)` guards.
-2. It spawns a detached syntax checker (`py_compile`, `javac -proc:none`, `cl /Zs`, `node --check`) via `CreateProcessW` (`CREATE_NO_WINDOW | DETACHED_PROCESS`, explicit `lpApplicationName`) and returns immediately (`p50 ~30 ms`, `P99 < 50 ms`).
-3. When the worker finishes, it updates `pending_edit_diags` guarded strictly by `WHERE cid = ? AND norm_path = ? AND mutated_at_ns = ?`.
-4. On the next turn's `PreInvocation`, if the edit is clean, **`0` tokens** are injected (`{}`). Only if a real syntax error was detected is a concise diagnostic injected via `PreInvocation.injectSteps` — catching broken edits with **`0` extra tool turns** and **`0` KV-cache busts**.
+1. **Zero-Spawn In-Process `.json` Validation:** `.json` files (`<= 512 KiB`) are validated in-process by C++20 `StrictJsonParser` (`< 1 ms`, **`0` Python spawns**).
+2. **14-Language Offline AST & Stdlib Tier:** `.py`/`.toml`/`.xml`/`.ps1`/`.js` use fast stdlib/runtime checks; `.ts`/`.tsx`/`.jsx`/`.c`/`.cc`/`.cpp`/`.h`/`.hpp`/`.rs`/`.go`/`.java`/`.cs`/`.kt`/`.lua`/`.glsl`/`.vert`/`.frag`/`.comp` run offline `vendor_py312` Tree-sitter `ERROR`/`MISSING` inspection (`20–35 ms`) with a preprocessor-macro FP shield.
+3. **Double `mutated_at_ns` CAS Guard:** Checks `mutated_at_ns` before spawning any subprocess AND enforces `WHERE cid = ? AND norm_path = ? AND mutated_at_ns = ?` on final `UPDATE`, auto-GCing orphaned `'pending'` rows `> 30 s`. Clean edits inject **`0` tokens**; broken edits surface on the next `PreInvocation.injectSteps`.

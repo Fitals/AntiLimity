@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""ACE-VM (ACE v7.0) — Neuro-Symbolic Code-World Execution Engine.
+"""ACE-VM (AntiLimity v0.1.1) — Neuro-Symbolic Code-World Execution Engine.
 
-Architecture (GATE 1A Critic Alpha MBR-2/3/4 & GATE 1B Critic Beta Anti-Degradation):
-  1. Warm persistent CPython 3.12 worker pool (`sys.executable -I -B -X utf8 ace_vm.py --worker`)
-     with OS-level Win32 Job Object isolation (`KILL_ON_JOB_CLOSE | ACTIVE_PROCESS=1 |
-     PROCESS_MEMORY=256 MiB`), stripped secret-free environment, and hard wall-clock timeouts.
-  2. Zero-ms AST pre-flight validator + restricted worker builtins + safe stdlib module proxy
-     (sealing leaked submodules such as `fnmatch.os`, `statistics.sys`, `dataclasses.inspect`)
-     + fail-informative fuzzy API suggestions + lossless crash/timeout `C` evidence salvage.
+Architecture:
+  1. Warm persistent CPython worker pool (`sys.executable -I -B -X utf8 ace_vm.py --worker`)
+     with async pre-warming, 180 s idle TTL reaper, OS-level Win32 Job Object isolation
+     (`KILL_ON_JOB_CLOSE | ACTIVE_PROCESS=1 | PROCESS_MEMORY=256 MiB`), stripped secret-free
+     environment, and hard wall-clock timeouts.
+  2. Zero-ms AST pre-flight validator + restricted worker builtins + pre-injected sealed
+     stdlib (`collections` incl. `Counter`/`defaultdict`/`deque`/`OrderedDict`, `re`, `json`,
+     `math`, `itertools`, `functools`) + fail-informative fuzzy API suggestions + lossless
+     crash/timeout `C` evidence salvage.
   3. Pure-data newline-delimited UTF-8 JSON-RPC broker exposing native Python `Sym` / `SymSet`
      and 5 neuro-symbolic guest modules (`G`, `S`, `P`, `C`, `H`) over `ace_graph`, `ace_fts`,
      `ace_outliner`, `ace_branch`, and `ace_state.db`.
@@ -271,9 +273,10 @@ API_METHODS_CATALOG: dict[str, list[str]] = {
     "G": [
         "find", "callers", "callees", "impact", "mixins", "mixin_audit", "shaders",
         "json_configs", "field_writes", "field_refs", "tests_for",
-        "verify_exhaustive", "enclosing", "files", "contracts", "includes", "count",
+        "verify_exhaustive", "enclosing", "files", "contracts", "guards",
+        "overrides", "includes", "count",
     ],
-    "S": ["grep", "read", "symbol", "files", "json_load"],
+    "S": ["grep", "read", "read_raw", "symbol", "files", "json_load"],
     "P": [
         "hashline_edit", "symbol_replace", "batch_replace",
         "verify_and_diagnose", "falsify",
@@ -291,15 +294,18 @@ API_METHODS_CATALOG: dict[str, list[str]] = {
 }
 
 SELF_HEALING_API_CARD: str = (
-    "API CARD (pre-injected host-broker proxies — NO os/pathlib/open/dir needed):\n"
+    "API CARD (pre-injected host-broker proxies & sealed stdlib — NO os/pathlib/open/dir needed):\n"
+    "  Pre-injected: G, S, P, C, H, Sym, SymSet, collections (Counter, defaultdict, deque, OrderedDict), re, json, math, itertools, functools\n"
     "  G: find(query,kind,lang,path,limit), callers(target,depth), callees(target,depth), impact(target,depth), "
     "mixins(target='',limit=100), mixin_audit(target=''), shaders(target,limit), json_configs(target,key), "
     "field_writes(target), field_refs(target,kind), tests_for(target), verify_exhaustive(target,scope), enclosing(path,line), "
-    "files(glob=None,limit=500), contracts(paths=None,glob=None), includes(target='',glob=None), count(pat,glob=None,regex=False,per_file=False)\n"
-    "  S: read(path,start=1,end=None,hashline=True), grep(pat,path=None,regex=False,limit=80), symbol(path,name), files(glob=None), json_load(path)\n"
+    "files(glob=None,limit=500), contracts(paths=None,glob=None), guards(rel_or_sym), overrides(sym,limit=25), "
+    "includes(target='',glob=None), count(pat,glob=None,regex=False,per_file=False)\n"
+    "  S: read(path,start=1,end=None,hashline=True,numbered=True) [.raw for unprefixed text], "
+    "read_raw(path,start=1,end=None), grep(pat,path=None,regex=False,limit=80), symbol(path,name), files(glob=None), json_load(path)\n"
     "  P/C/H: P.hashline_edit/symbol_replace/batch_replace/verify_and_diagnose(cmd)/falsify | "
     "C.add/table/cite/prove_zero/write_artifact/audit_artifact/emit | H.put/get/keys\n"
-    "  Safe stdlib: " + ", ".join(sorted(SAFE_IMPORTS))
+    "  Safe stdlib imports: " + ", ".join(sorted(SAFE_IMPORTS))
 )
 
 FORBIDDEN_DEF_NAMES: frozenset[str] = frozenset({
@@ -1019,7 +1025,21 @@ class _WorkerRpcBridge:
 
 
 class ReadResult(Sym, metaclass=_SealedMeta):
-    """Ergonomic dict+string wrapper returned by S.read / S.symbol so both r['text'] and r.splitlines() work."""
+    """Ergonomic dict+string wrapper returned by S.read / S.read_raw / S.symbol.
+
+    Use `.raw` (or `S.read_raw(...)` / `S.read(..., numbered=False)`) for unprefixed
+    raw source text free of `L:hh|` line-number/hashline prefixes!
+    """
+
+    @property
+    def raw(self) -> str:
+        rt = self.get("raw_text")
+        if isinstance(rt, str):
+            return rt
+        rl = self.get("raw_lines")
+        if isinstance(rl, list):
+            return "\n".join(str(x) for x in rl)
+        return str(self.get("text") or "")
 
     def __str__(self) -> str:
         return str(self.get("text") or "")
@@ -1181,6 +1201,12 @@ def _make_guest_proxy_classes() -> tuple[type, type, type, type, type, type]:
             res = _call_rpc(self, "g_contracts", {"paths": paths, "glob": glob, "limit": limit})
             return list(res) if isinstance(res, list) else []
 
+        def guards(self, target: str) -> dict[str, Any]:
+            return _call_rpc(self, "g_guards", {"target": str(target)})
+
+        def overrides(self, target: str, limit: int = 25) -> dict[str, Any]:
+            return _call_rpc(self, "g_overrides", {"target": str(target), "limit": int(limit)})
+
         def includes(self, target: str = "", glob: str | None = None) -> dict[str, Any]:
             return _call_rpc(self, "g_includes", {"target": target, "glob": glob})
 
@@ -1222,12 +1248,46 @@ def _make_guest_proxy_classes() -> tuple[type, type, type, type, type, type]:
                         m["snippet"] = m["text"]
             return GrepResult(wrapped)
 
-        def read(self, path: str, start: int = 1, end: int | None = None, hashline: bool = True) -> ReadResult:
-            res = _call_rpc(self, "s_read", {"path": path, "start": start, "end": end, "hashline": bool(hashline)})
+        def read(
+            self,
+            path: str,
+            start: int = 1,
+            end: int | None = None,
+            hashline: bool = True,
+            numbered: bool = True,
+        ) -> ReadResult:
+            res = _call_rpc(
+                self,
+                "s_read",
+                {
+                    "path": path,
+                    "start": start,
+                    "end": end,
+                    "hashline": bool(hashline) if numbered else False,
+                    "numbered": bool(numbered),
+                },
+            )
             return ReadResult(res) if isinstance(res, dict) else ReadResult({"text": str(res or ""), "lines": []})
 
-        def symbol(self, path: str, sym_name: str, hashline: bool = True) -> ReadResult:
-            res = _call_rpc(self, "s_symbol", {"path": path, "sym_name": sym_name, "hashline": bool(hashline)})
+        def read_raw(self, path: str, start: int = 1, end: int | None = None) -> ReadResult:
+            res = _call_rpc(
+                self,
+                "s_read",
+                {"path": path, "start": start, "end": end, "hashline": False, "numbered": False},
+            )
+            return ReadResult(res) if isinstance(res, dict) else ReadResult({"text": str(res or ""), "lines": []})
+
+        def symbol(self, path: str, sym_name: str, hashline: bool = True, numbered: bool = True) -> ReadResult:
+            res = _call_rpc(
+                self,
+                "s_symbol",
+                {
+                    "path": path,
+                    "sym_name": sym_name,
+                    "hashline": bool(hashline) if numbered else False,
+                    "numbered": bool(numbered),
+                },
+            )
             return ReadResult(res) if isinstance(res, dict) else ReadResult({"text": str(res or ""), "lines": []})
 
         def files(self, glob: str | None = None, limit: int = 500) -> FileSet:
@@ -1800,23 +1860,26 @@ def _run_worker_main() -> int:
         _sandbox_violated[0] = False
         _sandbox_violation_msg[0] = ""
 
+        worker_builtins = _build_worker_builtins(
+            writer,
+            preloaded_mods=preloaded_mods,
+            mod_overrides=mod_overrides,
+            safe_builtins_template=safe_builtins_template,
+            real_getattr=py_getattr,
+            real_hasattr=py_hasattr,
+            real_setattr=py_setattr,
+            real_delattr=py_delattr,
+            real_type=py_type,
+            real_isinstance=py_isinstance,
+            real_issubclass=py_issubclass,
+            real_build_class=py_build_class,
+            mod_type=mod_type,
+            on_violation=_mark_violation,
+        )
+        _guest_safe_imp = worker_builtins["__import__"]
+        _safe_collections = _guest_safe_imp("collections")
         guest_globals: dict[str, Any] = {
-            "__builtins__": _build_worker_builtins(
-                writer,
-                preloaded_mods=preloaded_mods,
-                mod_overrides=mod_overrides,
-                safe_builtins_template=safe_builtins_template,
-                real_getattr=py_getattr,
-                real_hasattr=py_hasattr,
-                real_setattr=py_setattr,
-                real_delattr=py_delattr,
-                real_type=py_type,
-                real_isinstance=py_isinstance,
-                real_issubclass=py_issubclass,
-                real_build_class=py_build_class,
-                mod_type=mod_type,
-                on_violation=_mark_violation,
-            ),
+            "__builtins__": worker_builtins,
             "__name__": "__ace_vm__",
             "G": _GuestG(rpc, _mark_violation),
             "S": _GuestS(rpc, _mark_violation),
@@ -1825,6 +1888,17 @@ def _run_worker_main() -> int:
             "H": _GuestH(rpc, _mark_violation),
             "Sym": Sym,
             "SymSet": SymSet,
+            # Pre-injected sealed safe stdlib helpers (eliminates Task B NameError friction)
+            "collections": _safe_collections,
+            "re": _guest_safe_imp("re"),
+            "json": _guest_safe_imp("json"),
+            "math": _guest_safe_imp("math"),
+            "itertools": _guest_safe_imp("itertools"),
+            "functools": _guest_safe_imp("functools"),
+            "Counter": py_getattr(_safe_collections, "Counter"),
+            "defaultdict": py_getattr(_safe_collections, "defaultdict"),
+            "OrderedDict": py_getattr(_safe_collections, "OrderedDict"),
+            "deque": py_getattr(_safe_collections, "deque"),
         }
 
         ok = True
@@ -1938,7 +2012,7 @@ import ace_outliner  # noqa: E402
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 WORKER_MEMORY_LIMIT_BYTES = 256 * 1024 * 1024  # 256 MiB per worker
 WORKER_MAX_EXECS = 500
-WORKER_IDLE_TTL_SEC = 600.0
+WORKER_IDLE_TTL_SEC = 180.0
 WORKER_POOL_MAX_IDLE = 4
 HANDLE_MAX_SPILL_ROWS = 200
 HANDLE_MAX_SPILL_BYTES = 50 * 1024 * 1024
@@ -1946,18 +2020,20 @@ HEAP_MAX_VALUE_BYTES = 4 * 1024 * 1024
 ARTIFACT_MAX_BYTES = 2 * 1024 * 1024
 
 _FTS_SINGLETON: ace_fts.AceFtsEngine | None = None
+_FTS_CACHE_KEY: tuple[str, str] | None = None
 _FTS_LOCK = threading.Lock()
 
 
 def _get_fts_engine() -> ace_fts.AceFtsEngine:
-    global _FTS_SINGLETON
-    if _FTS_SINGLETON is None:
+    global _FTS_SINGLETON, _FTS_CACHE_KEY
+    cache_dir = ace_common.resolve_ace_cache_dir()
+    state_db = cache_dir / "ace_state.db"
+    key = (str(cache_dir), str(state_db))
+    if _FTS_SINGLETON is None or _FTS_CACHE_KEY != key:
         with _FTS_LOCK:
-            if _FTS_SINGLETON is None:
-                _FTS_SINGLETON = ace_fts.AceFtsEngine(
-                    str(ace_common.ACE_CACHE_DIR),
-                    str(ace_common.ACE_STATE_DB),
-                )
+            if _FTS_SINGLETON is None or _FTS_CACHE_KEY != key:
+                _FTS_SINGLETON = ace_fts.AceFtsEngine(key[0], key[1])
+                _FTS_CACHE_KEY = key
     return _FTS_SINGLETON
 
 
@@ -2484,20 +2560,98 @@ class _VmWorker:
 
 
 class _VmWorkerPool:
-    def __init__(self, max_idle: int = WORKER_POOL_MAX_IDLE) -> None:
+    def __init__(
+        self,
+        max_idle: int = WORKER_POOL_MAX_IDLE,
+        idle_ttl_sec: float = WORKER_IDLE_TTL_SEC,
+    ) -> None:
         self._lock = threading.Lock()
         self._idle: list[_VmWorker] = []
-        self._max_idle = max_idle
+        self._max_idle = max(1, int(max_idle))
+        self._idle_ttl_sec = max(0.05, float(idle_ttl_sec))
         self._shutdown = False
+        self._stop_ev = threading.Event()
+        self._reaper_thread: threading.Thread | None = None
+        self._prewarm_started = False
+
+    def _ensure_reaper_started_locked(self) -> None:
+        if self._reaper_thread is not None and self._reaper_thread.is_alive():
+            return
+        self._stop_ev.clear()
+        t = threading.Thread(target=self._reaper_loop, name="ace_vm_idle_reaper", daemon=True)
+        self._reaper_thread = t
+        t.start()
+
+    def _reaper_loop(self) -> None:
+        poll = min(15.0, max(0.05, self._idle_ttl_sec * 0.5))
+        while not self._stop_ev.wait(poll):
+            try:
+                self.reap_idle()
+            except Exception:
+                pass
+
+    def reap_idle(self) -> int:
+        now = time.time()
+        to_kill: list[_VmWorker] = []
+        with self._lock:
+            kept: list[_VmWorker] = []
+            for w in self._idle:
+                if (now - w.last_used_at) > self._idle_ttl_sec or not w.is_healthy():
+                    to_kill.append(w)
+                else:
+                    kept.append(w)
+            self._idle = kept
+        for w in to_kill:
+            w.terminate()
+        return len(to_kill)
+
+    def prewarm_async(self, delay_sec: float = 1.0) -> bool:
+        """Spawn 1 idle warm worker asynchronously on a daemon thread after `delay_sec` settle."""
+        with self._lock:
+            if self._shutdown or self._idle or self._prewarm_started:
+                return False
+            self._prewarm_started = True
+
+        def _bg_spawn() -> None:
+            try:
+                if delay_sec > 0 and self._stop_ev.wait(float(delay_sec)):
+                    return
+                with self._lock:
+                    if self._shutdown or self._idle:
+                        return
+                w = _VmWorker()
+                with self._lock:
+                    if self._shutdown or len(self._idle) >= self._max_idle:
+                        w.terminate()
+                        return
+                    self._idle.append(w)
+                    self._ensure_reaper_started_locked()
+            except Exception:
+                pass
+            finally:
+                with self._lock:
+                    self._prewarm_started = False
+
+        t = threading.Thread(target=_bg_spawn, name="ace_vm_prewarm", daemon=True)
+        t.start()
+        return True
 
     def acquire(self) -> tuple[_VmWorker, bool]:
         """Return (worker, was_warm)."""
+        to_kill: list[_VmWorker] = []
+        chosen: _VmWorker | None = None
+        now = time.time()
         with self._lock:
             while self._idle:
                 w = self._idle.pop()
-                if w.is_healthy():
-                    return w, True
-                w.terminate()
+                if (now - w.last_used_at) <= self._idle_ttl_sec and w.is_healthy():
+                    chosen = w
+                    break
+                to_kill.append(w)
+        for w in to_kill:
+            w.terminate()
+        if chosen is not None:
+            return chosen, True
         return _VmWorker(), False
 
     def release(self, worker: _VmWorker) -> None:
@@ -2507,8 +2661,10 @@ class _VmWorkerPool:
                 worker.terminate()
                 return
             self._idle.append(worker)
+            self._ensure_reaper_started_locked()
 
     def shutdown_all(self) -> None:
+        self._stop_ev.set()
         with self._lock:
             self._shutdown = True
             workers = list(self._idle)
@@ -2519,6 +2675,11 @@ class _VmWorkerPool:
 
 _WORKER_POOL = _VmWorkerPool()
 atexit.register(_WORKER_POOL.shutdown_all)
+
+
+def prewarm_worker_async(delay_sec: float = 1.0) -> bool:
+    """Public entrypoint for ace_mcp.py to pre-warm 1 idle VM worker after initialize."""
+    return _WORKER_POOL.prewarm_async(delay_sec=delay_sec)
 
 
 # ============================================================================
@@ -3334,25 +3495,35 @@ class _EvidenceCompiler:
 
 
 # ============================================================================
-# MULTI-LANGUAGE ERROR PARSER FOR P.verify_and_diagnose
+# MULTI-LANGUAGE CONTEXT-WINDOW ERROR PARSER FOR P.verify_and_diagnose
 # ============================================================================
 
 _ERR_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    # Python pytest FAILED summary: FAILED tests/test_a.py::TestCls::test_fn - AssertionError: ...
+    ("pytest_failed", re.compile(r"^\s*FAILED\s+([^\s:]+?\.py)(?:::([^\s]+))?(?:\s+-\s+(.+))?")),
     # Python traceback: File "path.py", line 123, in fn
     ("python_tb", re.compile(r'File\s+"([^"]+)",\s+line\s+(\d+)(?:,\s+in\s+([^\s]+))?')),
+    # TypeScript paren: src/a.ts(123,4): error TS2345: ... (MUST precede MSVC regex!)
+    ("ts_paren", re.compile(r"([^\s:()]+?\.[tj]sx?)\((\d+),\d+\):\s*error\s+(TS\d+:.*)")),
+    # TypeScript colon: src/a.ts:123:4 - error TS2345: ...
+    ("ts_colon", re.compile(r"([^\s:()]+?\.[tj]sx?):(\d+):\d+\s*-\s*error\s+(TS\d+:.*)")),
     # MSVC: path\file.cpp(123): error C2065: ... or file.cpp(123,4): error ...
     ("msvc", re.compile(r"([A-Za-z]:\\[^(\r\n]+|[^\s:()]+?\.[A-Za-z0-9_]+)\((\d+)(?:,\d+)?\)\s*:\s*(?:fatal\s+)?error\b(.*)", re.IGNORECASE)),
-    # TypeScript: src/a.ts(123,4): error TS2345: ...
-    ("ts_paren", re.compile(r"([^\s:()]+?\.[tj]sx?)\((\d+),\d+\):\s*error\s+(TS\d+:.*)")),
     # Rust: --> src/lib.rs:123:10
     ("rust", re.compile(r"-->\s+([^\s:]+):(\d+):(\d+)")),
     # Java stacktrace: at pkg.Cls.meth(File.java:123)
     ("java_stack", re.compile(r"\bat\s+[A-Za-z0-9_.$]+\(([^():\s]+\.java):(\d+)\)")),
-    # Generic GCC/Clang/Java/pytest/TS colon: path/file.ext:123[:col]: error/AssertionError/...
+    # Generic GCC/Clang/Java/Gradle/pytest/Go/TS colon: path/file.ext:123[:col]: error/AssertionError/...
     ("colon_diag", re.compile(
-        r"(?:^|\s)([A-Za-z]:\\[^\s:]+|[^\s:]+?\.(?:py|java|kt|c|h|cc|cpp|hpp|rs|go|ts|tsx|js|jsx|cs|glsl|vert|frag|comp)):(\d+)(?::\d+)?:\s*(.+)"
+        r"(?:^|\s)([A-Za-z]:\\[^\s:]+|[^\s:]+?\.(?:py|java|kt|kts|c|h|cc|cpp|cxx|hpp|rs|go|ts|tsx|js|jsx|cs|lua|glsl|vert|frag|comp)):(\d+)(?::\d+)?:\s*(.+)"
     )),
 ]
+
+_RUST_ERR_HDR_RE = re.compile(r"^\s*(error(?:\[E\d+\])?|warning(?:\[[^\]]+\])?):\s+(.+)")
+_RUST_HELP_RE = re.compile(r"^\s*(?:=\s*)?(help|note):\s+(.+)")
+_JAVA_CTX_RE = re.compile(r"^\s*(symbol|location)\s*:\s*(.+)")
+_GO_FAIL_TEST_RE = re.compile(r"^\s*---\s*FAIL:\s+([^\s(]+)")
+_STDLIB_FRAME_RE = re.compile(r"(?i)(?:site-packages|dist-packages|\\lib\\python|/lib/python|unittest[/\\]|_pytest[/\\]|pluggy[/\\])")
 
 _BLOCK_HDR_RE = re.compile(
     r"^\s*(?:case\s+.+:|default\s*:|switch\s*\(|if\s*[\(\s]|elif\s+|else\s*[:{]|for\s*[\(\s]|while\s*[\(\s]|match\s+|catch\s*\(|except\b|try\s*[:{]|def\s+|class\s+)"
@@ -3360,35 +3531,125 @@ _BLOCK_HDR_RE = re.compile(
 
 
 def _extract_error_sites(output_text: str) -> list[tuple[str, int, str]]:
-    """Extract unique (raw_path, line_no, detail) error sites from compiler/test output."""
-    sites: list[tuple[str, int, str]] = []
+    """Extract unique (raw_path, line_no, detail) error sites with multi-language context-window enrichment.
+
+    Supports Python/pytest (repo-local frames prioritized over site-packages/stdlib),
+    Rust/cargo (`error[E####]` above `-->` + `help:`/`note:` below), Java/javac/gradle
+    (`symbol:`/`location:` below), C/C++ MSVC/clang/gcc, TypeScript (`TS####` paren/colon +
+    indented continuation), and Go (`--- FAIL: TestName` + `file_test.go:N:`).
+    """
+    repo_sites: list[tuple[str, int, str]] = []
+    ext_sites: list[tuple[str, int, str]] = []
     seen: set[tuple[str, int]] = set()
     lines = output_text.splitlines()
+    active_go_test = ""
+
     for idx, ln in enumerate(lines):
+        m_go = _GO_FAIL_TEST_RE.match(ln)
+        if m_go:
+            active_go_test = m_go.group(1).strip()
+            continue
+
         for tag, rx in _ERR_PATTERNS:
             m = rx.search(ln)
             if not m:
                 continue
+
+            if tag == "pytest_failed":
+                raw_p = m.group(1).strip()
+                node_s = (m.group(2) or "").strip()
+                reason_s = (m.group(3) or "").strip()
+                # Check if already captured with exact line number; else emit line 1 placeholder with full test info
+                if any(k[0] == raw_p.replace("\\", "/").lower() for k in seen):
+                    break
+                detail = f"FAILED {raw_p}" + (f"::{node_s}" if node_s else "") + (f" - {reason_s}" if reason_s else "")
+                key = (raw_p.replace("\\", "/").lower(), 1)
+                seen.add(key)
+                repo_sites.append((raw_p, 1, detail[:280]))
+                break
+
             raw_p = m.group(1).strip()
             try:
                 line_no = int(m.group(2))
             except ValueError:
                 continue
             detail = ln.strip()[:220]
-            if tag == "python_tb" and idx + 1 < len(lines):
-                nxt = lines[idx + 1].strip()
-                if nxt:
-                    detail = f"{detail} | {nxt[:140]}"
+
+            if tag == "rust":
+                hdr_msg = ""
+                for back in range(1, 4):
+                    if idx - back >= 0:
+                        mh = _RUST_ERR_HDR_RE.match(lines[idx - back])
+                        if mh:
+                            hdr_msg = f"{mh.group(1)}: {mh.group(2).strip()}"
+                            break
+                notes: list[str] = []
+                for fwd in range(1, 6):
+                    if idx + fwd < len(lines):
+                        fl = lines[idx + fwd]
+                        if _RUST_ERR_HDR_RE.match(fl) or "-->" in fl:
+                            break
+                        mn = _RUST_HELP_RE.match(fl)
+                        if mn:
+                            notes.append(f"{mn.group(1)}: {mn.group(2).strip()[:100]}")
+                            if len(notes) >= 2:
+                                break
+                parts_r = [p for p in (hdr_msg, f"@ {raw_p}:{line_no}:{m.group(3)}", "; ".join(notes)) if p]
+                detail = " | ".join(parts_r)[:320]
+            elif tag in ("ts_paren", "ts_colon"):
+                cont: list[str] = []
+                for fwd in range(1, 4):
+                    if idx + fwd < len(lines):
+                        fl = lines[idx + fwd]
+                        if fl.startswith(("  ", "\t")) and fl.strip():
+                            cont.append(fl.strip()[:120])
+                        else:
+                            break
+                if cont:
+                    detail = f"{detail} | {' '.join(cont)}"[:320]
+            elif tag == "python_tb":
+                ctx_bits: list[str] = []
+                if idx + 1 < len(lines) and lines[idx + 1].strip():
+                    ctx_bits.append(lines[idx + 1].strip()[:140])
+                # Look forward up to 6 lines for final Exception line if this is the innermost frame
+                if idx + 2 < len(lines):
+                    nxt2 = lines[idx + 2].strip()
+                    if nxt2 and not nxt2.startswith("File ") and ":" in nxt2 and not nxt2.startswith("^"):
+                        ctx_bits.append(nxt2[:140])
+                if ctx_bits:
+                    detail = f"{detail} | {' | '.join(ctx_bits)}"[:320]
+            elif tag == "colon_diag":
+                if raw_p.lower().endswith(".java"):
+                    j_bits: list[str] = []
+                    for fwd in range(1, 5):
+                        if idx + fwd < len(lines):
+                            mj = _JAVA_CTX_RE.match(lines[idx + fwd])
+                            if mj:
+                                j_bits.append(f"{mj.group(1)}: {mj.group(2).strip()[:100]}")
+                    if j_bits:
+                        detail = f"{detail} | {'; '.join(j_bits)}"[:320]
+                elif raw_p.lower().endswith(".go") and active_go_test:
+                    detail = f"[{active_go_test}] {detail}"[:320]
+                elif raw_p.lower().endswith((".c", ".cc", ".cpp", ".cxx", ".h", ".hpp")):
+                    for fwd in range(1, 3):
+                        if idx + fwd < len(lines) and "note:" in lines[idx + fwd]:
+                            detail = f"{detail} | {lines[idx + fwd].strip()[:120]}"[:320]
+                            break
+
             key = (raw_p.replace("\\", "/").lower(), line_no)
             if key not in seen:
                 seen.add(key)
-                sites.append((raw_p, line_no, detail))
+                if tag == "python_tb" and _STDLIB_FRAME_RE.search(raw_p):
+                    ext_sites.append((raw_p, line_no, detail))
+                else:
+                    repo_sites.append((raw_p, line_no, detail))
             break
-    return sites
+
+    return repo_sites + ext_sites
 
 
 # ============================================================================
-# ACE v8.0 HARDENED PATH-JAIL, ATOMIC PATCH+VERIFY & SAFE READ-ONLY GUEST `G`
+# AntiLimity v0.1.1 HARDENED PATH-JAIL, ATOMIC PATCH+VERIFY & SAFE READ-ONLY GUEST `G`
 # ============================================================================
 
 _FILE_ATTRIBUTE_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
@@ -3412,6 +3673,8 @@ _ALLOWED_JAVAC_EXES = frozenset({"javac", "javac.exe"})
 _ALLOWED_CARGO_EXES = frozenset({"cargo", "cargo.exe"})
 _ALLOWED_GO_EXES = frozenset({"go", "go.exe"})
 _ALLOWED_NPM_EXES = frozenset({"npm", "npm.cmd"})
+_ALLOWED_TSC_EXES = frozenset({"tsc", "tsc.cmd", "tsc.exe"})
+_ALLOWED_DOTNET_EXES = frozenset({"dotnet", "dotnet.exe"})
 
 _UNITTEST_BOOL_FLAGS = frozenset({"-v", "--verbose", "-f", "--failfast", "-b", "--buffer", "-c", "--catch"})
 _UNITTEST_PATH_FLAGS = frozenset({"-s", "-t", "--start-directory", "--top-level-directory"})
@@ -3421,7 +3684,25 @@ _PYTEST_BOOL_FLAGS = frozenset({"-q", "-v", "-vv", "-x", "--no-header", "--color
 _PYTEST_TB_MODES = frozenset({"--tb=auto", "--tb=long", "--tb=short", "--tb=line", "--tb=native", "--tb=no"})
 
 _GO_TEST_BOOL_FLAGS = frozenset({"-v", "-short", "-race"})
-_CARGO_SAFE_FLAGS = frozenset({"--quiet", "--lib", "--bins", "--tests", "--no-fail-fast"})
+_GO_VET_BOOL_FLAGS = frozenset({"-v", "-n", "-x", "-json", "-race", "-all"})
+_GO_TAGS_RE = re.compile(r"^[A-Za-z0-9_,.-]+$")
+_CARGO_SAFE_FLAGS = frozenset({
+    "--quiet", "-q", "--verbose", "-v", "--locked", "--offline", "--frozen",
+    "--workspace", "--all-targets", "--all-features", "--no-default-features",
+    "--lib", "--bins", "--tests", "--examples", "--no-fail-fast",
+    "--message-format=short", "--message-format=human", "--message-format=json",
+})
+_CARGO_PKG_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+_CARGO_FEAT_RE = re.compile(r"^[A-Za-z0-9_.,:-]+$")
+_CARGO_CLIPPY_LINT_RE = re.compile(r"^[A-Za-z0-9_:-]+$")
+_TSC_SAFE_FLAGS = frozenset({
+    "--noEmit", "--pretty", "--strict", "--skipLibCheck",
+    "--noUnusedLocals", "--noUnusedParameters",
+})
+_DOTNET_BOOL_FLAGS = frozenset({"--no-restore", "--no-build", "--nologo", "--blame"})
+_DOTNET_CONFIGS = frozenset({"Debug", "Release"})
+_DOTNET_VERBOSITIES = frozenset({"q", "quiet", "m", "minimal", "n", "normal", "d", "detailed"})
+_DOTNET_FILTER_RE = re.compile(r"^[A-Za-z0-9_.=~-]+$")
 
 _NPM_SCRIPT_RE = re.compile(r"^[A-Za-z0-9:_-]+$")
 _CARGO_TEST_NAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_:.-]*$")
@@ -3430,31 +3711,8 @@ _BATCH_META_CHARS = ("%", "!", "^")
 
 
 def _is_reparse_or_link(path: str | Path) -> bool:
-    """Detect symlinks, NTFS junctions, and ANY Windows FILE_ATTRIBUTE_REPARSE_POINT."""
-    p_str = str(path)
-    try:
-        if os.path.islink(p_str):
-            return True
-        isj = getattr(os.path, "isjunction", None)
-        if callable(isj) and isj(p_str):
-            return True
-    except OSError:
-        return True
-    try:
-        st = os.lstat(p_str)
-        attrs = getattr(st, "st_file_attributes", None)
-        if attrs is not None:
-            if attrs & _FILE_ATTRIBUTE_REPARSE_POINT:
-                return True
-        elif os.name == "nt":
-            win_attrs = ctypes.windll.kernel32.GetFileAttributesW(p_str)
-            if win_attrs != 0xFFFFFFFF and (win_attrs & _FILE_ATTRIBUTE_REPARSE_POINT):
-                return True
-    except FileNotFoundError:
-        return False
-    except OSError:
-        return True
-    return False
+    """Delegate to Track F0 canonical fail-closed ace_common.is_reparse_or_link."""
+    return ace_common.is_reparse_or_link(path)
 
 
 def _is_subpath_norm(child: str, parent: str) -> bool:
@@ -3671,10 +3929,10 @@ def _resolve_bare_exe_on_path(
     if not raw_path:
         return None
     if os.name == "nt":
-        if exe_low.endswith((".exe", ".cmd")):
-            cand_names = (exe_low,)
-        elif exe_low == "npm":
-            cand_names = ("npm.exe", "npm.cmd")
+        if exe_low.endswith((".exe", ".cmd", ".bat")):
+            cand_names: tuple[str, ...] = (exe_low,)
+        elif exe_low in ("npm", "tsc"):
+            cand_names = (exe_low + ".exe", exe_low + ".cmd")
         else:
             cand_names = (exe_low + ".exe",)
     else:
@@ -3749,6 +4007,10 @@ def _classify_cmd_exe(
         return "go", None, exe_low
     if exe_low in _ALLOWED_NPM_EXES:
         return "npm", None, exe_low
+    if exe_low in _ALLOWED_TSC_EXES:
+        return "tsc", None, exe_low
+    if exe_low in _ALLOWED_DOTNET_EXES:
+        return "dotnet", None, exe_low
     raise PermissionError(f"CMD_JAIL_VIOLATION: executable {exe_tok!r} is not in positive verification allowlist")
 
 
@@ -3799,6 +4061,8 @@ def _validate_and_split_cmd(
             raise PermissionError(f"CMD_JAIL_VIOLATION: empty path arg in {orig_tok!r}")
         if "\x00" in val or _SHELL_META_RE.search(val):
             raise PermissionError(f"CMD_JAIL_VIOLATION: shell operator/redirection in arg {orig_tok!r}")
+        if "~" in val:
+            raise PermissionError(f"CMD_JAIL_VIOLATION: tilde '~' rejected in path arg {orig_tok!r}")
         if ".." in val:
             raise PermissionError(f"CMD_JAIL_VIOLATION: parent traversal '..' in arg {orig_tok!r}")
         if val.startswith("\\\\?\\") or val.startswith("\\\\.\\") or val.startswith("//?/") or val.startswith("//./"):
@@ -3808,6 +4072,8 @@ def _validate_and_split_cmd(
         rem_part = val[2:] if (len(val) >= 2 and val[0].isalpha() and val[1] == ":") else val
         if ":" in rem_part:
             raise PermissionError(f"CMD_JAIL_VIOLATION: ADS/colon path in arg {orig_tok!r}")
+        if rem_part not in (".", "./") and ace_common.has_unsafe_win_name_or_ads(rem_part):
+            raise PermissionError(f"CMD_JAIL_VIOLATION: unsafe Windows reserved name or ADS in arg {orig_tok!r}")
         if val.startswith("\\\\") or val.startswith("//"):
             _check_path_ancestors_in_jail(os.path.abspath(val), root_abs, real_root, orig_tok)
         elif (len(val) >= 3 and val[0].isalpha() and val[1] == ":" and val[2] in ("\\", "/")) or (
@@ -3975,93 +4241,286 @@ def _validate_and_split_cmd(
             raise PermissionError("CMD_JAIL_VIOLATION: javac requires at least one in-jail .java file")
 
     elif family == "cargo":
-        if len(tokens) < 2 or tokens[1] not in ("check", "test"):
+        if len(tokens) < 2 or tokens[1] not in ("check", "test", "clippy"):
             raise PermissionError(
-                f"CMD_JAIL_VIOLATION: cargo verification MUST be 'cargo {{check,test}}', got {tokens[1:2]!r}"
+                f"CMD_JAIL_VIOLATION: cargo verification MUST be 'cargo {{check,test,clippy}}', got {tokens[1:2]!r}"
             )
+        cargo_sub = tokens[1]
+        c_args = tokens[2:]
         seen_dd = False
-        for tok in tokens[2:]:
-            if ".." in tok:
-                raise PermissionError(f"CMD_JAIL_VIOLATION: '..' rejected in cargo arg {tok!r}")
+        i_c = 0
+        while i_c < len(c_args):
+            tok = c_args[i_c]
+            if ".." in tok or tok.startswith(("@", "/")):
+                raise PermissionError(f"CMD_JAIL_VIOLATION: disallowed cargo arg {tok!r}")
+            is_drive_rel = len(tok) >= 2 and tok[0].isalpha() and tok[1] == ":" and (len(tok) == 2 or tok[2] != ":")
             if not seen_dd:
                 if tok == "--":
                     seen_dd = True
+                    i_c += 1
                     continue
                 if tok in _CARGO_SAFE_FLAGS:
+                    i_c += 1
+                    continue
+                if tok == "--message-format":
+                    if i_c + 1 >= len(c_args) or c_args[i_c + 1] not in ("short", "human", "json"):
+                        raise PermissionError(f"CMD_JAIL_VIOLATION: invalid cargo --message-format: {c_args[i_c:i_c+2]!r}")
+                    i_c += 2
+                    continue
+                if tok in ("-p", "--package"):
+                    if i_c + 1 >= len(c_args) or c_args[i_c + 1].startswith("-") or not _CARGO_PKG_RE.fullmatch(c_args[i_c + 1]) or ".." in c_args[i_c + 1]:
+                        raise PermissionError(f"CMD_JAIL_VIOLATION: invalid cargo {tok} value: {c_args[i_c:i_c+2]!r}")
+                    i_c += 2
+                    continue
+                if tok.startswith("--package="):
+                    val = tok.split("=", 1)[1]
+                    if not val or val.startswith("-") or not _CARGO_PKG_RE.fullmatch(val) or ".." in val:
+                        raise PermissionError(f"CMD_JAIL_VIOLATION: invalid cargo --package value: {tok!r}")
+                    i_c += 1
+                    continue
+                if tok == "--features":
+                    if i_c + 1 >= len(c_args) or c_args[i_c + 1].startswith("-") or not _CARGO_FEAT_RE.fullmatch(c_args[i_c + 1]) or ".." in c_args[i_c + 1]:
+                        raise PermissionError(f"CMD_JAIL_VIOLATION: invalid cargo --features value: {c_args[i_c:i_c+2]!r}")
+                    i_c += 2
+                    continue
+                if tok.startswith("--features="):
+                    val = tok.split("=", 1)[1]
+                    if not val or val.startswith("-") or not _CARGO_FEAT_RE.fullmatch(val) or ".." in val:
+                        raise PermissionError(f"CMD_JAIL_VIOLATION: invalid cargo --features value: {tok!r}")
+                    i_c += 1
                     continue
                 if tok.startswith("-"):
                     raise PermissionError(f"CMD_JAIL_VIOLATION: flag {tok!r} is not in cargo positive allowlist")
-                if not _CARGO_TEST_NAME_RE.fullmatch(tok) or (
-                    len(tok) >= 2 and tok[0].isalpha() and tok[1] == ":" and (len(tok) == 2 or tok[2] != ":")
-                ):
+                if cargo_sub == "clippy":
+                    raise PermissionError(f"CMD_JAIL_VIOLATION: positional arg {tok!r} rejected for cargo clippy")
+                if not _CARGO_TEST_NAME_RE.fullmatch(tok) or is_drive_rel:
                     raise PermissionError(f"CMD_JAIL_VIOLATION: invalid cargo filter arg {tok!r}")
+                i_c += 1
             else:
-                if (
-                    tok.startswith("-")
-                    or not _CARGO_TEST_NAME_RE.fullmatch(tok)
-                    or (len(tok) >= 2 and tok[0].isalpha() and tok[1] == ":" and (len(tok) == 2 or tok[2] != ":"))
-                ):
+                if cargo_sub == "clippy":
+                    if tok in ("-D", "-W", "-A", "-F"):
+                        if i_c + 1 >= len(c_args):
+                            raise PermissionError(f"CMD_JAIL_VIOLATION: cargo clippy {tok!r} requires a lint name")
+                        lint_nm = c_args[i_c + 1]
+                        lint_dr = len(lint_nm) >= 2 and lint_nm[0].isalpha() and lint_nm[1] == ":" and (len(lint_nm) == 2 or lint_nm[2] != ":")
+                        if lint_nm.startswith("-") or not _CARGO_CLIPPY_LINT_RE.fullmatch(lint_nm) or ".." in lint_nm or lint_dr:
+                            raise PermissionError(f"CMD_JAIL_VIOLATION: invalid cargo clippy lint {lint_nm!r}")
+                        i_c += 2
+                        continue
+                    raise PermissionError(f"CMD_JAIL_VIOLATION: cargo clippy post-'--' arg {tok!r} not in positive allowlist")
+                if tok.startswith("-") or not _CARGO_TEST_NAME_RE.fullmatch(tok) or is_drive_rel:
                     raise PermissionError(f"CMD_JAIL_VIOLATION: invalid cargo post-'--' arg {tok!r}")
+                i_c += 1
 
     elif family == "go":
-        if len(tokens) < 2 or tokens[1] != "test":
+        if len(tokens) < 2 or tokens[1] not in ("test", "vet"):
             raise PermissionError(
-                f"CMD_JAIL_VIOLATION: go verification MUST be 'go test', got {tokens[1:2]!r}"
+                f"CMD_JAIL_VIOLATION: go verification MUST be 'go {{test,vet}}', got {tokens[1:2]!r}"
             )
+        go_sub = tokens[1]
         args = tokens[2:]
         i = 0
-        while i < len(args):
-            tok = args[i]
-            if tok in _GO_TEST_BOOL_FLAGS:
+        if go_sub == "vet":
+            while i < len(args):
+                tok = args[i]
+                if tok.startswith(("@", "/")):
+                    raise PermissionError(f"CMD_JAIL_VIOLATION: disallowed go vet arg {tok!r}")
+                if tok in _GO_VET_BOOL_FLAGS:
+                    i += 1
+                    continue
+                if tok == "-tags":
+                    if i + 1 >= len(args) or args[i + 1].startswith("-") or not _GO_TAGS_RE.fullmatch(args[i + 1]) or ".." in args[i + 1]:
+                        raise PermissionError(f"CMD_JAIL_VIOLATION: invalid go vet -tags: {args[i:i+2]!r}")
+                    i += 2
+                    continue
+                if tok.startswith("-tags="):
+                    _, val = tok.split("=", 1)
+                    if not val or val.startswith("-") or not _GO_TAGS_RE.fullmatch(val) or ".." in val:
+                        raise PermissionError(f"CMD_JAIL_VIOLATION: invalid go vet -tags: {tok!r}")
+                    i += 1
+                    continue
+                if tok.startswith("-"):
+                    raise PermissionError(f"CMD_JAIL_VIOLATION: flag {tok!r} is not in go vet positive allowlist")
+                if tok in ("./...", "."):
+                    i += 1
+                    continue
+                if tok.startswith("./") and tok.endswith("/..."):
+                    sub_pkg = tok[2:-4]
+                    if not sub_pkg or ".." in sub_pkg:
+                        raise PermissionError(f"CMD_JAIL_VIOLATION: invalid go package pattern {tok!r}")
+                    _check_arg_path_val(sub_pkg, tok)
+                    i += 1
+                    continue
+                _check_arg_path_val(tok, tok)
                 i += 1
+        else:
+            while i < len(args):
+                tok = args[i]
+                if tok.startswith(("@", "/")):
+                    raise PermissionError(f"CMD_JAIL_VIOLATION: disallowed go test arg {tok!r}")
+                if tok in _GO_TEST_BOOL_FLAGS:
+                    i += 1
+                    continue
+                if tok == "-run":
+                    if i + 1 >= len(args):
+                        raise PermissionError("CMD_JAIL_VIOLATION: missing value for go test '-run'")
+                    _check_filter_val(args[i + 1], "-run", allow_spaces=False)
+                    i += 2
+                    continue
+                if tok.startswith("-run="):
+                    _, val = tok.split("=", 1)
+                    _check_filter_val(val, "-run", allow_spaces=False)
+                    i += 1
+                    continue
+                if tok == "-count":
+                    if i + 1 >= len(args) or not re.fullmatch(r"\d+", args[i + 1]):
+                        raise PermissionError(f"CMD_JAIL_VIOLATION: go test -count requires digits: {args[i:i+2]!r}")
+                    i += 2
+                    continue
+                if tok.startswith("-count="):
+                    _, val = tok.split("=", 1)
+                    if not re.fullmatch(r"\d+", val):
+                        raise PermissionError(f"CMD_JAIL_VIOLATION: go test -count requires digits: {tok!r}")
+                    i += 1
+                    continue
+                if tok == "-timeout":
+                    if i + 1 >= len(args) or not _GO_TIMEOUT_RE.fullmatch(args[i + 1]):
+                        raise PermissionError(f"CMD_JAIL_VIOLATION: invalid go test -timeout: {args[i:i+2]!r}")
+                    i += 2
+                    continue
+                if tok.startswith("-timeout="):
+                    _, val = tok.split("=", 1)
+                    if not _GO_TIMEOUT_RE.fullmatch(val):
+                        raise PermissionError(f"CMD_JAIL_VIOLATION: invalid go test -timeout: {tok!r}")
+                    i += 1
+                    continue
+                if tok.startswith("-"):
+                    raise PermissionError(f"CMD_JAIL_VIOLATION: flag {tok!r} is not in go test positive allowlist")
+                if tok in ("./...", "."):
+                    i += 1
+                    continue
+                if tok.startswith("./") and tok.endswith("/..."):
+                    sub_pkg = tok[2:-4]
+                    if not sub_pkg or ".." in sub_pkg:
+                        raise PermissionError(f"CMD_JAIL_VIOLATION: invalid go package pattern {tok!r}")
+                    _check_arg_path_val(sub_pkg, tok)
+                    i += 1
+                    continue
+                _check_arg_path_val(tok, tok)
+                i += 1
+
+    elif family == "tsc":
+        if raw_str_input is not None and any(ch in raw_str_input for ch in _BATCH_META_CHARS):
+            raise PermissionError(f"CMD_JAIL_VIOLATION: batch expansion char rejected in tsc cmd {raw_str_input!r}")
+        args_t = tokens[1:]
+        has_no_emit = False
+        i_t = 0
+        while i_t < len(args_t):
+            tok = args_t[i_t]
+            if any(ch in tok for ch in _BATCH_META_CHARS) or tok.startswith(("@", "/")):
+                raise PermissionError(f"CMD_JAIL_VIOLATION: disallowed tsc arg {tok!r}")
+            if tok == "--noEmit":
+                has_no_emit = True
+                i_t += 1
                 continue
-            if tok == "-run":
-                if i + 1 >= len(args):
-                    raise PermissionError("CMD_JAIL_VIOLATION: missing value for go test '-run'")
-                _check_filter_val(args[i + 1], "-run", allow_spaces=False)
-                i += 2
+            if tok in _TSC_SAFE_FLAGS:
+                i_t += 1
                 continue
-            if tok.startswith("-run="):
+            if tok in ("-p", "--project"):
+                if i_t + 1 >= len(args_t):
+                    raise PermissionError(f"CMD_JAIL_VIOLATION: tsc {tok!r} requires in-jail tsconfig.json path")
+                val = args_t[i_t + 1]
+                if val.startswith(("-", "@", "/")) or any(ch in val for ch in _BATCH_META_CHARS):
+                    raise PermissionError(f"CMD_JAIL_VIOLATION: invalid tsc {tok!r} path {val!r}")
+                _check_arg_path_val(val, val)
+                if not (val.lower().endswith(".json") or val == "."):
+                    raise PermissionError(f"CMD_JAIL_VIOLATION: tsc {tok!r} target must be tsconfig .json: {val!r}")
+                i_t += 2
+                continue
+            if tok.startswith("--project="):
                 _, val = tok.split("=", 1)
-                _check_filter_val(val, "-run", allow_spaces=False)
-                i += 1
-                continue
-            if tok == "-count":
-                if i + 1 >= len(args) or not re.fullmatch(r"\d+", args[i + 1]):
-                    raise PermissionError(f"CMD_JAIL_VIOLATION: go test -count requires digits: {args[i:i+2]!r}")
-                i += 2
-                continue
-            if tok.startswith("-count="):
-                _, val = tok.split("=", 1)
-                if not re.fullmatch(r"\d+", val):
-                    raise PermissionError(f"CMD_JAIL_VIOLATION: go test -count requires digits: {tok!r}")
-                i += 1
-                continue
-            if tok == "-timeout":
-                if i + 1 >= len(args) or not _GO_TIMEOUT_RE.fullmatch(args[i + 1]):
-                    raise PermissionError(f"CMD_JAIL_VIOLATION: invalid go test -timeout: {args[i:i+2]!r}")
-                i += 2
-                continue
-            if tok.startswith("-timeout="):
-                _, val = tok.split("=", 1)
-                if not _GO_TIMEOUT_RE.fullmatch(val):
-                    raise PermissionError(f"CMD_JAIL_VIOLATION: invalid go test -timeout: {tok!r}")
-                i += 1
+                if not val or val.startswith(("-", "@", "/")) or any(ch in val for ch in _BATCH_META_CHARS):
+                    raise PermissionError(f"CMD_JAIL_VIOLATION: invalid tsc --project path {tok!r}")
+                _check_arg_path_val(val, tok)
+                if not (val.lower().endswith(".json") or val == "."):
+                    raise PermissionError(f"CMD_JAIL_VIOLATION: tsc --project target must be tsconfig .json: {tok!r}")
+                i_t += 1
                 continue
             if tok.startswith("-"):
-                raise PermissionError(f"CMD_JAIL_VIOLATION: flag {tok!r} is not in go test positive allowlist")
-            if tok in ("./...", "."):
-                i += 1
-                continue
-            if tok.startswith("./") and tok.endswith("/..."):
-                sub_pkg = tok[2:-4]
-                if not sub_pkg or ".." in sub_pkg:
-                    raise PermissionError(f"CMD_JAIL_VIOLATION: invalid go package pattern {tok!r}")
-                _check_arg_path_val(sub_pkg, tok)
-                i += 1
-                continue
+                raise PermissionError(f"CMD_JAIL_VIOLATION: flag {tok!r} is not in tsc positive allowlist")
+            if not tok.lower().endswith((".ts", ".tsx")):
+                raise PermissionError(f"CMD_JAIL_VIOLATION: tsc positional arg rejected: {tok!r}")
             _check_arg_path_val(tok, tok)
-            i += 1
+            i_t += 1
+        if not has_no_emit:
+            raise PermissionError("CMD_JAIL_VIOLATION: tsc verification MUST include '--noEmit'")
+
+    elif family == "dotnet":
+        if len(tokens) < 2 or tokens[1] not in ("test", "build"):
+            raise PermissionError(
+                f"CMD_JAIL_VIOLATION: dotnet verification MUST be 'dotnet {{test,build}} --no-restore', got {tokens[1:2]!r}"
+            )
+        args_d = tokens[2:]
+        for _t in args_d:
+            if _t.startswith(("@", "/")):
+                raise PermissionError(f"CMD_JAIL_VIOLATION: dotnet @responsefile or '/' switch blocked: {_t!r}")
+        has_no_restore = False
+        proj_count = 0
+        i_d = 0
+        while i_d < len(args_d):
+            tok = args_d[i_d]
+            if tok == "--no-restore":
+                has_no_restore = True
+                i_d += 1
+                continue
+            if tok in _DOTNET_BOOL_FLAGS:
+                i_d += 1
+                continue
+            if tok in ("-c", "--configuration"):
+                if i_d + 1 >= len(args_d) or args_d[i_d + 1] not in _DOTNET_CONFIGS:
+                    raise PermissionError(f"CMD_JAIL_VIOLATION: dotnet {tok!r} must be Debug|Release")
+                i_d += 2
+                continue
+            if tok.startswith("--configuration="):
+                _, val = tok.split("=", 1)
+                if val not in _DOTNET_CONFIGS:
+                    raise PermissionError(f"CMD_JAIL_VIOLATION: dotnet --configuration must be Debug|Release: {tok!r}")
+                i_d += 1
+                continue
+            if tok in ("-v", "--verbosity"):
+                if i_d + 1 >= len(args_d) or args_d[i_d + 1] not in _DOTNET_VERBOSITIES:
+                    raise PermissionError(f"CMD_JAIL_VIOLATION: invalid dotnet {tok!r} value")
+                i_d += 2
+                continue
+            if tok.startswith("--verbosity="):
+                _, val = tok.split("=", 1)
+                if val not in _DOTNET_VERBOSITIES:
+                    raise PermissionError(f"CMD_JAIL_VIOLATION: invalid dotnet --verbosity value: {tok!r}")
+                i_d += 1
+                continue
+            if tok == "--filter":
+                if i_d + 1 >= len(args_d):
+                    raise PermissionError("CMD_JAIL_VIOLATION: missing value for dotnet '--filter'")
+                fval = args_d[i_d + 1]
+                if not fval or fval.startswith(("-", "@", "/")) or ".." in fval or not _DOTNET_FILTER_RE.fullmatch(fval):
+                    raise PermissionError(f"CMD_JAIL_VIOLATION: invalid dotnet --filter value {fval!r}")
+                i_d += 2
+                continue
+            if tok.startswith("--filter="):
+                _, fval = tok.split("=", 1)
+                if not fval or fval.startswith(("-", "@", "/")) or ".." in fval or not _DOTNET_FILTER_RE.fullmatch(fval):
+                    raise PermissionError(f"CMD_JAIL_VIOLATION: invalid dotnet --filter value {tok!r}")
+                i_d += 1
+                continue
+            if tok.startswith("-"):
+                raise PermissionError(f"CMD_JAIL_VIOLATION: flag {tok!r} is not in dotnet positive allowlist")
+            if not tok.lower().endswith((".csproj", ".sln")) or proj_count >= 1:
+                raise PermissionError(f"CMD_JAIL_VIOLATION: dotnet accepts at most one in-jail .csproj/.sln target: {tok!r}")
+            _check_arg_path_val(tok, tok)
+            proj_count += 1
+            i_d += 1
+        if not has_no_restore:
+            raise PermissionError("CMD_JAIL_VIOLATION: dotnet verification MUST include '--no-restore'")
 
     elif family == "npm":
         if raw_str_input is not None and any(ch in raw_str_input for ch in _BATCH_META_CHARS):
@@ -4116,7 +4575,7 @@ def _validate_and_split_cmd(
             u_args = tokens[3:]
             if not u_args or "discover" in u_args or not unittest_has_explicit_target:
                 needs_subtree_scan = True
-    elif family in ("go", "cargo", "npm"):
+    elif family in ("go", "cargo", "npm", "tsc", "dotnet"):
         needs_subtree_scan = True
     if needs_subtree_scan:
         _assert_no_reparse_in_subtree(root_abs)
@@ -4140,24 +4599,54 @@ PATCH_VERIFY_SCHEMA_HINT = (
 
 
 class AtomicPatchAndVerify:
-    """Zero-echo declarative multi-file transactional editor + fused compiler/test verifier (ACE v8.0)."""
+    """Zero-echo declarative multi-file transactional editor + fused compiler/test verifier (AntiLimity v0.1.1)."""
 
     _DIAG_RE = re.compile(
         r"(?i)(?:SyntaxError|IndentationError|TabError|AssertionError|FAILED|FAIL:|ERROR:|"
-        r"error:|Traceback \(most recent call last\)|File \"[^\"]+\", line \d+|\berror\s+[A-Z]\d+)"
+        r"error:|Traceback \(most recent call last\)|File \"[^\"]+\", line \d+|\berror\s+[A-Z]\d+|\berror\[E\d+\])"
     )
+    _TS_AUTO_EXT_LANG: dict[str, str] = {
+        ".java": "java",
+        ".c": "c",
+        ".h": "cpp",
+        ".cc": "cpp",
+        ".cpp": "cpp",
+        ".cxx": "cpp",
+        ".hpp": "cpp",
+        ".cs": "c_sharp",
+        ".ts": "typescript",
+        ".tsx": "tsx",
+        ".js": "javascript",
+        ".jsx": "javascript",
+        ".mjs": "javascript",
+        ".cjs": "javascript",
+        ".rs": "rust",
+        ".go": "go",
+        ".kt": "kotlin",
+        ".lua": "lua",
+        ".glsl": "glsl",
+        ".vert": "glsl",
+        ".frag": "glsl",
+        ".comp": "glsl",
+        ".vsh": "glsl",
+        ".fsh": "glsl",
+        ".wgsl": "wgsl",
+    }
+    _PREPROC_EXTS: frozenset[str] = frozenset({".c", ".h", ".cc", ".cpp", ".cxx", ".hpp", ".glsl", ".vert", ".frag", ".comp", ".vsh", ".fsh"})
 
     def __init__(
         self,
         repo_root: str | Path,
         jail_root: str | Path | None = None,
         readonly: bool = False,
+        branch_id: str = "",
     ) -> None:
         self.repo_root = Path(repo_root).resolve()
         self.jail_root = Path(jail_root).resolve() if jail_root else self.repo_root
         self.active_root = self.jail_root
         self._has_cow = os.path.normcase(str(self.jail_root)) != os.path.normcase(str(self.repo_root))
         self.readonly = bool(readonly)
+        self.branch_id = str(branch_id or "").strip()
 
     def _resolve_jailed(self, raw_path: str) -> tuple[Path, str]:
         return _validate_jailed_path(raw_path, self.active_root, allow_root=False)
@@ -4279,26 +4768,110 @@ class AtomicPatchAndVerify:
         out_text = "".join(f"{ln}{ev}" for ln, ev in patched_pairs)
         return out_text, hunk_summaries
 
-    def _run_auto_check(self, touched_files: list[tuple[Path, str]]) -> tuple[bool, list[str]]:
+    @classmethod
+    def _ts_first_syntax_error(cls, raw_bytes: bytes, ext: str, rel: str) -> str | None:
+        lang = cls._TS_AUTO_EXT_LANG.get(ext)
+        if not lang:
+            return None
+        try:
+            parser = ace_common.get_ts_parser(lang)
+        except Exception:
+            parser = None
+        if parser is None:
+            return None
+        try:
+            tree = parser.parse(raw_bytes)
+        except Exception:
+            return None
+        root = getattr(tree, "root_node", None)
+        if root is None or not getattr(root, "has_error", False):
+            return None
+        src_text = _decode_bytes_safe(raw_bytes)
+        src_lines = [p[0] for p in _split_lines_exact(src_text)]
+        # Walk for first genuine ERROR or is_missing node (with preprocessor-macro FP shield on .h/.hpp/.glsl)
+        stack = [root]
+        while stack:
+            nd = stack.pop()
+            if getattr(nd, "type", "") == "ERROR" or getattr(nd, "is_missing", False):
+                ln = int(nd.start_point[0]) + 1
+                col = int(nd.start_point[1]) + 1
+                if ext in cls._PREPROC_EXTS:
+                    line_s = src_lines[ln - 1].lstrip() if 1 <= ln <= len(src_lines) else ""
+                    prev_s = src_lines[ln - 2].rstrip() if 2 <= ln <= len(src_lines) else ""
+                    if line_s.startswith("#") or prev_s.endswith("\\"):
+                        continue
+                    parent = getattr(nd, "parent", None)
+                    p_type = getattr(parent, "type", "") if parent is not None else ""
+                    if "preproc" in p_type:
+                        continue
+                snip = cls._enclosing_snippet(src_lines, ln, radius=2)
+                kind_lbl = "MISSING_TOKEN" if getattr(nd, "is_missing", False) else "SYNTAX_ERROR"
+                return f"{kind_lbl} {rel}:L{ln}:C{col} ({lang} AST)\n{snip}"
+            children = getattr(nd, "children", ()) or ()
+            for ch in reversed(children):
+                if getattr(ch, "has_error", False) or getattr(ch, "is_missing", False) or getattr(ch, "type", "") == "ERROR":
+                    stack.append(ch)
+        return None
+
+    def _run_auto_check(
+        self,
+        touched_files: list[tuple[Path, str]],
+        *,
+        in_memory_bytes: dict[str, bytes] | None = None,
+        run_tier2: bool = True,
+    ) -> tuple[bool, list[str]]:
+        """Tier-1 instant offline checks (<2 ms/file) + Tier-2 optional system-PATH checks (SEC-3 safe env)."""
         errors: list[str] = []
+        safe_env: dict[str, str] | None = None
+
         for fp, rel in touched_files:
             ext = fp.suffix.lower()
-            if ext == ".py":
+            raw_b = in_memory_bytes[rel] if (in_memory_bytes is not None and rel in in_memory_bytes) else fp.read_bytes()
+            body_b = raw_b[3:] if raw_b.startswith(b"\xef\xbb\xbf") else raw_b
+
+            # Tier-1 instant zero-subprocess checks
+            if ext in (".py", ".pyw"):
                 try:
-                    raw_b = fp.read_bytes()
-                    src = (raw_b[3:] if raw_b.startswith(b"\xef\xbb\xbf") else raw_b).decode("utf-8")
+                    src = body_b.decode("utf-8")
                     compile(src, str(fp), "exec")
                 except SyntaxError as exc:
                     ln = exc.lineno or 1
-                    src_lines = [p[0] for p in _split_lines_exact(fp.read_text(encoding="utf-8-sig", errors="replace"))]
+                    src_lines = [p[0] for p in _split_lines_exact(body_b.decode("utf-8", errors="replace"))]
                     snip = self._enclosing_snippet(src_lines, ln, radius=2)
                     errors.append(f"SYNTAX_ERROR {rel}:L{ln}:{exc.offset or 0} {exc.msg}\n{snip}")
-            elif ext == ".json":
+                continue
+            if ext == ".json":
                 try:
-                    json.loads(fp.read_text(encoding="utf-8-sig"))
+                    json.loads(body_b.decode("utf-8"))
                 except json.JSONDecodeError as exc:
                     errors.append(f"JSON_ERROR {rel}:L{exc.lineno}:C{exc.colno} {exc.msg}")
-            elif ext in (".js", ".mjs", ".cjs"):
+                continue
+            if ext == ".toml":
+                try:
+                    import tomllib  # Python 3.11+ stdlib
+                    tomllib.loads(body_b.decode("utf-8"))
+                except ImportError:
+                    pass
+                except Exception as exc:
+                    errors.append(f"TOML_ERROR {rel}: {exc}")
+                continue
+            if ext == ".xml":
+                try:
+                    import xml.etree.ElementTree as ET
+                    ET.fromstring(body_b.decode("utf-8", errors="replace"))
+                except Exception as exc:
+                    errors.append(f"XML_ERROR {rel}: {exc}")
+                continue
+
+            ts_err = self._ts_first_syntax_error(body_b, ext, rel)
+            if ts_err:
+                errors.append(ts_err)
+                continue
+
+            # Tier-2 optional local toolchain checks (strictly on disk & outside jail/repo via SEC-3 safe env!)
+            if not run_tier2 or in_memory_bytes is not None:
+                continue
+            if ext in (".js", ".mjs", ".cjs"):
                 node_exe = _resolve_bare_exe_on_path(
                     "node",
                     os.path.abspath(str(self.active_root)),
@@ -4307,16 +4880,72 @@ class AtomicPatchAndVerify:
                     os.path.realpath(str(self.repo_root)),
                 )
                 if node_exe:
+                    if safe_env is None:
+                        safe_env = _build_safe_subprocess_env()
                     p = subprocess.run(
                         [node_exe, "--check", str(fp)],
                         cwd=str(self.active_root),
-                        env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+                        env=safe_env,
                         stdin=subprocess.DEVNULL,
                         capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10,
                         creationflags=CREATE_NO_WINDOW,
                     )
                     if p.returncode != 0:
                         errors.append(f"NODE_SYNTAX_ERROR {rel}: {(p.stderr or p.stdout).strip()[:400]}")
+            elif ext in (".ps1", ".psm1") and os.name == "nt":
+                ps_exe = _resolve_bare_exe_on_path(
+                    "powershell",
+                    os.path.abspath(str(self.active_root)),
+                    os.path.realpath(str(self.active_root)),
+                    os.path.abspath(str(self.repo_root)),
+                    os.path.realpath(str(self.repo_root)),
+                )
+                if ps_exe:
+                    if safe_env is None:
+                        safe_env = _build_safe_subprocess_env()
+                    ps_env = {**safe_env, "ACE_PS_TARGET": str(fp)}
+                    ps_script = (
+                        "$t=$null;$e=$null;"
+                        "[void][System.Management.Automation.Language.Parser]::ParseFile($env:ACE_PS_TARGET,[ref]$t,[ref]$e);"
+                        "if($e -and $e.Count -gt 0){$e|ForEach-Object{Write-Output ('L'+$_.Extent.StartLineNumber+': '+$_.Message)};exit 1}"
+                    )
+                    try:
+                        p = subprocess.run(
+                            [ps_exe, "-NoProfile", "-Command", ps_script],
+                            cwd=str(self.active_root),
+                            env=ps_env,
+                            stdin=subprocess.DEVNULL,
+                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5,
+                            creationflags=CREATE_NO_WINDOW,
+                        )
+                        if p.returncode != 0:
+                            errors.append(f"PS1_SYNTAX_ERROR {rel}: {(p.stdout or p.stderr).strip()[:400]}")
+                    except subprocess.TimeoutExpired:
+                        pass
+            elif ext in (".vert", ".frag", ".comp"):
+                gv_exe = _resolve_bare_exe_on_path(
+                    "glslangValidator",
+                    os.path.abspath(str(self.active_root)),
+                    os.path.realpath(str(self.active_root)),
+                    os.path.abspath(str(self.repo_root)),
+                    os.path.realpath(str(self.repo_root)),
+                )
+                if gv_exe:
+                    if safe_env is None:
+                        safe_env = _build_safe_subprocess_env()
+                    try:
+                        p = subprocess.run(
+                            [gv_exe, str(fp)],
+                            cwd=str(self.active_root),
+                            env=safe_env,
+                            stdin=subprocess.DEVNULL,
+                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5,
+                            creationflags=CREATE_NO_WINDOW,
+                        )
+                        if p.returncode != 0:
+                            errors.append(f"GLSL_ERROR {rel}: {(p.stdout or p.stderr).strip()[:400]}")
+                    except subprocess.TimeoutExpired:
+                        pass
         return (len(errors) == 0), errors
 
     def _rollback_files(
@@ -4362,9 +4991,15 @@ class AtomicPatchAndVerify:
         rollback_on_fail: bool = True,
         timeout: float = 30.0,
         is_ro_subagent: bool = False,
+        branch_id: str = "",
     ) -> dict[str, Any]:
         t0 = time.perf_counter()
-        if self.readonly or is_ro_subagent:
+        eff_branch_id = str(branch_id or self.branch_id or "").strip()
+        is_dry_run = (
+            (isinstance(cmd, str) and cmd.strip().lower() in ("dry_run", "--dry-run"))
+            or (isinstance(cmd, (list, tuple)) and len(cmd) == 1 and str(cmd[0]).strip().lower() in ("dry_run", "--dry-run"))
+        )
+        if (self.readonly or is_ro_subagent) and not is_dry_run:
             return {
                 "ok": False,
                 "phase": "validate",
@@ -4374,14 +5009,14 @@ class AtomicPatchAndVerify:
                 "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3),
             }
 
-        planned: list[tuple[Path, str, bytes | None, bytes, list[dict[str, Any]]]] = []
+        planned: list[tuple[Path, str, bytes | None, bytes, list[dict[str, Any]], str, str]] = []
         cow_staged: list[str] = []
         seen_paths: set[str] = set()
         validated_argv: list[str] | None = None
         try:
             if not isinstance(edits, list) or not edits:
                 raise ValueError(f"'edits' must be a non-empty list of {{path, ops}} objects.\n{PATCH_VERIFY_SCHEMA_HINT}")
-            if cmd is not None and cmd != "" and cmd != []:
+            if not is_dry_run and cmd is not None and cmd != "" and cmd != []:
                 validated_argv = _validate_and_split_cmd(cmd, self.active_root, repo_root=self.repo_root)
             tombstone_keys: set[str] = set()
             if self._has_cow:
@@ -4427,7 +5062,7 @@ class AtomicPatchAndVerify:
                 raw_text = body_bytes.decode("utf-8")
                 new_text, hunks = self._apply_ops_to_text(rel, raw_text, ops)
                 new_bytes = (b"\xef\xbb\xbf" if has_bom else b"") + new_text.encode("utf-8")
-                planned.append((abs_p, rel, orig_bytes_for_rb, new_bytes, hunks))
+                planned.append((abs_p, rel, orig_bytes_for_rb, new_bytes, hunks, raw_text, new_text))
         except Exception as exc:
             return {
                 "ok": False,
@@ -4438,10 +5073,59 @@ class AtomicPatchAndVerify:
                 "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3),
             }
 
+        # Atomic Dry-Run Preview: 0 bytes written to disk, full Tier-1 in-memory syntax check + unified diff!
+        if is_dry_run:
+            in_mem = {rel: new_bytes for _ap, rel, _ob, new_bytes, _hk, _ot, _nt in planned}
+            auto_ok, auto_errs = (
+                self._run_auto_check([(p[0], p[1]) for p in planned], in_memory_bytes=in_mem, run_tier2=False)
+                if auto_check
+                else (True, [])
+            )
+            diff_chunks: list[str] = []
+            diff_summary_dry: list[dict[str, Any]] = []
+            for abs_p, rel, _ob, _nb, hunks, raw_t, new_t in planned:
+                ud = list(
+                    difflib.unified_diff(
+                        raw_t.splitlines(keepends=True),
+                        new_t.splitlines(keepends=True),
+                        fromfile=f"a/{rel}",
+                        tofile=f"b/{rel}",
+                        n=3,
+                    )
+                )
+                if ud:
+                    diff_chunks.append("".join(ud))
+                diff_summary_dry.append({
+                    "path": rel,
+                    "abs_path": str(abs_p),
+                    "added": sum(h["added"] for h in hunks),
+                    "removed": sum(h["removed"] for h in hunks),
+                    "hunks": hunks,
+                })
+            unified_diff_txt = "\n".join(diff_chunks).strip()
+            total_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+            return {
+                "ok": auto_ok,
+                "dry_run": True,
+                "phase": "dry_run" if auto_ok else "auto_check",
+                "rolled_back": False,
+                "files_touched": 0,
+                "cow_staged_files": [],
+                "diffs": diff_summary_dry,
+                "unified_diff": unified_diff_txt,
+                "verify_rc": 0 if auto_ok else 1,
+                "verify_tail": unified_diff_txt.splitlines()[:24],
+                "verify_output": unified_diff_txt,
+                "diagnostics": auto_errs,
+                "apply_ms": total_ms,
+                "verify_ms": 0.0,
+                "elapsed_ms": total_ms,
+            }
+
         written_files: list[tuple[Path, bytes | None, list[Path]]] = []
         diff_summary: list[dict[str, Any]] = []
         try:
-            for abs_p, rel, orig_bytes, new_bytes, hunks in planned:
+            for abs_p, rel, orig_bytes, new_bytes, hunks, _ot, _nt in planned:
                 created_dirs: list[Path] = []
                 if orig_bytes is None:
                     created_dirs = self._plan_missing_dirs(abs_p.parent)
@@ -4476,17 +5160,50 @@ class AtomicPatchAndVerify:
         fail_phase = "complete"
         try:
             if auto_check:
-                auto_ok, auto_errs = self._run_auto_check([(p[0], p[1]) for p in planned])
+                auto_ok, auto_errs = self._run_auto_check(
+                    [(p[0], p[1]) for p in planned],
+                    run_tier2=(validated_argv is None),
+                )
                 diagnostics.extend(auto_errs)
                 if not auto_ok:
                     fail_phase = "auto_check"
 
             if auto_ok and validated_argv is not None:
+                # Seamless CoW shadow overlay execution when patching inside a CoW branch!
+                verify_cwd = str(self.active_root)
+                if self._has_cow:
+                    br_id_for_cow = eff_branch_id
+                    if not br_id_for_cow:
+                        # Infer branch_id from `<ACE_BRANCHES_DIR>/<br_xxx>/stage` when caller didn't pass branch_id
+                        if self.jail_root.name == "stage" and self.jail_root.parent.name.startswith("br_"):
+                            br_id_for_cow = self.jail_root.parent.name
+                    if br_id_for_cow:
+                        try:
+                            brow = ace_branch.get_branch(br_id_for_cow)
+                            if brow and brow.get("isolation_kind") == "cow":
+                                # Ensure newly staged CoW files are registered in staged_map before shadow sync
+                                smap = ace_branch._load_staged_map(brow.get("staged_files_json") or "{}")
+                                for _ap, rel, _ob, _nb, _hk, _ot, _nt in planned:
+                                    if rel not in smap:
+                                        smap[rel] = {
+                                            "rel_path": rel,
+                                            "stage_abs": str(self.jail_root / rel),
+                                            "existed": (self.repo_root / rel).is_file(),
+                                        }
+                                verify_cwd = ace_branch._build_cow_shadow_verify_dir(
+                                    br_id_for_cow,
+                                    str(self.repo_root),
+                                    str(self.jail_root),
+                                    smap,
+                                )
+                        except Exception:
+                            verify_cwd = str(self.active_root)
+
                 tv0 = time.perf_counter()
                 proc = subprocess.run(
                     validated_argv,
-                    cwd=str(self.active_root),
-                    env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+                    cwd=verify_cwd,
+                    env=_build_safe_subprocess_env(),
                     shell=False,
                     stdin=subprocess.DEVNULL,
                     capture_output=True,
@@ -4503,8 +5220,12 @@ class AtomicPatchAndVerify:
                 verify_tail = combined[-12:]
                 if verify_rc != 0:
                     fail_phase = "cmd"
-                    diag_lines = [ln for ln in combined if self._DIAG_RE.search(ln)]
-                    diagnostics.extend(diag_lines[:20] if diag_lines else combined[-15:])
+                    parsed_sites = _extract_error_sites(verify_combined)
+                    if parsed_sites:
+                        diagnostics.extend(f"{p}:L{ln} {det}" for p, ln, det in parsed_sites[:15])
+                    else:
+                        diag_lines = [ln for ln in combined if self._DIAG_RE.search(ln)]
+                        diagnostics.extend(diag_lines[:20] if diag_lines else combined[-15:])
         except subprocess.TimeoutExpired as exc:
             verify_ms = round(timeout * 1000.0, 3)
             verify_rc = -1
@@ -4590,7 +5311,7 @@ _REGEX_COUNT_WORKER_CODE = (
 
 
 class SafeReadOnlyGuestG:
-    """Hardened, read-only, CoW-overlay, jail-enforced ACE v8.0 `G` helpers backed by AST-exact ace_contracts."""
+    """Hardened, read-only, CoW-overlay, jail-enforced AntiLimity v0.1.1 `G` helpers backed by AST-exact ace_contracts."""
 
     _ALWAYS_SKIP_DIRS = frozenset({
         ".git", ".hg", ".svn", ".gradle", "node_modules", "__pycache__",
@@ -4680,13 +5401,11 @@ class SafeReadOnlyGuestG:
         for dirpath, dirnames, filenames in os.walk(root_str, followlinks=False):
             rel_dp = os.path.relpath(dirpath, root_str)
             dp_parts = () if rel_dp in (".", "") else tuple(rel_dp.replace("\\", "/").split("/"))
-            in_src = "src" in dp_parts
+            dp_parts_low = tuple(p.lower() for p in dp_parts)
 
             safe_dirs: list[str] = []
             for d in sorted(dirnames):
-                if d in self._ALWAYS_SKIP_DIRS:
-                    continue
-                if not in_src and d in self._BUILD_ROOT_SKIP_DIRS:
+                if ace_common.should_skip_dir(d, dp_parts_low):
                     continue
                 full_d = os.path.join(dirpath, d)
                 if _is_reparse_or_link(full_d) or not _is_realpath_under(full_d, root_str):
@@ -5487,6 +6206,8 @@ class _VmBroker:
             "g_enclosing": lambda a: self._g_enclosing(**a),
             "g_files": lambda a: self._g_files(**a),
             "g_contracts": lambda a: self._g_contracts(**a),
+            "g_guards": lambda a: self._g_guards(**a),
+            "g_overrides": lambda a: self._g_overrides(**a),
             "g_includes": lambda a: self._g_includes(**a),
             "g_count": lambda a: self._g_count(**a),
             "s_grep": lambda a: self._s_grep(**a),
@@ -6356,6 +7077,129 @@ class _VmBroker:
     def _g_contracts(self, paths: list[str] | None = None, glob: str | None = None, limit: int = 60) -> list[dict[str, Any]]:
         return self._get_safe_guest_g().contracts(paths=paths, glob=glob, limit=limit)
 
+    def _get_hot_contract_cache(self) -> tuple[ace_contracts.ContractCache | None, bool]:
+        """Return (ContractCache, should_close). Uses HotRepoCacheRegistry for non-ephemeral repos."""
+        if ace_common.is_ephemeral_repo_path(self.repo_root):
+            try:
+                return ace_contracts.ContractCache(self.repo_root), True
+            except Exception:
+                return None, False
+        try:
+            reg = ace_common.get_hot_repo_registry()
+            cc = reg.get_or_create(
+                self.repo_root,
+                "contract_cache",
+                lambda: ace_contracts.ContractCache(self.repo_root),
+            )
+            return cc, False
+        except Exception:
+            return None, False
+
+    def _g_guards(self, target: str) -> dict[str, Any]:
+        """Return AST-extracted control-flow guards & literal/flag constants for a file or symbol."""
+        t = str(target or "").strip()
+        if not t:
+            return {"target": t, "file": "", "guards": [], "constants": []}
+
+        def _extract_from_cdict(cd: dict[str, Any], rel_p: str, sym_filter: str = "") -> dict[str, Any]:
+            sf = sym_filter.lower()
+            guards_out: list[dict[str, Any]] = []
+            consts_out: list[dict[str, Any]] = []
+            for cls in (cd.get("classes") or []):
+                for f in (cls.get("fields") or []):
+                    cv = str(f.get("const_val") or "")
+                    if cv:
+                        consts_out.append({
+                            "name": f"{cls.get('qualname') or cls.get('name')}.{f.get('name')}",
+                            "line": int(f.get("line") or 0),
+                            "const_val": cv,
+                        })
+                for m in (cls.get("methods") or []):
+                    qn = str(m.get("qualname") or m.get("name") or "")
+                    if sf and sf not in qn.lower() and sf != str(m.get("name") or "").lower():
+                        continue
+                    gs = m.get("guards") or []
+                    if gs:
+                        guards_out.append({
+                            "symbol": qn,
+                            "start_line": int(m.get("start_line") or 0),
+                            "end_line": int(m.get("end_line") or 0),
+                            "guards": gs,
+                        })
+            for fn in (cd.get("functions") or []):
+                qn = str(fn.get("qualname") or fn.get("name") or "")
+                if sf and sf not in qn.lower() and sf != str(fn.get("name") or "").lower():
+                    continue
+                gs = fn.get("guards") or []
+                if gs:
+                    guards_out.append({
+                        "symbol": qn,
+                        "start_line": int(fn.get("start_line") or 0),
+                        "end_line": int(fn.get("end_line") or 0),
+                        "guards": gs,
+                    })
+            glsl = cd.get("glsl") or {}
+            if isinstance(glsl, dict):
+                for fn in (glsl.get("functions") or []):
+                    qn = str(fn.get("name") or "")
+                    if sf and sf not in qn.lower():
+                        continue
+                    gs = fn.get("guards") or []
+                    if gs:
+                        guards_out.append({
+                            "symbol": qn,
+                            "start_line": int(fn.get("start_line") or 0),
+                            "end_line": int(fn.get("end_line") or 0),
+                            "guards": gs,
+                        })
+            for c_item in (cd.get("constants") or []):
+                cv = str(c_item.get("const_val") or "")
+                if cv:
+                    consts_out.append({
+                        "name": str(c_item.get("name") or ""),
+                        "line": int(c_item.get("line") or 0),
+                        "const_val": cv,
+                    })
+            return {"target": t, "file": rel_p, "guards": guards_out, "constants": consts_out}
+
+        resolved = self._resolve_read_file(t)
+        if resolved:
+            rel_p, abs_p, src_tag = resolved
+            if src_tag == "repo_root":
+                cc, should_close = self._get_hot_contract_cache()
+                try:
+                    if cc is not None:
+                        cd, _ = cc.get_contract(rel_p)
+                    else:
+                        cd = ace_contracts.extract_contract(Path(abs_p), Path(self.repo_root))
+                finally:
+                    if should_close and cc is not None:
+                        cc.close()
+            else:
+                cd = ace_contracts.extract_contract(Path(abs_p), Path(self.repo_root))
+            return _extract_from_cdict(cd, rel_p)
+
+        # Fallback: locate symbol via graph find and inspect its defining file
+        hits = self._g_find(query=t, limit=5)
+        for h in hits:
+            rel_h = str(h.get("file") or h.get("rel_path") or "")
+            if not rel_h:
+                continue
+            res_h = self._resolve_read_file(rel_h)
+            if not res_h:
+                continue
+            cd = ace_contracts.extract_contract(Path(res_h[1]), Path(self.repo_root))
+            sym_leaf = t.split(".")[-1].split("::")[-1]
+            return _extract_from_cdict(cd, res_h[0], sym_filter=sym_leaf)
+        return {"target": t, "file": "", "guards": [], "constants": []}
+
+    def _g_overrides(self, target: str, limit: int = 25) -> dict[str, Any]:
+        """Query method/type OVERRIDES & implementations via AceGraphEngine.query_overrides (Section 4.5)."""
+        ok_v2, res_v2 = self._try_graph_v2(("query_overrides",), symbol=target, limit=int(limit))
+        if ok_v2 and isinstance(res_v2, dict):
+            return res_v2
+        return {"symbol": target, "overrides": [], "implemented_by": []}
+
     def _g_includes(self, target: str = "", glob: str | None = None) -> dict[str, Any]:
         return self._get_safe_guest_g().includes(target=target, glob=glob)
 
@@ -6420,11 +7264,12 @@ class _VmBroker:
                     if _norm_tombstone_key(rel) not in tombstones
                 }
             norm_to_rel: dict[str, str] = {_norm_tombstone_key(r): r for r in candidates_map}
-            skip_low = {x.lower() for x in ace_fts.SKIP_DIRS}
             for cur_root, dirs, files in os.walk(jail_root, topdown=True, followlinks=False):
+                rel_dp = os.path.relpath(cur_root, jail_root)
+                dp_parts_low = () if rel_dp in (".", "") else tuple(p.lower() for p in rel_dp.replace("\\", "/").split("/"))
                 safe_dirs: list[str] = []
                 for d in dirs:
-                    if d.lower() in skip_low:
+                    if ace_common.should_skip_dir(d, dp_parts_low):
                         continue
                     dp = os.path.join(cur_root, d)
                     if _is_reparse_or_link(dp):
@@ -6586,7 +7431,14 @@ class _VmBroker:
             "outside_scope_sample": outside_sample,
         }
 
-    def _s_read(self, path: str, start: int = 1, end: int | None = None, hashline: bool = True) -> dict[str, Any]:
+    def _s_read(
+        self,
+        path: str,
+        start: int = 1,
+        end: int | None = None,
+        hashline: bool = True,
+        numbered: bool = True,
+    ) -> dict[str, Any]:
         resolved = self._resolve_read_file(path)
         if not resolved:
             raise FileNotFoundError(f"S.read: file not found inside repo_root: '{path}'")
@@ -6609,7 +7461,10 @@ class _VmBroker:
             for ln_no in range(lo, hi + 1):
                 txt = all_lines[ln_no - 1]
                 raw_slice.append(txt)
-                out_lines.append(format_hashline(ln_no, txt) if hashline else f"{ln_no}: {txt}")
+                if not numbered:
+                    out_lines.append(txt)
+                else:
+                    out_lines.append(format_hashline(ln_no, txt) if hashline else f"{ln_no}: {txt}")
 
         # Warn if slice chops mid-method at either start or end
         warnings_list: list[str] = []
@@ -6631,13 +7486,21 @@ class _VmBroker:
             "end": hi if total > 0 else 0,
             "total_lines": total,
             "truncated": truncated,
+            "numbered": bool(numbered),
             "lines": out_lines,
             "raw_lines": raw_slice,
+            "raw_text": "\n".join(raw_slice),
             "text": "\n".join(out_lines),
             "enclosing_warning": " | ".join(warnings_list),
         }
 
-    def _s_symbol(self, path: str, sym_name: str, hashline: bool = True) -> dict[str, Any]:
+    def _s_symbol(
+        self,
+        path: str,
+        sym_name: str,
+        hashline: bool = True,
+        numbered: bool = True,
+    ) -> dict[str, Any]:
         resolved = self._resolve_read_file(path)
         if not resolved:
             raise FileNotFoundError(f"S.symbol: file not found inside repo_root: '{path}'")
@@ -6705,10 +7568,14 @@ class _VmBroker:
 
         lo = max(1, int(selected["start_line"]))
         hi = min(len(all_lines), int(selected["end_line"]))
-        out_lines = [
-            format_hashline(ln_no, all_lines[ln_no - 1]) if hashline else f"{ln_no}: {all_lines[ln_no - 1]}"
-            for ln_no in range(lo, hi + 1)
-        ]
+        raw_slice = [all_lines[ln_no - 1] for ln_no in range(lo, hi + 1)]
+        if not numbered:
+            out_lines = list(raw_slice)
+        else:
+            out_lines = [
+                format_hashline(ln_no, all_lines[ln_no - 1]) if hashline else f"{ln_no}: {all_lines[ln_no - 1]}"
+                for ln_no in range(lo, hi + 1)
+            ]
         return {
             "found": True,
             "ambiguous": False,
@@ -6721,13 +7588,15 @@ class _VmBroker:
             "start_line": lo,
             "end_line": hi,
             "total_lines": len(all_lines),
+            "numbered": bool(numbered),
             "lines": out_lines,
+            "raw_lines": raw_slice,
+            "raw_text": "\n".join(raw_slice),
             "text": "\n".join(out_lines),
         }
 
     def _s_files(self, glob: str | None = None, limit: int = 500) -> list[str]:
         limit = max(1, min(int(limit), 5000))
-        skip_low = {d.lower() for d in ace_fts.SKIP_DIRS}
         gl_low = glob.strip().lower() if glob else ""
 
         def _walk_root_rels(root_dir: str, *, skip_tomb_meta: bool = False) -> list[str]:
@@ -6739,9 +7608,9 @@ class _VmBroker:
                     visited_dirs.add((rst.st_dev, rst.st_ino))
             except OSError:
                 pass
-            stack = [root_dir]
+            stack: list[tuple[str, tuple[str, ...]]] = [(root_dir, ())]
             while stack:
-                cur = stack.pop()
+                cur, rel_parts_low = stack.pop()
                 try:
                     with os.scandir(cur) as it:
                         for entry in it:
@@ -6749,13 +7618,13 @@ class _VmBroker:
                                 if _is_reparse_or_link(entry.path):
                                     continue
                                 if entry.is_dir(follow_symlinks=False):
-                                    if entry.name.lower() not in skip_low:
+                                    if not ace_common.should_skip_dir(entry.name, rel_parts_low):
                                         dst = os.stat(entry.path)
                                         dk = (dst.st_dev, dst.st_ino)
                                         if dst.st_ino == 0 or dk not in visited_dirs:
                                             if dst.st_ino != 0:
                                                 visited_dirs.add(dk)
-                                            stack.append(entry.path)
+                                            stack.append((entry.path, rel_parts_low + (entry.name.lower(),)))
                                     continue
                                 if not entry.is_file(follow_symlinks=False):
                                     continue
@@ -7350,7 +8219,7 @@ class _VmBroker:
             if not ok_argv:
                 raise PermissionError(f"SECURITY_GATE: P.falsify probe '{name}' blocked: {why}")
             resolved_exe, why_exe = ace_branch._resolve_isolated_executable(
-                argv_list[0], run_cwd, run_env, jail_root=jail_root
+                argv_list[0], run_cwd, run_env, jail_root=jail_root, repo_root=self.repo_root
             )
             if not resolved_exe:
                 raise PermissionError(f"SECURITY_GATE: P.falsify probe '{name}' blocked: {why_exe}")
@@ -7441,17 +8310,24 @@ _SAFE_SUBPROC_ENV_KEYS: tuple[str, ...] = (
     "TEMP",
     "TMP",
     "LOCALAPPDATA",
+    "APPDATA",
     "USERPROFILE",
     "PYTHONUTF8",
     "PYTHONIOENCODING",
     "PYTHONDONTWRITEBYTECODE",
     "JAVA_HOME",
     "GRADLE_USER_HOME",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+    "GOPATH",
+    "GOROOT",
+    "GOCACHE",
+    "DOTNET_ROOT",
 )
 
 
 def _build_safe_subprocess_env() -> dict[str, str]:
-    """Minimal secret-free environment for diagnostic/falsification subprocesses."""
+    """SEC-3 minimal secret-free environment for AtomicPatchAndVerify / diagnostic / falsification subprocesses."""
     env: dict[str, str] = {}
     for k in _SAFE_SUBPROC_ENV_KEYS:
         val = os.environ.get(k)
@@ -7460,6 +8336,7 @@ def _build_safe_subprocess_env() -> dict[str, str]:
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["NoDefaultCurrentDirectoryInExePath"] = "1"
     return env
 
 
@@ -7476,6 +8353,12 @@ def _validate_isolated_cmd(
 # ============================================================================
 # TOP-LEVEL TOOL ENTRYPOINT `handle_vm_tool(args, meta)`
 # ============================================================================
+
+_VM_CHEAT_HINT: str = (
+    "Pre-injected: G/S/P/C/H + collections(Counter,defaultdict,deque,OrderedDict), re, json, math, itertools, functools; "
+    "use S.read_raw() or r.raw for unprefixed text; G.guards()/G.overrides() for AST guards/overrides; no dir()/open()/os."
+)
+
 
 def _suggest_for_guest_error_host(exc_type: str, exc_msg: str) -> str:
     """Host-side fuzzy API hint generator (runs strictly OUTSIDE the worker process!)."""
@@ -7509,12 +8392,19 @@ def _suggest_for_guest_error_host(exc_type: str, exc_msg: str) -> str:
                 for fn_name in API_METHODS_CATALOG[mod_name]:
                     all_methods.setdefault(fn_name, f"{mod_name}.{fn_name}")
             if bad in all_methods:
-                return f"Did you mean `{all_methods[bad]}(...)`?"
-            candidates = list(all_methods.keys()) + ["G", "S", "P", "C", "H", "Sym", "SymSet"]
+                return f"Did you mean `{all_methods[bad]}(...)`? {_VM_CHEAT_HINT}"
+            candidates = list(all_methods.keys()) + [
+                "G", "S", "P", "C", "H", "Sym", "SymSet",
+                "collections", "Counter", "defaultdict", "deque", "OrderedDict",
+                "re", "json", "math", "itertools", "functools",
+            ]
             close = difflib.get_close_matches(bad, candidates, n=3, cutoff=0.5)
             if close:
                 mapped = [all_methods.get(c, c) for c in close]
-                return f"Did you mean: {', '.join(mapped)}?"
+                return f"Did you mean: {', '.join(mapped)}? {_VM_CHEAT_HINT}"
+        return _VM_CHEAT_HINT
+    elif exc_type in ("SecurityError", "PermissionError"):
+        return _VM_CHEAT_HINT
     return ""
 
 
@@ -7703,13 +8593,17 @@ def handle_vm_tool(args: dict[str, Any], meta: dict[str, Any] | None = None) -> 
                             "PermissionError",
                         )
                     )
-                    if not is_sec_err and "  HINT:" not in err_msg:
-                        hint_s = _suggest_for_guest_error_host(
-                            str(msg.get("error_type") or ""),
-                            str(msg.get("error_msg") or ""),
-                        )
-                        if hint_s:
-                            err_msg = f"{err_msg}\n  HINT: {hint_s}"
+                    if "  HINT:" not in err_msg:
+                        if is_sec_err:
+                            if "API CARD" not in err_msg:
+                                err_msg = f"{err_msg}\n  HINT: {_VM_CHEAT_HINT}"
+                        else:
+                            hint_s = _suggest_for_guest_error_host(
+                                str(msg.get("error_type") or ""),
+                                str(msg.get("error_msg") or ""),
+                            )
+                            if hint_s:
+                                err_msg = f"{err_msg}\n  HINT: {hint_s}"
                     keep_worker = not is_sec_err
                 else:
                     keep_worker = not sec_viol
@@ -7943,90 +8837,137 @@ def run_verify_diagnose(
                 pass
         return None
 
-    for _is_t, rel_found, file_abs, ln_no, detail in resolved_sites:
-        if len(site_blocks) >= 10:
-            break
-        prev = emitted_ranges.get(rel_found.lower(), [])
-        if any(a <= ln_no <= b for a, b in prev):
-            continue
-        flines = _read_active_lines(rel_found, file_abs)
-        if flines is None:
-            continue
-        enc = None
-        try:
-            enc = graph_eng.enclosing_symbol(repo_abs, rel_found, ln_no)
-        except Exception:
-            enc = None
-        if not enc or not enc.get("start_line") or not enc.get("end_line"):
-            try:
-                cd_fb = ace_contracts.extract_contract(Path(file_abs), Path(jail_root or repo_abs))
-                c_syms = ace_contracts.enclosing_symbols_for_range(cd_fb, ln_no, ln_no)
-                if c_syms:
-                    cs0 = c_syms[0]
-                    enc = {
-                        "qualname": cs0.get("qualname") or cs0.get("name") or "",
-                        "start_line": int(cs0.get("start_line") or 0),
-                        "end_line": int(cs0.get("end_line") or 0),
-                    }
-            except Exception:
-                pass
-        if enc and enc.get("start_line") and enc.get("end_line"):
-            s_ln = int(enc["start_line"])
-            e_ln = int(enc["end_line"])
-            if e_ln - s_ln + 1 > 34:
-                s_ln = max(s_ln, ln_no - 12)
-                e_ln = min(e_ln, ln_no + 14)
+    # Optional hot ContractCache for fast enclosing symbol + guard enrichment in diagnose
+    diag_ccache: ace_contracts.ContractCache | None = None
+    diag_ccache_close = False
+    try:
+        if not ace_common.is_ephemeral_repo_path(repo_abs):
+            diag_ccache = ace_common.get_hot_repo_registry().get_or_create(
+                repo_abs, "contract_cache", lambda: ace_contracts.ContractCache(repo_abs)
+            )
         else:
-            s_ln = max(1, ln_no - 10)
-            e_ln = min(len(flines), ln_no + 12)
-        s_ln = max(1, s_ln)
-        e_ln = min(len(flines), e_ln)
-        emitted_ranges.setdefault(rel_found.lower(), []).append((s_ln, e_ln))
-        sym_lbl = f" [{enc.get('qualname')}]" if enc and enc.get("qualname") else ""
-        snippet = "\n".join(
-            f"{'>>' if i == ln_no else '  '} {i}: {flines[i - 1]}" for i in range(s_ln, e_ln + 1)
-        )
-        site_blocks.append(f"### DIAG {rel_found}:L{ln_no}{sym_lbl} (L{s_ln}-L{e_ln})\n{snippet}")
+            diag_ccache = ace_contracts.ContractCache(repo_abs)
+            diag_ccache_close = True
+    except Exception:
+        diag_ccache = None
 
-        # AST-trace production callees directly invoked by failing test functions (general-purpose, zero hardcoding!)
-        if _is_t == 1 and enc and enc.get("qualname"):
-            site_callees: list[tuple[str, int, str]] = []
-            # Prioritize symbols referenced directly on the failing assertion line & lines immediately before it
-            focus_lines = "\n".join(flines[max(s_ln - 1, ln_no - 4):min(e_ln, ln_no + 1)])
-            body_txt = "\n".join(flines[s_ln - 1:e_ln])
-            skip_names = {"self", "len", "range", "list", "dict", "set", "str", "int", "float", "bool", "print", "sorted", "sum", "min", "max"}
-            focus_names = [m for m in re.findall(r"\b([A-Za-z_]\w*)\s*\(", focus_lines) if m not in skip_names and not m.startswith("assert")]
-            other_names = [m for m in re.findall(r"\b([A-Za-z_]\w*)\s*\(", body_txt) if m not in skip_names and not m.startswith("assert") and m not in focus_names]
-            ordered_names: list[str] = []
-            for nm in focus_names + other_names:
-                if nm not in ordered_names:
-                    ordered_names.append(nm)
-            for cname in ordered_names[:10]:
+    try:
+        for _is_t, rel_found, file_abs, ln_no, detail in resolved_sites:
+            if len(site_blocks) >= 10:
+                break
+            prev = emitted_ranges.get(rel_found.lower(), [])
+            if any(a <= ln_no <= b for a, b in prev):
+                continue
+            flines = _read_active_lines(rel_found, file_abs)
+            if flines is None:
+                continue
+            enc = None
+            guard_note = ""
+            try:
+                enc = graph_eng.enclosing_symbol(repo_abs, rel_found, ln_no)
+            except Exception:
+                enc = None
+            cd_fb: dict[str, Any] | None = None
+            try:
+                if Path(file_abs).suffix.lower() in ace_contracts.EXT_TO_LANG:
+                    if diag_ccache is not None and not jail_root and not rel_found.startswith(".."):
+                        cd_fb, _ = diag_ccache.get_contract(rel_found)
+                    else:
+                        cd_fb = ace_contracts.extract_contract(Path(file_abs), Path(jail_root or repo_abs))
+            except Exception:
+                cd_fb = None
+            if (not enc or not enc.get("start_line") or not enc.get("end_line")) and cd_fb is not None:
                 try:
-                    cnds = graph_eng.query_nodes(repo_abs, target=cname, limit=3)
-                    fn_cnds = [n for n in cnds if str(n.get("kind") or "") in ("function", "method")]
-                    for nd in (fn_cnds or cnds[:1]):
-                        if str(nd.get("kind") or "") == "class":
-                            continue
-                        nf = str(nd.get("file") or "")
-                        nln = int(nd.get("start_line") or 0)
-                        nq = str(nd.get("qualname") or cname)
-                        if nf and nln > 0 and not ("/test" in ("/" + nf.lower()) or nf.lower().startswith("test")):
-                            site_callees.append((nf, nln, nq))
+                    c_syms = ace_contracts.enclosing_symbols_for_range(cd_fb, ln_no, ln_no)
+                    if c_syms:
+                        cs0 = c_syms[0]
+                        enc = {
+                            "qualname": cs0.get("qualname") or cs0.get("name") or "",
+                            "start_line": int(cs0.get("start_line") or 0),
+                            "end_line": int(cs0.get("end_line") or 0),
+                        }
                 except Exception:
                     pass
+            if cd_fb is not None and enc and enc.get("start_line"):
+                # Surface any AST guards attached to the enclosing method/function
+                e_s, e_e = int(enc["start_line"]), int(enc.get("end_line") or enc["start_line"])
+                g_entries: list[dict[str, Any]] = []
+                for cls in (cd_fb.get("classes") or []):
+                    for m in (cls.get("methods") or []):
+                        if int(m.get("start_line") or 0) <= ln_no <= int(m.get("end_line") or 0):
+                            g_entries = m.get("guards") or []
+                            break
+                if not g_entries:
+                    for fn in (cd_fb.get("functions") or []):
+                        if int(fn.get("start_line") or 0) <= ln_no <= int(fn.get("end_line") or 0):
+                            g_entries = fn.get("guards") or []
+                            break
+                if g_entries:
+                    g_fmt = "; ".join(f"L{g.get('line')}:{g.get('cond')}->{g.get('action')}" for g in g_entries[:3])
+                    guard_note = f" [guards: {g_fmt}]"
+            if enc and enc.get("start_line") and enc.get("end_line"):
+                s_ln = int(enc["start_line"])
+                e_ln = int(enc["end_line"])
+                if e_ln - s_ln + 1 > 34:
+                    s_ln = max(s_ln, ln_no - 12)
+                    e_ln = min(e_ln, ln_no + 14)
+            else:
+                s_ln = max(1, ln_no - 10)
+                e_ln = min(len(flines), ln_no + 12)
+            s_ln = max(1, s_ln)
+            e_ln = min(len(flines), e_ln)
+            emitted_ranges.setdefault(rel_found.lower(), []).append((s_ln, e_ln))
+            sym_lbl = f" [{enc.get('qualname')}]" if enc and enc.get("qualname") else ""
+            snippet = "\n".join(
+                f"{'>>' if i == ln_no else '  '} {i}: {flines[i - 1]}" for i in range(s_ln, e_ln + 1)
+            )
+            site_blocks.append(f"### DIAG {rel_found}:L{ln_no}{sym_lbl}{guard_note} (L{s_ln}-L{e_ln})\n{snippet}")
+
+            # AST-trace production callees directly invoked by failing test functions (general-purpose, zero hardcoding!)
+            if _is_t == 1 and enc and enc.get("qualname"):
+                site_callees: list[tuple[str, int, str]] = []
+                # Prioritize symbols referenced directly on the failing assertion line & lines immediately before it
+                focus_lines = "\n".join(flines[max(s_ln - 1, ln_no - 4):min(e_ln, ln_no + 1)])
+                body_txt = "\n".join(flines[s_ln - 1:e_ln])
+                skip_names = {"self", "len", "range", "list", "dict", "set", "str", "int", "float", "bool", "print", "sorted", "sum", "min", "max"}
+                focus_names = [m for m in re.findall(r"\b([A-Za-z_]\w*)\s*\(", focus_lines) if m not in skip_names and not m.startswith("assert")]
+                other_names = [m for m in re.findall(r"\b([A-Za-z_]\w*)\s*\(", body_txt) if m not in skip_names and not m.startswith("assert") and m not in focus_names]
+                ordered_names: list[str] = []
+                for nm in focus_names + other_names:
+                    if nm not in ordered_names:
+                        ordered_names.append(nm)
+                for cname in ordered_names[:10]:
+                    try:
+                        cnds = graph_eng.query_nodes(repo_abs, target=cname, limit=3)
+                        fn_cnds = [n for n in cnds if str(n.get("kind") or "") in ("function", "method")]
+                        for nd in (fn_cnds or cnds[:1]):
+                            if str(nd.get("kind") or "") == "class":
+                                continue
+                            nf = str(nd.get("file") or "")
+                            nln = int(nd.get("start_line") or 0)
+                            nq = str(nd.get("qualname") or cname)
+                            if nf and nln > 0 and not ("/test" in ("/" + nf.lower()) or nf.lower().startswith("test")):
+                                site_callees.append((nf, nln, nq))
+                    except Exception:
+                        pass
+                try:
+                    kc = graph_eng.query_callees(repo_abs, str(enc["qualname"]), depth=1, limit=10)
+                    for ce in (kc.get("callees") or []):
+                        df = str(ce.get("dst_file") or "")
+                        dln = int(ce.get("dst_line") or 0)
+                        dsym = str(ce.get("dst_symbol") or "")
+                        if df and df not in ("<external>", "<unresolved>") and dln > 0 and not ("/test" in ("/" + df.lower()) or df.lower().startswith("test")):
+                            site_callees.append((df, dln, dsym))
+                except Exception:
+                    pass
+                if site_callees:
+                    per_site_callees.append(site_callees)
+    finally:
+        if diag_ccache_close and diag_ccache is not None:
             try:
-                kc = graph_eng.query_callees(repo_abs, str(enc["qualname"]), depth=1, limit=10)
-                for ce in (kc.get("callees") or []):
-                    df = str(ce.get("dst_file") or "")
-                    dln = int(ce.get("dst_line") or 0)
-                    dsym = str(ce.get("dst_symbol") or "")
-                    if df and df not in ("<external>", "<unresolved>") and dln > 0 and not ("/test" in ("/" + df.lower()) or df.lower().startswith("test")):
-                        site_callees.append((df, dln, dsym))
+                diag_ccache.close()
             except Exception:
                 pass
-            if site_callees:
-                per_site_callees.append(site_callees)
 
     # Round-robin across failing tests so EVERY failing test gets its production callees included!
     failing_test_callees: list[tuple[str, int, str]] = []

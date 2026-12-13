@@ -17,11 +17,11 @@
 - **Concise Non-Duplicating Reporting**: Only append a brief verification summary after real file edits, builds, or test runs (listing modified files, exact verification commands with exit codes, and test outcomes). Do not emit boilerplate checklists or empty `not built` / `not run` placeholders on pure explanations or Q&A.
 
 <!-- ANTILIMITY_START -->
-## 4. AntiLimity v0.1.0 & Full Model Policy
+## 4. AntiLimity v0.1.1 & Full Model Policy
 - **Full Model Capability**: Always preserve `Model: "inherit"` (full reasoning model) for chat, coding, debugging, systems engineering, architecture, and code review. Restrict `Model: "flash"` to mechanical search, log scanning, and browser lookups.
 - **ACE Semantic Toolkit** (full playbook in skill `ace-context-engine`):
-  - Explore via batched `mcp_ace_read(root, items, mode="contract"|"symbol"|"lines")`, `mcp_ace_grep(root, queries)`, and `mcp_ace_graph(manifest|ext_type|verify|bundle|dossier|impact)` (full `read_file` remains open for single files `<=800` lines).
-  - Apply multi-file verified changes with `mcp_ace_exec(patch_verify|diagnose|run)` and run stateful multi-hop AST analysis/branch patches in `mcp_ace_vm`.
-  - Persist symbol-anchored repo invariants in `mcp_ace_memory(scope="repo")`, generate verifiable `PCSC` handoffs via `mcp_ace_memory(action="pack_handoff")`, and use lazy `mcp_ace_media` / `ace_branch_runner.py` when needed.
+  - Explore via batched `mcp_ace_read(root, items, mode="contract"|"symbol"|"lines")` (explicit `mode="contract"` + `rel:start-end` returns line-scoped guard-enriched contracts; use `rel:start-end@lines` for raw slices), `mcp_ace_grep(root, queries)`, and `mcp_ace_graph(manifest|ext_type|verify|bundle|dossier|impact)` (full `read_file` remains open for single files `<=800` lines).
+  - Apply multi-file verified changes with `mcp_ace_exec(patch_verify|diagnose|run)` (incl. `cmd="dry_run"` preview) and run stateful multi-hop AST analysis/branch patches in `mcp_ace_vm` (`S.read_raw()`, `G.guards()`, `G.overrides()`).
+  - Read validated Repo World Snapshots & symbol-anchored invariants via `mcp_ace_memory(action="brief", scope="repo")`, generate non-spilling `PCSC` handoffs via `mcp_ace_memory(action="pack_handoff")`, and use lazy `mcp_ace_media` / `mcp_ace_branch` (`verify_cmd` + `auto_merge`) when needed.
 - **Batching & Cache Discipline**: Combine independent tool calls in a single turn (including `write_file` + `send_message` in a subagent's final turn), prefer `edit_file` for targeted modifications, and never wake a heavy (`>=150k` tokens) subagent idle for `>=50` minutes.
 <!-- ANTILIMITY_END -->

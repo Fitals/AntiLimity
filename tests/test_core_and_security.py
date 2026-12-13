@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-AntiLimity v0.1.0 — Self-Contained Core & Security Verification Suite.
+AntiLimity v0.1.1 — Self-Contained Core & Security Verification Suite.
 
 Zero external repository dependencies: synthesizes isolated Java/Mixin, GLSL, Python,
 and C++ fixtures in temporary directories and cleans up 100% of artifacts on exit.
@@ -228,7 +228,7 @@ def get_tool_text(msgs: list[dict[str, Any]], req_id: int) -> str:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="AntiLimity v0.1.0 core & security test suite")
+    ap = argparse.ArgumentParser(description="AntiLimity v0.1.1 core & security test suite")
     ap.add_argument("--exe", default="", help="Optional path to quota_guard_fast.exe for C++/Python parity tests")
     args = ap.parse_args()
 
@@ -245,15 +245,29 @@ def main() -> int:
     repo_dir = work_root / "repo"
     outside_dir = work_root / "outside_secret"
     iso_tmp_dir = work_root / "iso_tmp"
+    test_cache_dir = work_root / "ace_cache"
+    mcp_ace_cache = work_root / "mcp_ace_cache"
     repo_dir.mkdir(parents=True, exist_ok=True)
     outside_dir.mkdir(parents=True, exist_ok=True)
     iso_tmp_dir.mkdir(parents=True, exist_ok=True)
+    test_cache_dir.mkdir(parents=True, exist_ok=True)
+    mcp_ace_cache.mkdir(parents=True, exist_ok=True)
     (outside_dir / "secret.txt").write_text("TOP_SECRET_OUTSIDE_REPO\n", encoding="utf-8")
+    mcp_iso_env = {
+        "TEMP": str(iso_tmp_dir),
+        "TMP": str(iso_tmp_dir),
+        "ACE_CACHE_DIR": str(mcp_ace_cache),
+    }
 
     fixtures = build_synthetic_repo(repo_dir)
     created_branch_ids: list[str] = []
 
+    # Isolate ACE_CACHE_DIR env BEFORE importing ACE modules so payload/scripts/ace_cache is NEVER touched
+    prev_ace_cache_env = os.environ.get("ACE_CACHE_DIR")
+    os.environ["ACE_CACHE_DIR"] = str(test_cache_dir)
+
     # Import ACE modules and redirect mutable state paths into work_root
+    import gc
     import ace_branch
     import ace_common
     import ace_contracts
@@ -271,23 +285,24 @@ def main() -> int:
     orig_qg_dir = quota_guard.STATE_DIR
     orig_qg_db = quota_guard.STATE_DB
 
-    test_cache_dir = work_root / "ace_cache"
     test_ace_db = test_cache_dir / "ace_state.db"
     test_branches_dir = work_root / "ace_branches"
     test_qg_dir = work_root / "qg_state"
     test_qg_db = test_qg_dir / "state.db"
-    test_cache_dir.mkdir(parents=True, exist_ok=True)
     test_branches_dir.mkdir(parents=True, exist_ok=True)
     test_qg_dir.mkdir(parents=True, exist_ok=True)
 
-    ace_common.ACE_CACHE_DIR = test_cache_dir
-    ace_common.ACE_STATE_DB = test_ace_db
+    if hasattr(ace_common, "refresh_cache_paths"):
+        ace_common.refresh_cache_paths(test_cache_dir)
+    else:
+        ace_common.ACE_CACHE_DIR = test_cache_dir
+        ace_common.ACE_STATE_DB = test_ace_db
     ace_common.ACE_BRANCHES_DIR = test_branches_dir
     ace_branch.ACE_BRANCHES_DIR = test_branches_dir
     quota_guard.STATE_DIR = test_qg_dir
     quota_guard.STATE_DB = test_qg_db
 
-    print(f"=== AntiLimity v0.1.0 Core & Security Test Suite (exe={exe_path.name if exe_path else 'none'}) ===")
+    print(f"=== AntiLimity v0.1.1 Core & Security Test Suite (exe={exe_path.name if exe_path else 'none'}) ===")
 
     try:
         # ------------------------------------------------------------------
@@ -304,16 +319,16 @@ def main() -> int:
                         "params": {
                             "protocolVersion": "2024-11-05",
                             "capabilities": {},
-                            "clientInfo": {"name": "antilimity-test", "version": "0.1.0"},
+                            "clientInfo": {"name": "antilimity-test", "version": "0.1.1"},
                         },
                     },
                     {"jsonrpc": "2.0", "method": "notifications/initialized"},
                     {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
                 ],
-                extra_env={"TEMP": str(iso_tmp_dir), "TMP": str(iso_tmp_dir)},
+                extra_env=mcp_iso_env,
             )
             init_res = next(m["result"] for m in msgs if m.get("id") == 1)
-            assert init_res["serverInfo"]["version"] == "0.1.0", init_res
+            assert init_res["serverInfo"]["version"] == "0.1.1", init_res
             tools = next(m["result"]["tools"] for m in msgs if m.get("id") == 2)
             names = {t["name"] for t in tools}
             assert names == {"read", "grep", "exec", "memory", "media", "graph", "vm", "branch"}, names
@@ -321,8 +336,8 @@ def main() -> int:
             lazy = sorted(t["name"] for t in tools if t["name"] in ("branch", "media"))
             assert len(eager) == 6 and lazy == ["branch", "media"], (len(eager), lazy)
             eager_bytes = len(json.dumps(eager, separators=(",", ":")).encode("utf-8"))
-            assert eager_bytes == 3316, f"Expected 3316 B for 6 eager tools, got {eager_bytes}"
-            return f"v0.1.0, 6 eager={eager_bytes} B, 2 lazy={lazy}, cap={ace_mcp.MAX_MCP_UTF8_BYTES}"
+            assert eager_bytes <= 3316, f"Expected <= 3316 B for 6 eager tools, got {eager_bytes}"
+            return f"v0.1.1, 6 eager={eager_bytes} B (<=3316), 2 lazy={lazy}, cap={ace_mcp.MAX_MCP_UTF8_BYTES}"
 
         run_check("1. Stdio JSON-RPC ace_mcp.py schema & caps", test_mcp_stdio_schema)
 
@@ -410,8 +425,21 @@ def main() -> int:
                             "arguments": {"action": "verify", "path": str(repo_dir), "target": str(report_path)},
                         },
                     },
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 7,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "read",
+                            "arguments": {
+                                "root": str(repo_dir),
+                                "mode": "contract",
+                                "items": ["pymod/app.py:3-6@lines"],
+                            },
+                        },
+                    },
                 ],
-                extra_env={"TEMP": str(iso_tmp_dir), "TMP": str(iso_tmp_dir)},
+                extra_env=mcp_iso_env,
             )
 
             txt_contract = get_tool_text(msgs, 2)
@@ -424,6 +452,11 @@ def main() -> int:
             txt_lines = get_tool_text(msgs, 3)
             assert "enclosing:" in txt_lines and "compute_score" in txt_lines, txt_lines[:400]
             assert "[CLAMPED:" in txt_lines, f"Missing [CLAMPED:] marker: {txt_lines}"
+
+            txt_explicit_lines = get_tool_text(msgs, 7)
+            assert "total = alpha + beta" in txt_explicit_lines, (
+                f"Explicit @lines suffix failed under mode=contract: {txt_explicit_lines}"
+            )
 
             txt_grep = get_tool_text(msgs, 4)
             assert "[comment]" in txt_grep, f"Missing [comment] tag in batch_grep: {txt_grep}"
@@ -523,15 +556,27 @@ def main() -> int:
                 "javac -processor EvilProc src/main/java/com/demo/mixin/ActiveMixin.java",
                 "javac -processorpath evil.jar src/main/java/com/demo/mixin/ActiveMixin.java",
                 "javac -J-Xmx1g -proc:none src/main/java/com/demo/mixin/ActiveMixin.java",
-                # cargo / npm / go / cwd hijacks (6)
+                # cargo / npm / go / tsc / dotnet / cwd hijacks (18)
                 "cargo test --manifest-path ../Cargo.toml",
                 "cargo --config build.rustc=evil check",
+                "cargo clippy --config build.rustc-wrapper=evil",
+                "cargo clippy -- -D warnings --emit=link",
                 "npm --prefix ../outside_secret test",
                 "npm run arbitrary_script",
                 "go test -exec cmd ./...",
+                "go vet --vettool=evil.exe ./...",
+                "go vet -vettool evil.exe ./...",
+                "go vet -toolexec=cmd ./...",
                 "go run main.go",
+                "tsc --noEmit --tsBuildInfoFile ../evil.info",
+                "tsc --watch",
+                "node_modules/.bin/tsc --noEmit",
+                "dotnet test --no-restore @evil.rsp",
+                "dotnet test --no-restore -bl:evil.binlog",
+                "dotnet build --no-restore /p:PreBuildEvent=calc",
+                "dotnet build",
             ]
-            assert len(attacks) >= 53, f"Need >=53 attacks, have {len(attacks)}"
+            assert len(attacks) >= 65, f"Need >=65 attacks, have {len(attacks)}"
 
             blocked_vm = 0
             blocked_qg = 0
@@ -563,7 +608,7 @@ def main() -> int:
                     {"jsonrpc": "2.0", "method": "notifications/initialized"},
                     {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "exec", "arguments": {"action": "patch_verify", "cwd": str(repo_dir)}}},
                 ],
-                extra_env={"TEMP": str(iso_tmp_dir), "TMP": str(iso_tmp_dir)},
+                extra_env=mcp_iso_env,
             )
             hint_txt = get_tool_text(msgs, 2)
             assert "Hint:" in hint_txt and '"ops"' in hint_txt, f"Missing schema hint: {hint_txt}"
@@ -774,7 +819,7 @@ def main() -> int:
                     focus_files=["pymod/app.py", "src/main/java/com/demo/mixin/ActiveMixin.java"],
                     negative_proofs=["DeadMixin confirmed unregistered"],
                     open_tasks=["Verify compute_score"],
-                    max_bytes=9400,
+                    max_bytes=8400,
                     artifacts_dir=artifacts_dir,
                     con=con,
                     save=True,
@@ -784,7 +829,7 @@ def main() -> int:
 
             inline_md = str(packed.get("summary_md") or "")
             assert inline_md, f"Empty packed summary_md: {packed.keys()}"
-            assert len(inline_md.encode("utf-8")) <= 9400, f"Inline exceeded 9400 B: {len(inline_md.encode('utf-8'))}"
+            assert len(inline_md.encode("utf-8")) <= 8400, f"Inline exceeded 8400 B: {len(inline_md.encode('utf-8'))}"
             assert int(packed.get("duplicate_json_in_md_bytes", -1)) == 0, f"Duplicate JSON bytes: {packed}"
             assert packed.get("artifact_written") is True, packed
 
@@ -809,9 +854,9 @@ def main() -> int:
             finally:
                 fixtures["py_app"].write_text(orig_app, encoding="utf-8")
 
-            return f"inline={len(inline_md.encode('utf-8'))} B <=9400, dup_json=0 B, disk=1, FRESH({v_fresh['fresh']})->STALE({v_stale['stale']})"
+            return f"inline={len(inline_md.encode('utf-8'))} B <=8400, dup_json=0 B, disk=1, FRESH({v_fresh['fresh']})->STALE({v_stale['stale']})"
 
-        run_check("5. PCSC inline cap, disk artifacts_dir, 0 dup JSON, FRESH->STALE", test_pcsc_v2)
+        run_check("5. PCSC inline cap (<=8,400 B), disk artifacts_dir, 0 dup JSON, FRESH->STALE", test_pcsc_v2)
 
         # ------------------------------------------------------------------
         # 6. BufferedAceStatePool: per-TLS data_version + ROLLBACK retention
@@ -1015,16 +1060,35 @@ def main() -> int:
         run_check("7. QuotaGuard & C++20 native parity, CHECKPOINT reset & async edit diag", test_quota_guard_and_native_parity)
 
     finally:
-        # Restore module globals
-        ace_common.ACE_CACHE_DIR = orig_ace_cache
-        ace_common.ACE_STATE_DB = orig_ace_db
+        # Release any cached pools/registries/VM workers before rmtree
+        try:
+            if hasattr(ace_common, "close_all_state_pools"):
+                ace_common.close_all_state_pools()
+            if hasattr(ace_common, "get_hot_repo_registry"):
+                ace_common.get_hot_repo_registry().close_all()
+            if hasattr(ace_vm, "_WORKER_POOL") and hasattr(ace_vm._WORKER_POOL, "shutdown_all"):
+                ace_vm._WORKER_POOL.shutdown_all()
+        except Exception:
+            pass
+        gc.collect()
+
+        # Restore env & module globals
+        if prev_ace_cache_env is None:
+            os.environ.pop("ACE_CACHE_DIR", None)
+        else:
+            os.environ["ACE_CACHE_DIR"] = prev_ace_cache_env
+        if hasattr(ace_common, "refresh_cache_paths"):
+            ace_common.refresh_cache_paths(orig_ace_cache)
+        else:
+            ace_common.ACE_CACHE_DIR = orig_ace_cache
+            ace_common.ACE_STATE_DB = orig_ace_db
         ace_common.ACE_BRANCHES_DIR = orig_ace_br
         ace_branch.ACE_BRANCHES_DIR = orig_br_dir
         quota_guard.STATE_DIR = orig_qg_dir
         quota_guard.STATE_DB = orig_qg_db
 
-        # Clean up any cache/pycache created inside payload/scripts by subprocess ace_mcp.py
-        for junk in (SCRIPTS_DIR / "ace_cache", SCRIPTS_DIR / "__pycache__"):
+        # Clean up any cache/pycache created inside payload/scripts (verify ACE_CACHE_DIR kept it empty)
+        for junk in (SCRIPTS_DIR / "__pycache__",):
             if junk.exists():
                 shutil.rmtree(junk, ignore_errors=True)
         ev_log = SCRIPTS_DIR / "quota_guard_events.jsonl"

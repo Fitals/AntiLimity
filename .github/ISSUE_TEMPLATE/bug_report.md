@@ -9,7 +9,7 @@ labels: bug
 A clear, concise description of the issue.
 
 ## Environment
-- **AntiLimity version**: (e.g. `v0.1.0`)
+- **AntiLimity version**: (e.g. `v0.1.1`)
 - **Install method**: Release ZIP / `git clone`
 - **Profile**: Clean Engine / Full Engineering Profile
 - **Windows version**: (e.g. Windows 11 23H2)
@@ -25,4 +25,4 @@ A clear, concise description of the issue.
 - **Actual**:
 
 ## Diagnostics / Logs
-Paste sanitized output from `python -B tests/test_core_and_security.py` or `installer/check_quota_audit.bat` (never include tokens, secrets, or personal paths).
+Paste sanitized output from `installer/doctor.bat`, `python -B tests/test_core_and_security.py`, or `installer/check_quota_audit.bat` (never include tokens, secrets, or personal paths).

@@ -1,4 +1,4 @@
-"""Safe in-place Windows PowerShell 5.1 '&&' rewriter for ACE v5.0 and QuotaGuard v5.0.
+"""Safe in-place Windows PowerShell 5.1 '&&' rewriter for AntiLimity v0.1.1 (ACE & QuotaGuard).
 
 Windows PowerShell 5.1 does not support the '&&' chain operator (syntax error).
 This module strictly lexes single-line PowerShell commands and rewrites unambiguous

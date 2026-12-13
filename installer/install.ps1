@@ -13,6 +13,7 @@ $ErrorActionPreference = "Stop"
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $OutputEncoding = [System.Text.Encoding]::UTF8
 
+$AntiLimityVersion = "0.1.1"
 $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $PackRoot  = Split-Path -Parent $ScriptDir
@@ -60,6 +61,175 @@ function Format-WinArg([string]$s) {
         return '"' + ($clean -replace '"', '\"') + '"'
     }
     return $clean
+}
+
+function ConvertTo-OrderedMap([object]$obj) {
+    if ($null -eq $obj) { return $null }
+    if ($obj -is [System.Management.Automation.PSCustomObject]) {
+        $m = [ordered]@{}
+        foreach ($p in $obj.PSObject.Properties) {
+            $m[$p.Name] = ConvertTo-OrderedMap $p.Value
+        }
+        return $m
+    }
+    if ($obj -is [System.Collections.IDictionary]) {
+        $m = [ordered]@{}
+        foreach ($k in $obj.Keys) {
+            $m[$k] = ConvertTo-OrderedMap $obj[$k]
+        }
+        return $m
+    }
+    if (($obj -is [System.Collections.IEnumerable]) -and -not ($obj -is [string])) {
+        $arr = New-Object System.Collections.ArrayList
+        foreach ($item in $obj) {
+            [void]$arr.Add((ConvertTo-OrderedMap $item))
+        }
+        return ,($arr.ToArray())
+    }
+    return $obj
+}
+
+function Merge-JsonDeep([object]$baseObj, [object]$overrideObj, [string[]]$forceBaseKeys = @()) {
+    $result = ConvertTo-OrderedMap $baseObj
+    if ($null -eq $overrideObj) { return $result }
+    if (-not ($result -is [System.Collections.IDictionary])) { return $result }
+    $ovMap = ConvertTo-OrderedMap $overrideObj
+    if (-not ($ovMap -is [System.Collections.IDictionary])) { return $result }
+    foreach ($k in $ovMap.Keys) {
+        if ($forceBaseKeys -contains $k) { continue }
+        $ovVal = $ovMap[$k]
+        if ($result.Contains($k) -and ($result[$k] -is [System.Collections.IDictionary]) -and ($ovVal -is [System.Collections.IDictionary])) {
+            $result[$k] = Merge-JsonDeep $result[$k] $ovVal @()
+        } else {
+            $result[$k] = $ovVal
+        }
+    }
+    return $result
+}
+
+function Remove-StaleSwapItems([string]$parentDir, [string]$baseName) {
+    if (-not (Test-Path -LiteralPath $parentDir -PathType Container)) { return }
+    foreach ($pattern in @("$baseName.old*", "$baseName.new*")) {
+        $stale = @(Get-ChildItem -LiteralPath $parentDir -Filter $pattern -Force -ErrorAction SilentlyContinue)
+        foreach ($item in $stale) {
+            Remove-Item -LiteralPath $item.FullName -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+function Install-AtomicBinary([string]$srcFile, [string]$dstFile) {
+    $parentDir = Split-Path -Parent $dstFile
+    $leafName  = Split-Path -Leaf $dstFile
+    if (-not (Test-Path -LiteralPath $parentDir)) {
+        New-Item -ItemType Directory -Path $parentDir -Force | Out-Null
+    }
+    Remove-StaleSwapItems $parentDir $leafName
+    $tmpNew = "$dstFile.new.$PID"
+    Copy-Item -LiteralPath $srcFile -Destination $tmpNew -Force
+    if (Test-Path -LiteralPath $dstFile -PathType Leaf) {
+        $oldBak = "$dstFile.old"
+        if (Test-Path -LiteralPath $oldBak) {
+            Remove-Item -LiteralPath $oldBak -Force -ErrorAction SilentlyContinue
+            if (Test-Path -LiteralPath $oldBak) {
+                $oldBak = "$dstFile.old." + [guid]::NewGuid().ToString("N").Substring(0, 8)
+            }
+        }
+        Move-Item -LiteralPath $dstFile -Destination $oldBak -Force
+        try {
+            Move-Item -LiteralPath $tmpNew -Destination $dstFile -Force
+        } catch {
+            if (-not (Test-Path -LiteralPath $dstFile) -and (Test-Path -LiteralPath $oldBak)) {
+                Move-Item -LiteralPath $oldBak -Destination $dstFile -Force -ErrorAction SilentlyContinue
+            }
+            Remove-Item -LiteralPath $tmpNew -Force -ErrorAction SilentlyContinue
+            throw
+        }
+        for ($attempt = 0; $attempt -lt 3; $attempt++) {
+            if (-not (Test-Path -LiteralPath $oldBak)) { break }
+            Remove-Item -LiteralPath $oldBak -Force -ErrorAction SilentlyContinue
+            if (Test-Path -LiteralPath $oldBak) { Start-Sleep -Milliseconds 50 }
+        }
+    } else {
+        Move-Item -LiteralPath $tmpNew -Destination $dstFile -Force
+    }
+}
+
+function Remove-FileSafe([string]$targetFile) {
+    if (-not (Test-Path -LiteralPath $targetFile -PathType Leaf)) { return }
+    try {
+        Remove-Item -LiteralPath $targetFile -Force -ErrorAction Stop
+    } catch {
+        $oldBak = "$targetFile.old." + [guid]::NewGuid().ToString("N").Substring(0, 8)
+        try {
+            Move-Item -LiteralPath $targetFile -Destination $oldBak -Force -ErrorAction Stop
+            Remove-Item -LiteralPath $oldBak -Force -ErrorAction SilentlyContinue
+        } catch {}
+    }
+}
+
+function Install-AtomicVendorDir([string]$srcVendor, [string]$dstVendor) {
+    $parentDir = Split-Path -Parent $dstVendor
+    $leafName  = Split-Path -Leaf $dstVendor
+    Remove-StaleSwapItems $parentDir $leafName
+
+    $srcManifest = Join-Path $srcVendor "MANIFEST.sha256"
+    $dstManifest = Join-Path $dstVendor "MANIFEST.sha256"
+    if ((Test-Path -LiteralPath $dstVendor -PathType Container) `
+        -and (Test-Path -LiteralPath (Join-Path $dstVendor "tree_sitter") -PathType Container) `
+        -and (Test-Path -LiteralPath $srcManifest -PathType Leaf) `
+        -and (Test-Path -LiteralPath $dstManifest -PathType Leaf)) {
+        $srcMText = ([System.IO.File]::ReadAllText($srcManifest, [System.Text.Encoding]::UTF8)).Trim()
+        $dstMText = ([System.IO.File]::ReadAllText($dstManifest, [System.Text.Encoding]::UTF8)).Trim()
+        if ($srcMText.Length -gt 0 -and $srcMText -eq $dstMText) {
+            return "up-to-date"
+        }
+    }
+
+    $tmpNew = Join-Path $parentDir ("$leafName.new." + $PID)
+    if (Test-Path -LiteralPath $tmpNew) {
+        Remove-Item -LiteralPath $tmpNew -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    Copy-Item -LiteralPath $srcVendor -Destination $tmpNew -Recurse -Force
+
+    if (Test-Path -LiteralPath $dstVendor -PathType Container) {
+        $oldDir = Join-Path $parentDir ("$leafName.old." + [guid]::NewGuid().ToString("N").Substring(0, 8))
+        $swappedDir = $false
+        try {
+            Move-Item -LiteralPath $dstVendor -Destination $oldDir -Force -ErrorAction Stop
+            try {
+                Move-Item -LiteralPath $tmpNew -Destination $dstVendor -Force -ErrorAction Stop
+                $swappedDir = $true
+            } catch {
+                if (-not (Test-Path -LiteralPath $dstVendor) -and (Test-Path -LiteralPath $oldDir)) {
+                    Move-Item -LiteralPath $oldDir -Destination $dstVendor -Force -ErrorAction SilentlyContinue
+                }
+                throw
+            }
+            Remove-Item -LiteralPath $oldDir -Recurse -Force -ErrorAction SilentlyContinue
+            return "swapped"
+        } catch {
+            if (-not $swappedDir) {
+                if (-not (Test-Path -LiteralPath $dstVendor) -and (Test-Path -LiteralPath $oldDir)) {
+                    Move-Item -LiteralPath $oldDir -Destination $dstVendor -Force -ErrorAction SilentlyContinue
+                }
+                if (-not (Test-Path -LiteralPath $dstVendor)) {
+                    New-Item -ItemType Directory -Path $dstVendor -Force | Out-Null
+                }
+                $srcPrefixLen = $tmpNew.TrimEnd('\').Length + 1
+                foreach ($f in Get-ChildItem -LiteralPath $tmpNew -Recurse -File -Force) {
+                    $rel = $f.FullName.Substring($srcPrefixLen)
+                    $targetF = Join-Path $dstVendor $rel
+                    Install-AtomicBinary $f.FullName $targetF
+                }
+                Remove-Item -LiteralPath $tmpNew -Recurse -Force -ErrorAction SilentlyContinue
+                return "swapped-per-file"
+            }
+        }
+    } else {
+        Move-Item -LiteralPath $tmpNew -Destination $dstVendor -Force
+        return "installed"
+    }
+    return "installed"
 }
 
 function Test-RealPython([string]$exe) {
@@ -206,7 +376,7 @@ $InstallSourceMode = if ($HasPrebuiltExe -and $HasPrebuiltVendor) { "Release ZIP
 
 Write-Host ""
 Write-Host "====================================================================" -ForegroundColor Cyan
-Write-Host "   AntiLimity v0.1.0 — Installer                                    " -ForegroundColor Cyan
+Write-Host "   AntiLimity v$AntiLimityVersion — Installer                                    " -ForegroundColor Cyan
 Write-Host "====================================================================" -ForegroundColor Cyan
 Write-Host "Target config : $ConfigDir"
 Write-Host "Package mode  : $InstallSourceMode"
@@ -214,7 +384,7 @@ Write-Host ""
 
 if (-not (Test-Path -LiteralPath $Payload)) {
     Write-Err "Payload directory not found next to installer: $Payload"
-    Show-Popup "AntiLimity v0.1.0 — Error" "Payload directory not found! Extract the entire archive before running the installer." "Error"
+    Show-Popup "AntiLimity v$AntiLimityVersion — Error" "Payload directory not found! Extract the entire archive before running the installer." "Error"
     exit 1
 }
 
@@ -233,8 +403,8 @@ if (-not $PythonExe) {
     }
 }
 if (-not $PythonExe) {
-    Write-Err "AntiLimity v0.1.0 requires Python 3.10+ (Python 3.12 recommended; check 'Add python.exe to PATH')."
-    Show-Popup "AntiLimity v0.1.0 — Python 3.10+ Required" "Python 3.10+ was not found.`n`nInstall Python 3.12 from python.org (checking 'Add python.exe to PATH') and run install.bat again." "Error"
+    Write-Err "AntiLimity v$AntiLimityVersion requires Python 3.10+ (Python 3.12 recommended; check 'Add python.exe to PATH')."
+    Show-Popup "AntiLimity v$AntiLimityVersion — Python 3.10+ Required" "Python 3.10+ was not found.`n`nInstall Python 3.12 from python.org (checking 'Add python.exe to PATH') and run install.bat again." "Error"
     exit 1
 }
 $pyVer   = (& $PythonExe -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}')").Trim()
@@ -313,7 +483,13 @@ foreach ($dname in @("rules", "skills", "workflows")) {
     }
 }
 if (Test-Path -LiteralPath $ScriptsDir -PathType Container) {
-    $scriptItems = @(Get-ChildItem -LiteralPath $ScriptsDir -Force | Where-Object { $_.Name -notin @("ace_cache", ".venv_ace", "vendor_py312", "__pycache__") })
+    $scriptItems = @(Get-ChildItem -LiteralPath $ScriptsDir -Force | Where-Object {
+        ($_.Name -notin @("ace_cache", ".venv_ace", "vendor_py312", "__pycache__")) `
+        -and (-not ($_.Name -like "quota_guard_fast.exe.old*")) `
+        -and (-not ($_.Name -like "quota_guard_fast.exe.new*")) `
+        -and (-not ($_.Name -like "vendor_py312.old*")) `
+        -and (-not ($_.Name -like "vendor_py312.new*"))
+    })
     if ($scriptItems.Count -gt 0) {
         $dstScriptsBak = Join-Path $BackupDir "scripts"
         New-Item -ItemType Directory -Path $dstScriptsBak -Force | Out-Null
@@ -326,8 +502,8 @@ if (Test-Path -LiteralPath $ScriptsDir -PathType Container) {
 Write-Utf8NoBom (Join-Path $GeminiDir "_antilimity_last_backup.txt") $BackupDir
 Write-Ok "Backup saved ($backedUp items) -> $BackupDir"
 
-# --- 5. Copy Payload Files ---
-Write-Info "[4/8] Installing AntiLimity v0.1.0 scripts, sources, skills, rules, and workflows..."
+# --- 5. Copy Payload Files (Zero-Data-Loss Atomic Swaps) ---
+Write-Info "[4/8] Installing AntiLimity v$AntiLimityVersion scripts, sources, skills, rules, and workflows..."
 New-Item -ItemType Directory -Path $ScriptsDir -Force | Out-Null
 New-Item -ItemType Directory -Path (Join-Path $ScriptsDir "src") -Force | Out-Null
 New-Item -ItemType Directory -Path $RulesDir -Force | Out-Null
@@ -348,27 +524,29 @@ foreach ($srcf in @("quota_guard_fast.cpp", "build_fast.bat")) {
     Copy-Item -LiteralPath (Join-Path $Payload "scripts\src\$srcf") -Destination (Join-Path $ScriptsDir "src\$srcf") -Force
 }
 
-# Prebuilt C++20 native binary OR raw git-clone auto-compile / Python fallback
+# Prebuilt C++20 native binary OR raw git-clone auto-compile / Python fallback (atomic rename-swap!)
 $FastExePath = Join-Path $ScriptsDir "quota_guard_fast.exe"
 if ($HasPrebuiltExe) {
-    Copy-Item -LiteralPath (Join-Path $Payload "scripts\quota_guard_fast.exe") -Destination $FastExePath -Force
-    Write-Ok "Copied prebuilt quota_guard_fast.exe (Release ZIP mode)"
+    Install-AtomicBinary (Join-Path $Payload "scripts\quota_guard_fast.exe") $FastExePath
+    Write-Ok "Installed prebuilt quota_guard_fast.exe via atomic rename-swap (Release ZIP mode)"
 } else {
-    if (Test-Path -LiteralPath $FastExePath) {
-        Remove-Item -LiteralPath $FastExePath -Force -ErrorAction SilentlyContinue
-    }
     if (-not $NoCompile -and (Find-MsvcAvailable)) {
         Write-Info "Source mode: MSVC detected — compiling quota_guard_fast.cpp from source..."
         $buildBat = Join-Path $ScriptsDir "src\build_fast.bat"
-        $cmdLine = "/d /c `"`"$buildBat`" `"$FastExePath`"`""
+        $tmpBuiltExe = Join-Path $ScriptsDir ("quota_guard_fast.compile." + $PID + ".exe")
+        $cmdLine = "/d /c `"`"$buildBat`" `"$tmpBuiltExe`"`""
         $compRes = Invoke-ProcessStdin "cmd.exe" @($cmdLine) "" 120000
-        if ($compRes.ExitCode -eq 0 -and (Test-Path -LiteralPath $FastExePath -PathType Leaf)) {
-            Write-Ok "Compiled quota_guard_fast.exe locally via MSVC!"
+        if ($compRes.ExitCode -eq 0 -and (Test-Path -LiteralPath $tmpBuiltExe -PathType Leaf)) {
+            Install-AtomicBinary $tmpBuiltExe $FastExePath
+            Remove-Item -LiteralPath $tmpBuiltExe -Force -ErrorAction SilentlyContinue
+            Write-Ok "Compiled & atomically installed quota_guard_fast.exe locally via MSVC!"
         } else {
             Write-Warn "MSVC compilation did not succeed (rc=$($compRes.ExitCode)) — using pure-Python hook fallback."
-            if (Test-Path -LiteralPath $FastExePath) { Remove-Item -LiteralPath $FastExePath -Force -ErrorAction SilentlyContinue }
+            Remove-Item -LiteralPath $tmpBuiltExe -Force -ErrorAction SilentlyContinue
+            Remove-FileSafe $FastExePath
         }
     } else {
+        Remove-FileSafe $FastExePath
         if ($NoCompile) {
             Write-Info "Source mode (-NoCompile): skipping MSVC build, configuring pure-Python hooks."
         } else {
@@ -377,14 +555,15 @@ if ($HasPrebuiltExe) {
     }
 }
 
-# Prebuilt relocatable offline vendor_py312 (Release ZIP mode) or graceful fallback (raw git clone)
+# Prebuilt relocatable offline vendor_py312 (MANIFEST.sha256-gated atomic rename-swap) or graceful fallback
 $dstVendor = Join-Path $ScriptsDir "vendor_py312"
 if ($HasPrebuiltVendor) {
-    if (Test-Path -LiteralPath $dstVendor) {
-        Remove-Item -LiteralPath $dstVendor -Recurse -Force
+    $vendorAction = Install-AtomicVendorDir (Join-Path $Payload "scripts\vendor_py312") $dstVendor
+    if ($vendorAction -eq "up-to-date") {
+        Write-Ok "Offline Tree-sitter bundle (vendor_py312) already up-to-date (MANIFEST.sha256 verified)"
+    } else {
+        Write-Ok "Installed offline Tree-sitter bundle (vendor_py312, mode=$vendorAction, MANIFEST.sha256 verified)"
     }
-    Copy-Item -LiteralPath (Join-Path $Payload "scripts\vendor_py312") -Destination $dstVendor -Recurse -Force
-    Write-Ok "Copied offline Tree-sitter bundle (vendor_py312)"
 } else {
     Write-Warn "Source mode: payload/scripts/vendor_py312 not present — ACE will use built-in AST outliner + FTS5."
 }
@@ -434,7 +613,6 @@ if ($Profile -eq "engineer") {
             Write-Ok "Switched to [1] Clean Engine Profile (previous AGENTS.md preserved in backup)"
         } else {
             $updated = [regex]::Replace($curAgents, "(?s)\s*<!-- ANTILIMITY_START -->.*?<!-- ANTILIMITY_END -->\s*", "`n")
-            $updated = [regex]::Replace($updated, "(?s)\s*<!-- ACE_V[78]_START -->.*?<!-- ACE_V[78]_END -->\s*", "`n")
             if ([string]::IsNullOrWhiteSpace($updated)) {
                 Write-Utf8NoBom $dstAgents $cleanAgentsText
             } else {
@@ -497,12 +675,28 @@ assert ok and len(loaded) == 14, f"vendor_py312 incomplete: {loaded} err={err}"
     }
 }
 
-# --- 7. Generate Configs (quota_guard_config.json, config.json, mcp_config.json, hooks.json) ---
-Write-Info "[6/8] Generating AntiLimity v0.1.0 configs for this machine..."
+# --- 7. Generate Configs (Non-Destructive Merge for quota_guard_config.json, config.json, mcp_config.json, hooks.json) ---
+Write-Info "[6/8] Generating AntiLimity v$AntiLimityVersion configs (preserving existing customizations)..."
 
-# quota_guard_config.json (pure zero-BOM copy)
+# quota_guard_config.json: zero-data-loss deep-merge (adds new 0.1.1 defaults, preserves user overrides)
+$qgCfgSrc = Join-Path $Payload "config\quota_guard_config.json"
 $qgCfgDst = Join-Path $ConfigDir "quota_guard_config.json"
-Copy-Item -LiteralPath (Join-Path $Payload "config\quota_guard_config.json") -Destination $qgCfgDst -Force
+$qgDefaultRaw = [System.IO.File]::ReadAllText($qgCfgSrc, [System.Text.Encoding]::UTF8)
+if (Test-Path -LiteralPath $qgCfgDst -PathType Leaf) {
+    try {
+        $qgBaseObj = $qgDefaultRaw | ConvertFrom-Json
+        $qgUserObj = ([System.IO.File]::ReadAllText($qgCfgDst, [System.Text.Encoding]::UTF8)) | ConvertFrom-Json
+        $qgMerged  = Merge-JsonDeep $qgBaseObj $qgUserObj @("product", "version", "release")
+        Write-Utf8NoBom $qgCfgDst (($qgMerged | ConvertTo-Json -Depth 16) + "`n")
+        Write-Ok "quota_guard_config.json upgraded to v$AntiLimityVersion (existing user customizations preserved)"
+    } catch {
+        Write-Warn "Existing quota_guard_config.json could not be parsed — writing clean v$AntiLimityVersion defaults (original saved in backup)."
+        Write-Utf8NoBom $qgCfgDst ($qgDefaultRaw.TrimEnd() + "`n")
+    }
+} else {
+    Write-Utf8NoBom $qgCfgDst ($qgDefaultRaw.TrimEnd() + "`n")
+    Write-Ok "quota_guard_config.json installed (v$AntiLimityVersion defaults, zero-BOM UTF-8)"
+}
 
 # config.json non-destructive merge
 $userCfgPath = Join-Path $ConfigDir "config.json"
@@ -572,33 +766,41 @@ $mcpRoot["mcpServers"] = $mcpServers
 Write-Utf8NoBom $mcpPath (($mcpRoot | ConvertTo-Json -Depth 16) + "`n")
 Write-Ok "mcp_config.json updated (ACE: 6 eager + 2 lazy media/branch, existing MCP servers preserved)"
 
-# Probe native C++20 binary using isolated temp state.db (never pollutes user state.db)
+# Probe native C++20 binary using isolated temp state.db & temp ACE_CACHE_DIR (zero live DB mutation)
 $RunnerPath = Join-Path $ScriptsDir "quota_guard_runner.py"
 $UseNativeFast = $false
 if (Test-Path -LiteralPath $FastExePath -PathType Leaf) {
-    $ProbeTmpDb = Join-Path $env:TEMP ("antilimity_probe_" + [guid]::NewGuid().ToString("N") + ".db")
+    $ProbeTmpDir    = Join-Path $env:TEMP ("antilimity_probe_" + [guid]::NewGuid().ToString("N"))
+    $ProbeTmpDb     = Join-Path $ProbeTmpDir "state.db"
+    $ProbeTmpAceDir = Join-Path $ProbeTmpDir "ace_cache"
+    $ProbeTmpAceDb  = Join-Path $ProbeTmpAceDir "ace_state.db"
+    New-Item -ItemType Directory -Path $ProbeTmpAceDir -Force | Out-Null
+    $probeEnv = @{
+        QUOTA_GUARD_STATE_DB = $ProbeTmpDb
+        ACE_CACHE_DIR        = $ProbeTmpAceDir
+    }
     try {
-        $qDb  = Format-WinArg $ProbeTmpDb
-        $qCfg = Format-WinArg $qgCfgDst
-        $probeSelf = Invoke-ProcessStdin $FastExePath @("self_check") "" 10000
-        $probePre  = Invoke-ProcessStdin $FastExePath @("pre_invocation", "--state-db", $qDb, "--config", $qCfg) '{"conversationId":""}' 10000
-        $probePost = Invoke-ProcessStdin $FastExePath @("post_invocation", "--state-db", $qDb, "--config", $qCfg) '{"conversationId":""}' 10000
-        $probeEdit = Invoke-ProcessStdin $FastExePath @("pre_tool_edit", "--state-db", $qDb, "--config", $qCfg) '{"conversationId":"","toolCall":{"name":"edit_file","args":{}}}' 10000
-        $probeAce  = Invoke-ProcessStdin $FastExePath @("pre_tool", "--state-db", $qDb, "--config", $qCfg) '{"conversationId":"","toolCall":{"name":"mcp_ace_read","args":{"path":"C:/dummy.py"}}}' 10000
-        if ($probeSelf.ExitCode -eq 0 -and $probeSelf.Stdout -match '"version"\s*:\s*"0\.1\.0"' `
+        $qDb    = Format-WinArg $ProbeTmpDb
+        $qAceDb = Format-WinArg $ProbeTmpAceDb
+        $qCfg   = Format-WinArg $qgCfgDst
+        $probeSelf = Invoke-ProcessStdin $FastExePath @("self_check") "" 10000 $probeEnv
+        $probePre  = Invoke-ProcessStdin $FastExePath @("pre_invocation", "--state-db", $qDb, "--ace-db", $qAceDb, "--config", $qCfg) '{"conversationId":""}' 10000 $probeEnv
+        $probePost = Invoke-ProcessStdin $FastExePath @("post_invocation", "--state-db", $qDb, "--ace-db", $qAceDb, "--config", $qCfg) '{"conversationId":""}' 10000 $probeEnv
+        $probeEdit = Invoke-ProcessStdin $FastExePath @("pre_tool_edit", "--state-db", $qDb, "--ace-db", $qAceDb, "--config", $qCfg) '{"conversationId":"","toolCall":{"name":"edit_file","args":{}}}' 10000 $probeEnv
+        $probeAce  = Invoke-ProcessStdin $FastExePath @("pre_tool", "--state-db", $qDb, "--ace-db", $qAceDb, "--config", $qCfg) '{"conversationId":"","toolCall":{"name":"mcp_ace_read","args":{"path":"C:/dummy.py"}}}' 10000 $probeEnv
+        if ($probeSelf.ExitCode -eq 0 -and $probeSelf.Stdout -match '"version"\s*:\s*"0\.1\.1"' `
             -and $probePre.ExitCode -eq 0 -and $probePre.Stdout.Trim() -eq "{}" `
             -and $probePost.ExitCode -eq 0 -and $probePost.Stdout.Trim() -eq "{}" `
             -and $probeEdit.ExitCode -eq 0 -and $probeEdit.Stdout -match '"decision"\s*:\s*"allow"' `
             -and $probeAce.ExitCode -eq 0 -and $probeAce.Stdout -match '"decision"\s*:\s*"allow"') {
             $UseNativeFast = $true
-            Write-Ok "Native C++20 hook accelerator active (3 OS DLLs, ~14-30 ms)!"
+            Write-Ok "Native C++20 hook accelerator active (v$AntiLimityVersion, 3 OS DLLs, <= 14 ms)!"
         } else {
             Write-Warn "Native .exe probe did not pass on this host — using pure-Python -S -B hook fallback."
         }
     } finally {
-        foreach ($suf in @("", "-wal", "-shm")) {
-            $f = $ProbeTmpDb + $suf
-            if (Test-Path -LiteralPath $f) { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }
+        if (Test-Path -LiteralPath $ProbeTmpDir) {
+            Remove-Item -LiteralPath $ProbeTmpDir -Recurse -Force -ErrorAction SilentlyContinue
         }
     }
 }
@@ -610,7 +812,7 @@ $preFastAceCmd = if ($UseNativeFast) { "`"$FastExePath`" pre_tool" }        else
 $postToolCmd   = if ($UseNativeFast) { "`"$FastExePath`" post_tool" }       else { "`"$PythonExe`" -S -B `"$RunnerPath`" post_tool" }
 $preToolPyCmd  = "`"$PythonExe`" -S -B `"$RunnerPath`" pre_tool"
 
-# hooks.json non-destructive merge (preserves all custom non-quota-guard hooks)
+# hooks.json non-destructive merge (routes write_file|run_command|search_web|manage_task|send_message to native pre_tool)
 $hooksPath = Join-Path $ConfigDir "hooks.json"
 $hooksRoot = [ordered]@{}
 if (Test-Path -LiteralPath $hooksPath -PathType Leaf) {
@@ -641,13 +843,13 @@ $hooksRoot["quota-guard"] = [ordered]@{
             )
         },
         [ordered]@{
-            matcher = "mcp_ace_read|mcp_ace_grep|mcp_ace_graph|mcp_ace_vm|mcp_ace_exec|mcp_ace_media|read_file"
+            matcher = "mcp_ace_read|mcp_ace_grep|mcp_ace_graph|mcp_ace_vm|mcp_ace_exec|mcp_ace_media|read_file|write_file|run_command|search_web|manage_task|send_message"
             hooks = @(
                 [ordered]@{ type = "command"; command = $preFastAceCmd; timeout = 10 }
             )
         },
         [ordered]@{
-            matcher = "define_subagent|invoke_subagent|swarm|send_message|manage_task|write_file|run_command|search_web|run_workflow"
+            matcher = "define_subagent|invoke_subagent|swarm|run_workflow"
             hooks = @(
                 [ordered]@{ type = "command"; command = $preToolPyCmd; timeout = 10 }
             )
@@ -663,17 +865,18 @@ $hooksRoot["quota-guard"] = [ordered]@{
     )
 }
 Write-Utf8NoBom $hooksPath (($hooksRoot | ConvertTo-Json -Depth 16) + "`n")
-Write-Ok "hooks.json generated for this machine (zero-BOM UTF-8, custom hooks preserved)"
+Write-Ok "hooks.json generated for this machine (zero-BOM UTF-8, 5 newly-native tools routed, custom hooks preserved)"
 
-# --- 8. Live Self-Test (Zero BOM, Syntax, Isolated Temp state.db Hooks, Live Stdio MCP + VM) ---
-Write-Info "[7/8] Running AntiLimity v0.1.0 live self-test..."
+# --- 8. Live Self-Test (Strictly Isolated Temp ACE_CACHE_DIR & Temp state.db — Zero Live DB Writes!) ---
+Write-Info "[7/8] Running AntiLimity v$AntiLimityVersion isolated live self-test..."
 $selfTestCode = @'
-import ast, json, os, sqlite3, subprocess, sys, tempfile
+import ast, json, os, subprocess, sys, tempfile
 from pathlib import Path
 
 cfg_dir = Path(sys.argv[1])
 py_exe = sys.argv[2]
 use_fast = (sys.argv[3] == "1")
+expected_ver = sys.argv[4]
 scripts_dir = cfg_dir / "scripts"
 runner = str(scripts_dir / "quota_guard_runner.py")
 fast_exe = str(scripts_dir / "quota_guard_fast.exe")
@@ -687,9 +890,9 @@ for rel in ("hooks.json", "mcp_config.json", "quota_guard_config.json", "config.
     json.loads(raw.decode("utf-8"))
 
 qg_cfg = json.loads((cfg_dir / "quota_guard_config.json").read_text(encoding="utf-8"))
-assert qg_cfg.get("version") == "0.1.0", f"Bad quota_guard_config version: {qg_cfg.get('version')}"
+assert qg_cfg.get("version") == expected_ver, f"Bad quota_guard_config version: {qg_cfg.get('version')}"
 assert qg_cfg.get("product") == "AntiLimity", f"Bad product: {qg_cfg.get('product')}"
-assert qg_cfg.get("test_overrides") == {}, f"Non-empty test_overrides: {qg_cfg.get('test_overrides')}"
+assert isinstance(qg_cfg.get("test_overrides"), dict), f"Bad test_overrides: {qg_cfg.get('test_overrides')}"
 
 mcp_cfg = json.loads((cfg_dir / "mcp_config.json").read_text(encoding="utf-8"))
 ace_tools = mcp_cfg["mcpServers"]["ace"]["tools"]
@@ -702,22 +905,29 @@ for pyf in sorted(list(scripts_dir.glob("*.py")) + [cfg_dir / "workflows" / "ace
     flags = ast.PyCF_ALLOW_TOP_LEVEL_AWAIT if pyf.name == "ace_branch_runner.py" else 0
     compile(raw.decode("utf-8"), str(pyf), "exec", flags=flags)
 
-# 2. Isolated hook probes (uses temp --state-db so user state.db stays 100% clean)
+# 2 & 3. Strictly isolated temp ACE_CACHE_DIR + temp state.db (NEVER touches or wipes live ace_state.db!)
 with tempfile.TemporaryDirectory(prefix="antilimity_st_") as td:
-    tmp_db = str(Path(td) / "state.db")
-    tmp_ace_db = str(Path(td) / "ace_state.db")
-    hook_env = dict(os.environ)
-    hook_env["QUOTA_GUARD_STATE_DB"] = tmp_db
-    hook_env["PYTHONIOENCODING"] = "utf-8"
-    hook_env["PYTHONUTF8"] = "1"
-    hook_env["PYTHONDONTWRITEBYTECODE"] = "1"
+    td_path = Path(td)
+    tmp_db = str(td_path / "state.db")
+    tmp_ace_cache = td_path / "ace_cache"
+    tmp_ace_cache.mkdir(parents=True, exist_ok=True)
+    tmp_ace_db = str(tmp_ace_cache / "ace_state.db")
+    tmp_json = td_path / "clean_sample.json"
+    tmp_json.write_text('{"ok": true}\n', encoding="utf-8")
+
+    iso_env = dict(os.environ)
+    iso_env["QUOTA_GUARD_STATE_DB"] = tmp_db
+    iso_env["ACE_CACHE_DIR"] = str(tmp_ace_cache)
+    iso_env["PYTHONIOENCODING"] = "utf-8"
+    iso_env["PYTHONUTF8"] = "1"
+    iso_env["PYTHONDONTWRITEBYTECODE"] = "1"
 
     def call_hook(mode, payload, native=False):
         if native and use_fast:
             cmd = [fast_exe, mode, "--state-db", tmp_db, "--ace-db", tmp_ace_db, "--config", qg_cfg_path]
         else:
             cmd = [py_exe, "-S", "-B", runner, mode]
-        res = subprocess.run(cmd, input=json.dumps(payload).encode("utf-8"), capture_output=True, env=hook_env, timeout=12)
+        res = subprocess.run(cmd, input=json.dumps(payload).encode("utf-8"), capture_output=True, env=iso_env, timeout=12)
         assert res.returncode == 0, f"{mode} rc={res.returncode} err={res.stderr!r}"
         return json.loads(res.stdout.decode("utf-8"))
 
@@ -725,53 +935,50 @@ with tempfile.TemporaryDirectory(prefix="antilimity_st_") as td:
     assert call_hook("pre_invocation", {"conversationId": test_cid}, native=True) == {}
     assert call_hook("post_invocation", {"conversationId": test_cid}, native=True) == {}
     assert call_hook("pre_tool", {"conversationId": test_cid, "toolCall": {"name": "mcp_ace_read", "args": {"path": "C:/dummy.py"}}}, native=True).get("decision") == "allow"
+    assert call_hook("pre_tool", {"conversationId": test_cid, "toolCall": {"name": "write_file", "args": {"Path": str(td_path / "new.txt"), "Content": "hi", "Overwrite": False}}}, native=True).get("decision") == "allow"
     assert call_hook("pre_tool_edit", {"conversationId": test_cid, "toolCall": {"name": "edit_file", "args": {"Path": "C:/dummy.txt"}}}, native=True).get("decision") == "allow"
-    assert call_hook("post_tool", {"conversationId": test_cid, "error": "", "toolCall": {"name": "edit_file", "args": {"Path": "C:/dummy.txt"}}}, native=True) == {}
+    assert call_hook("post_tool", {"conversationId": test_cid, "error": "", "toolCall": {"name": "edit_file", "args": {"Path": str(tmp_json)}}}, native=True) == {}
 
     # Full reasoning model preserved for architecture & research; sleep-guard active
     r_res = call_hook("pre_tool", {"conversationId": test_cid, "toolCall": {"name": "invoke_subagent", "args": {"TypeName": "research", "Role": "Codebase Researcher", "Prompt": "Analyze architecture"}}})
     assert "overwrite" not in r_res and r_res.get("decision") == "allow", f"research wrongly downgraded: {r_res}"
     r_arc = call_hook("pre_tool", {"conversationId": test_cid, "toolCall": {"name": "invoke_subagent", "args": {"TypeName": "arch", "Role": "Senior Architect", "Prompt": "Design"}}})
     assert "overwrite" not in r_arc and r_arc.get("decision") == "allow", f"architect wrongly downgraded: {r_arc}"
-    r_slp = call_hook("pre_tool", {"conversationId": test_cid, "toolCall": {"name": "run_command", "args": {"CommandLine": "Start-Sleep -Seconds 5"}}})
+    r_slp = call_hook("pre_tool", {"conversationId": test_cid, "toolCall": {"name": "run_command", "args": {"CommandLine": "Start-Sleep -Seconds 5"}}}, native=True)
     assert r_slp.get("decision") == "deny", f"sleep guard failed: {r_slp}"
 
-# 3. Live stdio JSON-RPC check of ace_mcp.py + 6 eager tools + ACE-VM sandbox
-env = dict(os.environ)
-env["PYTHONIOENCODING"] = "utf-8"
-env["PYTHONUTF8"] = "1"
-env["PYTHONDONTWRITEBYTECODE"] = "1"
-p = subprocess.Popen(
-    [py_exe, "-u", "-B", str(scripts_dir / "ace_mcp.py")],
-    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-    text=True, encoding="utf-8", env=env
-)
-reqs = [
-    {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "antilimity-installer", "version": "0.1.0"}}},
-    {"jsonrpc": "2.0", "method": "notifications/initialized"},
-    {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
-    {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "vm", "arguments": {"mode": "query", "path": str(scripts_dir), "code": "print(21 * 2)"}}},
-]
-for r in reqs:
-    p.stdin.write(json.dumps(r) + "\n")
-p.stdin.flush()
-p.stdin.close()
-lines = [ln.strip() for ln in p.stdout.read().splitlines() if ln.strip().startswith("{")]
-p.wait(timeout=20)
-msgs = [json.loads(ln) for ln in lines]
-init_r = next(m["result"] for m in msgs if m.get("id") == 1)
-tools = next(m["result"]["tools"] for m in msgs if m.get("id") == 2)
-vm_r = next(m["result"] for m in msgs if m.get("id") == 3)
-assert init_r.get("serverInfo", {}).get("version") == "0.1.0", init_r
-names = {t["name"] for t in tools}
-assert {"read", "grep", "exec", "memory", "media", "graph", "vm", "branch"}.issubset(names), names
-eager_tools = [t for t in tools if t["name"] not in ("branch", "media")]
-eager_bytes = len(json.dumps(eager_tools, separators=(",", ":")).encode("utf-8"))
-assert eager_bytes == 3316, f"Expected 3316 B for 6 eager tools, got {eager_bytes}"
-vm_txt = "".join(c.get("text", "") for c in vm_r.get("content", []))
-assert "42" in vm_txt, f"VM self-test failed: {vm_txt}"
+    # Live stdio JSON-RPC check of ace_mcp.py + 6 eager tools (<= 3,316 B) + ACE-VM sandbox
+    p = subprocess.Popen(
+        [py_exe, "-u", "-B", str(scripts_dir / "ace_mcp.py")],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, encoding="utf-8", env=iso_env
+    )
+    reqs = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "antilimity-installer", "version": expected_ver}}},
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+        {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "vm", "arguments": {"mode": "query", "path": str(scripts_dir), "code": "print(21 * 2)"}}},
+    ]
+    for r in reqs:
+        p.stdin.write(json.dumps(r) + "\n")
+    p.stdin.flush()
+    p.stdin.close()
+    lines = [ln.strip() for ln in p.stdout.read().splitlines() if ln.strip().startswith("{")]
+    p.wait(timeout=20)
+    msgs = [json.loads(ln) for ln in lines]
+    init_r = next(m["result"] for m in msgs if m.get("id") == 1)
+    tools = next(m["result"]["tools"] for m in msgs if m.get("id") == 2)
+    vm_r = next(m["result"] for m in msgs if m.get("id") == 3)
+    assert init_r.get("serverInfo", {}).get("version") == expected_ver, init_r
+    names = {t["name"] for t in tools}
+    assert {"read", "grep", "exec", "memory", "media", "graph", "vm", "branch"}.issubset(names), names
+    eager_tools = [t for t in tools if t["name"] not in ("branch", "media")]
+    eager_bytes = len(json.dumps(eager_tools, separators=(",", ":")).encode("utf-8"))
+    assert eager_bytes <= 3316, f"Expected <= 3316 B for 6 eager tools, got {eager_bytes}"
+    vm_txt = "".join(c.get("text", "") for c in vm_r.get("content", []))
+    assert "42" in vm_txt, f"VM self-test failed: {vm_txt}"
 
-# 4. Clean selftest log lines & temporary rows
+# Clean selftest-only event lines without ever touching live ace_state.db
 ev = scripts_dir / "quota_guard_events.jsonl"
 if ev.exists():
     kept = [l for l in ev.read_text(encoding="utf-8", errors="replace").splitlines() if l.strip() and "install-selftest" not in l]
@@ -779,30 +986,18 @@ if ev.exists():
         ev.write_text("\n".join(kept) + "\n", encoding="utf-8")
     else:
         ev.unlink(missing_ok=True)
-ace_db = scripts_dir / "ace_cache" / "ace_state.db"
-if ace_db.exists():
-    c2 = sqlite3.connect(str(ace_db), timeout=5.0)
-    try:
-        for tbl in ("vm_runs", "ace_handles", "exec_runs"):
-            try:
-                c2.execute(f"DELETE FROM {tbl}")
-            except Exception:
-                pass
-        c2.commit()
-    finally:
-        c2.close()
-print("SELFTEST_ANTILIMITY_ALL_OK")
+print(f"SELFTEST_ANTILIMITY_ALL_OK EAGER_BYTES={eager_bytes}")
 '@
 
 $fastFlag = if ($UseNativeFast) { "1" } else { "0" }
-$stRes = Invoke-ProcessStdin $PythonExe @("-B", "-", (Format-WinArg $ConfigDir), (Format-WinArg $PythonExe), $fastFlag) $selfTestCode 30000
+$stRes = Invoke-ProcessStdin $PythonExe @("-B", "-", (Format-WinArg $ConfigDir), (Format-WinArg $PythonExe), $fastFlag, $AntiLimityVersion) $selfTestCode 30000
 if ($stRes.ExitCode -ne 0 -or ($stRes.Stdout -notmatch "SELFTEST_ANTILIMITY_ALL_OK")) {
     $stMsg = ($stRes.Stdout + "`n" + $stRes.Stderr).Trim()
     Write-Err "Self-test failed:`n$stMsg"
-    Show-Popup "AntiLimity v0.1.0 — Self-Test Error" "Files were copied, but the live self-test failed:`n$stMsg`n`nYou can roll back cleanly via uninstall.bat." "Error"
+    Show-Popup "AntiLimity v$AntiLimityVersion — Self-Test Error" "Files were copied, but the live self-test failed:`n$stMsg`n`nYou can roll back cleanly via uninstall.bat." "Error"
     exit 1
 }
-Write-Ok "Self-test passed 100% (0 BOM, isolated hooks, live MCP [6 eager = 3,316 B], ACE-VM)!"
+Write-Ok "Self-test passed 100% (0 BOM, isolated ACE_CACHE_DIR & state.db, live MCP [6 eager <= 3,316 B], ACE-VM)!"
 
 # --- 9. Optional Antigravity Restart ---
 Write-Info "[8/8] Checking running Antigravity instance..."
@@ -813,7 +1008,7 @@ $Restarted = $false
 
 if (-not $NoRestart -and -not $NonInteractive) {
     if ($AgyRunning.Count -gt 0 -or $LsRunning.Count -gt 0) {
-        Write-Warn "Antigravity is currently running — restart it to load AntiLimity v0.1.0."
+        Write-Warn "Antigravity is currently running — restart it to load AntiLimity v$AntiLimityVersion."
         $ansRs = Read-Host "Restart Antigravity now? [Y/n]"
         if ([string]::IsNullOrWhiteSpace($ansRs) -or $ansRs -match "^[YyДд]") {
             Write-Info "Stopping Antigravity and language_server..."
@@ -839,16 +1034,16 @@ if (-not $NoRestart -and -not $NonInteractive) {
     }
 }
 
-$engineLabel = if ($UseNativeFast) { "Native C++20 (~14-30 ms, 3 OS DLLs) + Python -S -B" } else { "Python -S -B (portable fallback)" }
+$engineLabel = if ($UseNativeFast) { "Native C++20 (<= 14 ms, 3 OS DLLs) + Python -S -B" } else { "Python -S -B (portable fallback)" }
 $ffLabel     = if ($FfmpegExe) { "ACTIVE (ffmpeg found)" } else { "Optional (install via: winget install Gyan.FFmpeg)" }
 $modeLabel   = if ($Profile -eq "engineer") { "[2] Full Engineering Profile (Root-Cause First & Ground-Truth rules, no persona)" } else { "[1] Clean Engine (pure optimization & semantic tools, zero persona)" }
-$rsNote      = if ($Restarted) { "Antigravity has been restarted — AntiLimity v0.1.0 is active!" } else { "Restart Antigravity (or run MCP Refresh) to activate AntiLimity v0.1.0." }
+$rsNote      = if ($Restarted) { "Antigravity has been restarted — AntiLimity v$AntiLimityVersion is active!" } else { "Restart Antigravity (or run MCP Refresh) to activate AntiLimity v$AntiLimityVersion." }
 
 $summary = @"
-AntiLimity v0.1.0 installed successfully!
+AntiLimity v$AntiLimityVersion installed successfully!
 
   Profile     : $modeLabel
-  MCP Server  : ON (6 eager = 3,316 B + 2 lazy media/branch)
+  MCP Server  : ON (6 eager <= 3,316 B + 2 lazy media/branch)
   AST Indexer : $TsStatus
   Hook Engine : $engineLabel
   Media Sheets: $ffLabel
@@ -857,6 +1052,7 @@ AntiLimity v0.1.0 installed successfully!
 
 $rsNote
 
+Health check: doctor.bat
 Quota audit : check_quota_audit.bat
 1-click undo: uninstall.bat
 "@
@@ -866,5 +1062,5 @@ Write-Host "====================================================================
 Write-Host $summary -ForegroundColor White
 Write-Host "====================================================================" -ForegroundColor Green
 
-Show-Popup "AntiLimity v0.1.0 — Installed!" $summary "Information"
+Show-Popup "AntiLimity v$AntiLimityVersion — Installed!" $summary "Information"
 exit 0

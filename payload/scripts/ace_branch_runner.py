@@ -1,4 +1,4 @@
-r"""ACE v8.0 Dual-Mode `run_workflow` Branch-and-Merge Runner.
+r"""AntiLimity v0.1.1 (ACE) Dual-Mode `run_workflow` Branch-and-Merge Runner.
 
 Invoked via Antigravity's official `run_workflow`:
   run_workflow(
@@ -50,7 +50,7 @@ def _load_ace_branch_workflow():
                 sys.modules["_ace_branch_wf_lib"] = mod
                 spec.loader.exec_module(mod)
                 return mod
-    raise FileNotFoundError("Could not locate ACE v6.0 workflows/ace_branch/__init__.py")
+    raise FileNotFoundError("Could not locate AntiLimity v0.1.1 workflows/ace_branch/__init__.py")
 
 
 _wf_lib = _load_ace_branch_workflow()

@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
-"""ACE v8.0 Production Zero-FP Deterministic Report / Citation / Mixin / Symbol Verifier.
+"""AntiLimity v0.1.1 (ACE) Production Zero-FP Polyglot Report / Citation / Mixin / Symbol Verifier 2.0.
 
-Hardened invariants (GATE 2A P0-1 + GATE 2B P0-4):
+Hardened invariants:
   - Explicit on-demand verifier ONLY (NEVER hard-denies `write_file`).
-  - Lazy cited-files-only SQLite lookup via `ace_contracts.ContractCache` (~150 ms warm).
-  - Mandatory live `os.path.isfile()` liveness check so deleted files NEVER pass via stale `manifest_cache`.
+  - Polyglot AST symbol ground truth across ALL 15 languages in `ace_contracts.EXT_TO_LANG`.
+  - File-level `ace_common.compute_repo_fingerprint` + `HotRepoCacheRegistry` + `verify_gt_v2`
+    SQLite cache (warm <= 20 ms, 100% instant invalidation on NTFS in-place edits).
+  - Mandatory live `os.path.isfile()` liveness check so deleted files NEVER pass via stale cache.
   - CommonMark 3+/4+ backtick, ~~~ tilde, and 4-space indented code-block masking.
   - Hierarchical section headings, bilingual EN/RU qualifiers, `GENERIC_BASENAMES`,
-    table-column/row scoping, total-only `@Shadow` count check, and all 7 aligned
-    `HARD_ERROR_CODES` (including methods-only `SYMBOL_RANGE_DISJOINT`).
+    table-column/row scoping, total-only `@Shadow` count check, and all 10 aligned
+    `HARD_ERROR_CODES` (`INNER_CLASS_SPAN_FOR_METHOD`, `SYMBOL_RANGE_BLEEDS_SIBLING`,
+    `WRONG_FILE_LINE_COUNT`) + `COMMENT_ONLY_CITE` & `AMBIGUOUS_BASENAME_CITE` advisories.
   - Zero hardcoded user paths; standalone `--verify` CLI.
 """
 
@@ -27,7 +30,10 @@ SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+import ace_common
 import ace_contracts
+
+ACE_VERIFY_VERSION = "0.1.1"
 
 HARD_ERROR_CODES: tuple[str, ...] = (
     "MISSING_FILE",
@@ -35,6 +41,9 @@ HARD_ERROR_CODES: tuple[str, ...] = (
     "UNREGISTERED_MIXIN_AS_ACTIVE",
     "NONEXISTENT_SYMBOL_AT_RANGE",
     "SYMBOL_RANGE_DISJOINT",
+    "INNER_CLASS_SPAN_FOR_METHOD",
+    "SYMBOL_RANGE_BLEEDS_SIBLING",
+    "WRONG_FILE_LINE_COUNT",
     "SHADOW_COUNT_CONTRADICTION",
     "MIXIN_ANNOTATION_LINE_WRONG",
 )
@@ -116,10 +125,30 @@ META_AUDIT_SECTION_RE = re.compile(
 META_DEFECT_QUOTE_RE = re.compile(
     r"(?:\b(?:OOB_LINE|MISSING_FILE|UNREGISTERED_MIXIN_AS_ACTIVE|SHADOW_COUNT_CONTRADICTION|"
     r"MIXIN_ANNOTATION_LINE_WRONG|NONEXISTENT_SYMBOL_AT_RANGE|SYMBOL_RANGE_DISJOINT|"
+    r"INNER_CLASS_SPAN_FOR_METHOD|SYMBOL_RANGE_BLEEDS_SIBLING|WRONG_FILE_LINE_COUNT|"
+    r"COMMENT_ONLY_CITE|AMBIGUOUS_BASENAME_CITE|"
     r"TP\s*#?\d*\s*:|FP!|Slip\s*#\d+|Blind\s+Judge|synthetic\s+TP|hard[- ]?den(?:y|ies)|"
     r"false[- ]?den(?:y|ies)|caught\b|catch\s+`?[A-Za-z0-9_]+|fails?\s+(?:verify|check|validation|gate|with|on)|"
     r"FAIL\s*\(|hypothetical|hallucinat(?:ed|ion))\b|"
     r"(?:(?:^|[^\w])пример(?:ы|а)?\s+ошибк|пойман\w*\s+ошибк|ложноположительн\w*|гипотетическ\w*))",
+    re.I,
+)
+
+CLASS_QUALIFIER_BEFORE_RE = re.compile(
+    r"(?:\b(?:inner\s+class|nested\s+class|class|struct|interface|record|enum|type|trait|impl)\b|"
+    r"(?:вложенн\w*\s+класс\w*|класс\w*|структур\w*|интерфейс\w*))\s*`?$",
+    re.I,
+)
+
+COMMENT_QUALIFIER_RE = re.compile(
+    r"(?:\b(?:comment(?:ed)?|docblock|javadoc|docstring|disabled|commented[- ]?out|note\s+comment|header\s+comment|todo|fixme|dead\s+code|unused)\b|"
+    r"(?:закомментирован\w*|комментар\w*|докблок\w*|отключен\w*\s+коммент\w*))",
+    re.I,
+)
+
+DELTA_OR_APPROX_COUNT_RE = re.compile(
+    r"(?:[+~±≈><-]\s*$|\b(?:first|top|last|only|about|approx(?:imately)?|roughly|around|added|removed|deleted|changed|delta|plus|minus|up\s+to|at\s+least|at\s+most|over|under|next|prev(?:ious)?)\s+$|"
+    r"(?:первых|последних|только|около|примерно|приблизительно|добавлен\w*|удален\w*|удалён\w*|изменен\w*|до|более|менее|свыше)\s+$)",
     re.I,
 )
 
@@ -309,19 +338,69 @@ def _build_markdown_context(
     return flags_per_line, table_headers_per_line
 
 
-class RepoGroundTruth:
-    """Lazy cited-files-only SQLite ground truth with live `os.path.isfile()` liveness checks."""
+_ALL_CODE_EXTS: frozenset[str] = frozenset(ace_contracts.EXT_TO_LANG.keys())
+_ALL_CITE_EXT_PAT = (
+    r"java|glsl|vsh|fsh|vert|frag|comp|geom|tesc|tese|wgsl|json|gradle|kts|kt|"
+    r"py|pyw|pyi|c|cc|cpp|cxx|hpp|hh|hxx|h|inl|rs|go|ts|mts|cts|tsx|js|mjs|cjs|jsx|"
+    r"cs|lua|toml|yaml|yml|xml|properties|ps1|sh|md"
+)
+_FILE_EXT_SET: frozenset[str] = frozenset(
+    _ALL_CITE_EXT_PAT.split("|") + ["txt", "class", "jar", "jmod", "cfg", "ini", "bat", "cmd", "sln", "csproj"]
+)
 
-    def __init__(self, repo_root: str | Path, cache: ace_contracts.ContractCache, lazy: bool = True):
+
+def _is_line_comment_only(line: str, rel_path: str, in_block_comment: bool) -> bool:
+    """Return True iff `line` is non-empty and contains ONLY comments (zero code tokens)."""
+    if not line or not line.strip():
+        return False
+    ext = os.path.splitext(rel_path)[1].lower()
+    if ext in (".md", ".markdown", ".txt", ".json"):
+        return False
+    st = line.lstrip()
+    if ext in (".py", ".pyw", ".pyi", ".sh", ".bash", ".zsh", ".yaml", ".yml", ".toml", ".properties", ".ps1"):
+        return st.startswith("#")
+    if ext in (".lua", ".sql"):
+        return st.startswith("--")
+    ranges, _end_blk = ace_common._scan_line_comment_ranges(line, ext, in_block_comment=in_block_comment)
+    if not ranges:
+        return False
+    # Check whether any non-whitespace character exists outside all comment spans
+    pos = 0
+    for lo, hi in ranges:
+        if line[pos:lo].strip():
+            return False
+        pos = max(pos, hi)
+    if line[pos:].strip():
+        return False
+    return True
+
+
+class RepoGroundTruth:
+    """Polyglot (15-language) file-level-fingerprinted ground truth with live `os.path.isfile()` liveness checks."""
+
+    def __init__(
+        self,
+        repo_root: str | Path,
+        cache: ace_contracts.ContractCache,
+        lazy: bool = True,
+        *,
+        repo_fp: str | None = None,
+        walked_files: list[tuple[str, int, int]] | None = None,
+    ):
         self.repo_root = Path(repo_root).resolve()
         self.cache = cache
         self.lazy = lazy
+        self.repo_fp: str = ""
+        self._walked_entries: list[tuple[str, int, int]] = []
         self.all_files: set[str] = set()
         self.by_basename: dict[str, list[str]] = {}
         self.line_counts: dict[str, int] = {}
+        self._line_count_sigs: dict[str, tuple[int, int]] = {}
+        self._file_lines_cache: dict[str, tuple[int, int, list[str], list[bool]]] = {}
         self.all_mixins: dict[str, list[dict[str, Any]]] = {}
         self.unregistered_mixins: dict[str, list[dict[str, Any]]] = {}
-        self.java_contracts: dict[str, dict[str, Any]] = {}
+        self.contracts: dict[str, dict[str, Any]] = {}
+        self.java_contracts = self.contracts  # Backward-compatible alias
         self.class_to_rels: dict[str, list[str]] = {}
         self.manifest_cache_hit: bool = False
         self._unreg_mixin_re: re.Pattern[str] | None = None
@@ -330,6 +409,13 @@ class RepoGroundTruth:
             self.repo_root.name.lower(),
             self.repo_root.parent.name.lower(),
         }
+        if repo_fp is not None and walked_files is not None:
+            self.repo_fp = str(repo_fp)
+            self._walked_entries = list(walked_files)
+        else:
+            self.repo_fp, self._walked_entries = ace_common.compute_repo_fingerprint(
+                self.repo_root, skip_fn=ace_common.should_skip_dir
+            )
         self._init_ground_truth()
 
     def _compile_mixin_regexes(self) -> None:
@@ -345,19 +431,14 @@ class RepoGroundTruth:
         )
 
     def _try_load_manifest_cache(self) -> bool:
-        payload = self.cache.get_manifest_cache(key="verify_gt_v1")
+        payload = self.cache.get_manifest_cache(key="verify_gt_v2")
         if not payload:
             return False
         if payload.get("repo_root") != str(self.repo_root):
             return False
-        sigs = payload.get("mixin_json_sigs") or {}
-        for rel, sig in sigs.items():
-            p = self.repo_root / rel
-            if not p.is_file():
-                return False
-            st = p.stat()
-            if [st.st_mtime_ns, st.st_size] != sig:
-                return False
+        # Strict file-level NTFS-safe fingerprint check: ANY edit/add/delete invalidates instantly!
+        if payload.get("repo_fp") != self.repo_fp:
+            return False
 
         all_f = payload.get("all_files") or []
         self.all_files = set(all_f)
@@ -377,36 +458,39 @@ class RepoGroundTruth:
         self._build()
 
     def _build(self) -> None:
-        java_rels: list[str] = []
+        code_rels: list[str] = []
         mixin_java_rels: list[str] = []
-        for p in ace_contracts.walk_repo_clean(self.repo_root):
-            rel = ace_contracts._norm_rel(p, self.repo_root)
+        for rel, _mt, _sz in self._walked_entries:
             self.all_files.add(rel)
-            self.by_basename.setdefault(p.name.lower(), []).append(rel)
-            if p.suffix.lower() == ".java":
-                java_rels.append(rel)
-                stem = p.stem
-                lst = self.class_to_rels.setdefault(stem, [])
-                if rel not in lst:
-                    lst.append(rel)
-                if self.lazy:
+            base = os.path.basename(rel)
+            self.by_basename.setdefault(base.lower(), []).append(rel)
+            ext = os.path.splitext(base)[1].lower()
+            if ext in _ALL_CODE_EXTS:
+                code_rels.append(rel)
+                stem = os.path.splitext(base)[0]
+                if stem:
+                    lst = self.class_to_rels.setdefault(stem, [])
+                    if rel not in lst:
+                        lst.append(rel)
+                if ext == ".java" and self.lazy:
                     try:
-                        if b"@Mixin" in p.read_bytes():
+                        if b"@Mixin" in (self.repo_root / rel).read_bytes():
                             mixin_java_rels.append(rel)
                     except OSError:
                         pass
 
-        target_rels = mixin_java_rels if self.lazy else java_rels
+        target_rels = mixin_java_rels if self.lazy else code_rels
         batch = self.cache.get_batch_contracts(target_rels)
         for rel, (cd, _) in batch.items():
             if not self.lazy:
-                self.java_contracts[rel] = cd
+                self.contracts[rel] = cd
                 self.line_counts[rel] = cd["total_lines"]
             for cls in cd.get("classes") or []:
                 for key in {cls["name"], cls["qualname"]}:
-                    lst = self.class_to_rels.setdefault(key, [])
-                    if rel not in lst:
-                        lst.append(rel)
+                    if key:
+                        lst = self.class_to_rels.setdefault(key, [])
+                        if rel not in lst:
+                            lst.append(rel)
                 if cls.get("mixin_badge"):
                     tgt_name = None
                     if cls.get("mixin_target"):
@@ -435,22 +519,16 @@ class RepoGroundTruth:
         }
         self._compile_mixin_regexes()
 
-        mixin_json_sigs: dict[str, list[int]] = {}
-        for mrel in self.cache.mixin_reg.manifest_files:
-            mp = self.repo_root / mrel
-            if mp.is_file():
-                st = mp.stat()
-                mixin_json_sigs[mrel] = [st.st_mtime_ns, st.st_size]
         self.cache.set_manifest_cache(
             {
                 "repo_root": str(self.repo_root),
-                "mixin_json_sigs": mixin_json_sigs,
+                "repo_fp": self.repo_fp,
                 "all_files": sorted(self.all_files),
                 "all_mixins": self.all_mixins,
                 "unregistered_mixins": self.unregistered_mixins,
                 "class_to_rels": self.class_to_rels,
             },
-            key="verify_gt_v1",
+            key="verify_gt_v2",
         )
 
     def ensure_contracts_for(self, rel_paths: Iterable[str]) -> int:
@@ -458,7 +536,8 @@ class RepoGroundTruth:
         seen: set[str] = set()
         for rel in rel_paths:
             r = rel.replace("\\", "/")
-            if not r.endswith(".java") or r in self.java_contracts or r in seen:
+            ext = os.path.splitext(r)[1].lower()
+            if ext not in _ALL_CODE_EXTS or r in self.contracts or r in seen:
                 continue
             if os.path.isfile(self.repo_root / r):
                 seen.add(r)
@@ -467,26 +546,65 @@ class RepoGroundTruth:
             return 0
         batch = self.cache.get_batch_contracts(missing)
         for rel, (cd, _) in batch.items():
-            self.java_contracts[rel] = cd
+            self.contracts[rel] = cd
             self.line_counts[rel] = cd["total_lines"]
             for cls in cd.get("classes") or []:
                 for key in {cls["name"], cls["qualname"]}:
-                    lst = self.class_to_rels.setdefault(key, [])
-                    if rel not in lst:
-                        lst.append(rel)
+                    if key:
+                        lst = self.class_to_rels.setdefault(key, [])
+                        if rel not in lst:
+                            lst.append(rel)
         return len(batch)
 
     def get_line_count(self, rel: str) -> int | None:
         p = self.repo_root / rel
-        if not os.path.isfile(p):
+        try:
+            st = p.stat()
+            if not os.path.isfile(p):
+                raise FileNotFoundError
+        except OSError:
             self.line_counts.pop(rel, None)
+            self._line_count_sigs.pop(rel, None)
             self.all_files.discard(rel)
             return None
-        if rel in self.line_counts:
+        sig = (int(st.st_mtime_ns), int(st.st_size))
+        if rel in self.line_counts and self._line_count_sigs.get(rel) == sig:
             return self.line_counts[rel]
+        if rel in self.contracts:
+            # Verify contract's stored size matches live file size
+            cd = self.contracts[rel]
+            if int(cd.get("size_bytes", -1)) == sig[1] and rel in self.line_counts:
+                self._line_count_sigs[rel] = sig
+                return self.line_counts[rel]
         cnt = len(p.read_text(encoding="utf-8", errors="replace").splitlines())
         self.line_counts[rel] = cnt
+        self._line_count_sigs[rel] = sig
         return cnt
+
+    def is_comment_only_line(self, rel: str, line_no: int) -> bool:
+        """Return True iff 1-based `line_no` in `rel` is pure comment-only (block-comment aware)."""
+        if line_no < 1:
+            return False
+        p = self.repo_root / rel
+        try:
+            st = p.stat()
+        except OSError:
+            return False
+        sig = (int(st.st_mtime_ns), int(st.st_size))
+        cached = self._file_lines_cache.get(rel)
+        if cached is not None and cached[0] == sig[0] and cached[1] == sig[1]:
+            flines, blk_flags = cached[2], cached[3]
+        else:
+            try:
+                txt = p.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                return False
+            flines = txt.splitlines()
+            blk_flags = ace_common.compute_block_comment_entry_flags(flines, rel) if "/*" in txt else [False] * len(flines)
+            self._file_lines_cache[rel] = (sig[0], sig[1], flines, blk_flags)
+        if line_no > len(flines):
+            return False
+        return _is_line_comment_only(flines[line_no - 1], rel, blk_flags[line_no - 1])
 
     def _is_live_file(self, rel: str) -> bool:
         """Always verify on-disk liveness so deleted files NEVER pass via stale manifest_cache."""
@@ -495,11 +613,26 @@ class RepoGroundTruth:
             return True
         self.all_files.discard(rel)
         self.line_counts.pop(rel, None)
+        self._line_count_sigs.pop(rel, None)
         base_low = os.path.basename(rel).lower()
         cands = self.by_basename.get(base_low)
         if cands and rel in cands:
             self.by_basename[base_low] = [c for c in cands if c != rel]
         return False
+
+    def find_ambiguous_candidates(self, raw_f: str) -> list[str]:
+        """Return live matching repo paths when `raw_f` is ambiguous (>= 2 non-generic candidates)."""
+        f = raw_f.replace("\\", "/").strip().lstrip("./")
+        base_low = os.path.basename(f).lower()
+        if "/" not in f and base_low in GENERIC_BASENAMES:
+            return []
+        cands = [c for c in list(self.by_basename.get(base_low, [])) if self._is_live_file(c)]
+        if len(cands) <= 1:
+            return []
+        if "/" in f:
+            suff = [c for c in cands if c.endswith("/" + f) or c == f]
+            return suff if len(suff) >= 2 else []
+        return sorted(cands)
 
     def resolve_file(self, raw_f: str) -> str | None:
         orig = raw_f.replace("\\", "/").strip()
@@ -510,7 +643,7 @@ class RepoGroundTruth:
             return None
 
         if not is_bare:
-            for marker in ("src/main/", "src/test/", "tools/"):
+            for marker in ("src/main/", "src/test/", "tools/", "tests/", "packages/", "crates/"):
                 idx = f.find(marker)
                 if idx > 0:
                     prefix = f[:idx].rstrip("/").lower()
@@ -554,12 +687,34 @@ class RepoGroundTruth:
         return None
 
 
+def _collect_methods_for_contract(cd: dict[str, Any]) -> list[dict[str, Any]]:
+    """Return flattened list of all methods/functions across a contract dict (polyglot + GLSL)."""
+    out: list[dict[str, Any]] = []
+    if cd.get("lang") == "glsl" and cd.get("glsl"):
+        for fn in cd["glsl"].get("functions") or []:
+            out.append(fn)
+        return out
+    seen_ids: set[tuple[str, int, int]] = set()
+    for c in cd.get("classes") or []:
+        for m in c.get("methods") or []:
+            k = (m["qualname"], int(m["start_line"]), int(m["end_line"]))
+            if k not in seen_ids:
+                seen_ids.add(k)
+                out.append(m)
+    for fn in cd.get("functions") or []:
+        k = (fn["qualname"], int(fn["start_line"]), int(fn["end_line"]))
+        if k not in seen_ids:
+            seen_ids.add(k)
+            out.append(fn)
+    return out
+
+
 def verify_report(
     report_text: str,
     gt: RepoGroundTruth,
     report_name: str = "<draft>",
 ) -> dict[str, Any]:
-    """Zero-FP deterministic report/citation/mixin verifier across all 7 aligned HARD_ERROR_CODES."""
+    """Zero-FP deterministic polyglot report/citation/mixin/symbol verifier across all 10 HARD_ERROR_CODES."""
     t0 = time.perf_counter()
     prose_txt, _ = strip_code_blocks_preserving_lines(report_text)
     prose_lines = prose_txt.splitlines()
@@ -569,50 +724,80 @@ def verify_report(
     warnings: list[dict[str, Any]] = []
 
     cite_re = re.compile(
-        r"(?<![A-Za-z0-9_])([A-Za-z0-9_./\\-]+\.(?:java|glsl|vsh|fsh|vert|frag|comp|json|gradle|py|cpp|hpp|h|rs|go|ts|js|cs|toml|properties)):L?(\d+)(?:\s*[-–]\s*L?(\d+))?(\+)?"
+        rf"(?<![A-Za-z0-9_])([A-Za-z0-9_./\\-]+\.(?:{_ALL_CITE_EXT_PAT})):L?(\d+)(?:\s*[-–]\s*L?(\d+))?(\+)?"
     )
-    sym_paren_re = re.compile(
-        r"`([A-Z][A-Za-z0-9_]*)\.([a-z_][A-Za-z0-9_]*)(?:\([^)]*\))?`\s*\(([^)]{2,140})\)"
+    # Dotted Class/Outer.Inner.method: `SPIRVUtils.ShaderReleaser.invoke(...)` (File.ext:L173-L185)
+    sym_dot_re = re.compile(
+        r"`([A-Z][A-Za-z0-9_]*(?:\.[A-Z][A-Za-z0-9_]*)*)\.([a-zA-Z_][A-Za-z0-9_]*)(?:\([^)]*\))?`\s*\(([^)]{2,160})\)"
     )
-    range_re = re.compile(r"(?:([A-Za-z0-9_./\\-]+\.java):)?L(\d+)(?:-L?(\d+))?")
+    # Scoped C++/Rust Ns::Cls::method or Struct::method: `Renderer::draw(...)` (file.rs:L10-L20)
+    sym_scoped_re = re.compile(
+        r"`([A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*)::([A-Za-z_][A-Za-z0-9_]*)(?:\([^)]*\))?`\s*\(([^)]{2,160})\)"
+    )
+    # Standalone function with parens or explicit file:range: `linear_fog(...)` (`fog.glsl:L1-L7`)
+    sym_standalone_re = re.compile(
+        r"`([a-z_][A-Za-z0-9_]*)(?:\([^)]*\))`\s*\(([^)]{2,160})\)"
+        r"|`([a-z_][A-Za-z0-9_]*)`\s*\((`?[A-Za-z0-9_./\\-]+\.(?:" + _ALL_CITE_EXT_PAT + r"):L\d+[^)]{0,80})\)"
+    )
+    range_re = re.compile(
+        rf"(?:`?([A-Za-z0-9_./\\-]+\.(?:{_ALL_CITE_EXT_PAT})):)?L(\d+)(?:\s*[-–]\s*L?(\d+))?`?"
+    )
+    line_count_re = re.compile(
+        rf"`?([A-Za-z0-9_./\\-]+\.(?:{_ALL_CITE_EXT_PAT}))`?(?!\s*:)"
+        r"([^`\n]{0,24}?)"
+        r"(?:\(\s*(?:total\s+|всего\s+)?(\d{1,6})\s*(?:L\b|lines?\b|LOC\b|строк[аи]?)\s*\)"
+        r"|(?:[-—–:]\s*)(?:total\s+|всего\s+)?(\d{1,6})\s*(?:L\b|lines?\b|LOC\b|строк[аи]?))",
+        re.I,
+    )
     shadow_re = re.compile(
         r"(?<![A-Za-z0-9_~><+±])(\d+)\s+(?:(?:total|all|exact(?:ly)?|всего|ровно)\s+)?`?@Shadow`?(?:\*\*)?(?![A-Za-z])",
         re.I,
     )
 
-    # PRE-PASS: lazy cited-files-only contract loading
-    cited_java_rels: set[str] = set()
+    # PRE-PASS: lazy cited-files-only contract loading across ALL 15 languages
+    cited_code_rels: set[str] = set()
     for ln in prose_lines:
         if not ln:
             continue
         if ":" in ln:
             for m in cite_re.finditer(ln):
                 rel = gt.resolve_file(m.group(1))
-                if rel and rel.endswith(".java"):
-                    cited_java_rels.add(rel)
-        if "`" in ln and "." in ln and "(" in ln:
-            for sm in sym_paren_re.finditer(ln):
-                cls_n, paren_body = sm.group(1), sm.group(3)
+                if rel and os.path.splitext(rel)[1].lower() in _ALL_CODE_EXTS:
+                    cited_code_rels.add(rel)
+        if "`" in ln and "(" in ln:
+            for rx in (sym_dot_re, sym_scoped_re):
+                for sm in rx.finditer(ln):
+                    cls_full, paren_body = sm.group(1), sm.group(3)
+                    for rm in range_re.finditer(paren_body):
+                        if rm.group(1):
+                            r = gt.resolve_file(rm.group(1))
+                            if r and os.path.splitext(r)[1].lower() in _ALL_CODE_EXTS:
+                                cited_code_rels.add(r)
+                    for cls_tok in {cls_full, cls_full.split(".")[-1].split("::")[-1], cls_full.split(".")[0].split("::")[0]}:
+                        for r in gt.class_to_rels.get(cls_tok, []):
+                            if os.path.splitext(r)[1].lower() in _ALL_CODE_EXTS:
+                                cited_code_rels.add(r)
+            for sm in sym_standalone_re.finditer(ln):
+                paren_body = sm.group(2) or sm.group(4) or ""
                 for rm in range_re.finditer(paren_body):
                     if rm.group(1):
                         r = gt.resolve_file(rm.group(1))
-                        if r and r.endswith(".java"):
-                            cited_java_rels.add(r)
-                for r in gt.class_to_rels.get(cls_n, []):
-                    if r.endswith(".java"):
-                        cited_java_rels.add(r)
+                        if r and os.path.splitext(r)[1].lower() in _ALL_CODE_EXTS:
+                            cited_code_rels.add(r)
         if "@Shadow" in ln:
             for cn in re.findall(r"\b([A-Z][A-Za-z0-9_]+(?:Mixin|M))\b", ln):
                 for r in gt.class_to_rels.get(cn, []):
                     if r.endswith(".java"):
-                        cited_java_rels.add(r)
+                        cited_code_rels.add(r)
 
-    newly_loaded = gt.ensure_contracts_for(sorted(cited_java_rels))
+    newly_loaded = gt.ensure_contracts_for(sorted(cited_code_rels))
 
-    # CHECK 1 & 2: File:Line citations (OOB_LINE & MISSING_FILE)
+    # CHECK 1 & 2: File:Line citations (OOB_LINE, MISSING_FILE, AMBIGUOUS_BASENAME_CITE, COMMENT_ONLY_CITE)
     cite_count = 0
     seen_oob: set[str] = set()
     seen_missing: set[str] = set()
+    seen_ambig: set[str] = set()
+    seen_comment: set[str] = set()
 
     for ln_idx, ln in enumerate(prose_lines, 1):
         if not ln or ":" not in ln:
@@ -631,15 +816,48 @@ def verify_report(
 
             rel = gt.resolve_file(raw_f)
             if rel is None:
+                # Check ambiguous basename (>= 2 live candidates -> AMBIGUOUS_BASENAME_CITE + OOB_LINE if > max)
+                amb_cands = gt.find_ambiguous_candidates(raw_f)
+                if len(amb_cands) >= 2:
+                    if not (in_meta_sec or in_proposed_sec):
+                        amb_key = f"{raw_f}:L{s_ln}-{e_ln}"
+                        if amb_key not in seen_ambig:
+                            seen_ambig.add(amb_key)
+                            cand_preview = ", ".join(amb_cands[:4]) + (f" (+{len(amb_cands)-4})" if len(amb_cands) > 4 else "")
+                            warnings.append({
+                                "code": "AMBIGUOUS_BASENAME_CITE",
+                                "report_line": ln_idx,
+                                "detail": f"{raw_f}:L{s_ln}{f'-L{e_ln}' if e_ln != s_ln else ''} matches {len(amb_cands)} files: {cand_preview}",
+                            })
+                        cand_lens = [gt.get_line_count(c) or 0 for c in amb_cands]
+                        max_l = max(cand_lens) if cand_lens else 0
+                        if max_l > 0 and (s_ln < 1 or e_ln > max_l or e_ln < s_ln):
+                            local_clause = ln[max(0, m.start() - 100):min(len(ln), m.end() + 100)]
+                            if not (META_DEFECT_QUOTE_RE.search(local_clause) or POST_PATCH_OOB_RE.search(local_clause)):
+                                oob_k = f"AMBIG:{raw_f}:L{s_ln}-{e_ln}"
+                                if oob_k not in seen_oob:
+                                    seen_oob.add(oob_k)
+                                    hard_denies.append({
+                                        "code": "OOB_LINE",
+                                        "report_line": ln_idx,
+                                        "detail": f"{raw_f}:L{s_ln}{f'-L{e_ln}' if e_ln != s_ln else ''} exceeds ALL {len(amb_cands)} matching files (max {max_l}L)",
+                                    })
+                    continue
+
                 norm_raw = raw_f.lstrip("./")
-                for mk in ("src/main/", "src/test/"):
+                _repo_anchors = ("src/main/", "src/test/", "src/", "tests/", "test/", "packages/", "crates/", "lib/", "pkg/", "app/", "include/")
+                for mk in _repo_anchors:
                     ix = norm_raw.find(mk)
                     if ix >= 0:
                         prefix = norm_raw[:ix].rstrip("/").lower()
                         if ix == 0 or any(pt in gt._repo_prefix_tokens for pt in prefix.split("/")):
                             norm_raw = norm_raw[ix:]
                         break
-                if norm_raw.startswith(("src/main/", "src/test/")):
+                top_seg = norm_raw.split("/", 1)[0] if "/" in norm_raw else ""
+                is_anchored = norm_raw.startswith(("src/main/", "src/test/")) or (
+                    norm_raw.startswith(_repo_anchors) and bool(top_seg) and (gt.repo_root / top_seg).is_dir()
+                )
+                if is_anchored:
                     if os.path.isfile(gt.repo_root / norm_raw):
                         continue
                     local_clause = ln[max(0, m.start() - 100):min(len(ln), m.end() + 100)]
@@ -681,12 +899,69 @@ def verify_report(
                             "report_line": ln_idx,
                             "detail": f"{rel}:L{s_ln}{f'-L{e_ln}' if e_ln != s_ln else ''}{'+' if has_plus else ''} exceeds file length ({total_l}L)",
                         })
-            elif has_plus:
-                warnings.append({
-                    "code": "OPEN_ENDED_PLUS_RANGE",
-                    "report_line": ln_idx,
-                    "detail": f"{rel}:L{s_ln}-L{e_ln}+ uses truncated '+' bound (file has {total_l}L)",
-                })
+            else:
+                if has_plus:
+                    warnings.append({
+                        "code": "OPEN_ENDED_PLUS_RANGE",
+                        "report_line": ln_idx,
+                        "detail": f"{rel}:L{s_ln}-L{e_ln}+ uses truncated '+' bound (file has {total_l}L)",
+                    })
+                # Advisory COMMENT_ONLY_CITE for single-line citations pointing at pure comment lines
+                if s_ln == e_ln and not (in_meta_sec or in_proposed_sec):
+                    if gt.is_comment_only_line(rel, s_ln):
+                        win_ctx = "\n".join(prose_lines[max(0, ln_idx - 2):min(len(prose_lines), ln_idx + 1)])
+                        if not COMMENT_QUALIFIER_RE.search(win_ctx):
+                            ck = f"{rel}:L{s_ln}"
+                            if ck not in seen_comment:
+                                seen_comment.add(ck)
+                                warnings.append({
+                                    "code": "COMMENT_ONLY_CITE",
+                                    "report_line": ln_idx,
+                                    "detail": f"{rel}:L{s_ln} points to a comment-only line (no active code)",
+                                })
+
+    # CHECK 2b: WRONG_FILE_LINE_COUNT (explicit total line-count assertions adjacent to resolved files)
+    seen_lc_err: set[str] = set()
+    for ln_idx, ln in enumerate(prose_lines, 1):
+        if not ln:
+            continue
+        in_meta_sec, in_proposed_sec, _ = sec_flags[ln_idx - 1]
+        if in_meta_sec or in_proposed_sec:
+            continue
+        for lm in line_count_re.finditer(ln):
+            raw_f = lm.group(1).replace("\\", "/")
+            between = lm.group(2) or ""
+            claimed_s = lm.group(3) or lm.group(4)
+            if not claimed_s:
+                continue
+            claimed = int(claimed_s)
+            if claimed < 2:
+                continue
+            if DELTA_OR_APPROX_COUNT_RE.search(between):
+                continue
+            # Also check immediately before the number inside the matched text
+            num_pos = lm.start(3) if lm.group(3) else lm.start(4)
+            pre_num = ln[max(0, num_pos - 24):num_pos]
+            if DELTA_OR_APPROX_COUNT_RE.search(pre_num):
+                continue
+            local_clause = ln[max(0, lm.start() - 80):min(len(ln), lm.end() + 80)]
+            if META_DEFECT_QUOTE_RE.search(local_clause) or POST_PATCH_OOB_RE.search(local_clause) or PROPOSED_NEW_RE.search(local_clause):
+                continue
+            rel = gt.resolve_file(raw_f)
+            if not rel:
+                continue
+            actual = gt.get_line_count(rel)
+            if actual is None or actual < 1:
+                continue
+            if abs(claimed - actual) > 1:
+                lc_key = f"{rel}:{claimed}!={actual}"
+                if lc_key not in seen_lc_err:
+                    seen_lc_err.add(lc_key)
+                    hard_denies.append({
+                        "code": "WRONG_FILE_LINE_COUNT",
+                        "report_line": ln_idx,
+                        "detail": f"{rel} claimed {claimed}L vs actual {actual}L on disk",
+                    })
 
     # CHECK 3: Unregistered @Mixin cited as active
     if gt._unreg_mixin_re is not None:
@@ -728,142 +1003,282 @@ def verify_report(
                         "detail": f"{mname} ({minfo['rel_path']}) is @Mixin but UNREGISTERED/DEAD in *.mixins.json, cited without unregistered/dead qualifier",
                     })
 
-    # CHECK 4: Methods-only disjoint symbol-to-line-range check
+    # CHECK 4: Polyglot symbol-to-line-range checks (all 15 languages):
+    #   - NONEXISTENT_SYMBOL_AT_RANGE
+    #   - SYMBOL_RANGE_DISJOINT
+    #   - INNER_CLASS_SPAN_FOR_METHOD
+    #   - SYMBOL_RANGE_BLEEDS_SIBLING
     seen_sym_err: set[str] = set()
-    _file_exts = {
-        "java", "glsl", "fsh", "vsh", "vert", "frag", "comp", "json", "gradle",
-        "py", "cpp", "hpp", "h", "rs", "go", "ts", "tsx", "js", "cs", "kt",
-        "toml", "md", "txt", "class", "jar", "jmod", "wgsl",
-    }
+
+    def _check_symbol_citation(
+        ln_idx: int,
+        ln: str,
+        match_start: int,
+        match_end: int,
+        cls_n: str | None,
+        mth_n: str,
+        paren_body: str,
+        disp_sym: str,
+    ) -> None:
+        if mth_n.lower() in _FILE_EXT_SET:
+            return
+        pb_low = paren_body.lower()
+        if any(tok in pb_low for tok in ("->", "→", "called", "caller", "вызов", "из ")):
+            return
+
+        ranges = list(range_re.finditer(paren_body))
+        if not ranges:
+            return
+        raw_before = ln[max(0, match_start - 60):match_start]
+        for sep_ch in ("|", ";", "."):
+            if sep_ch in raw_before:
+                raw_before = raw_before.rsplit(sep_ch, 1)[-1]
+        before = raw_before.strip()
+        if CALL_VERB_RE.search(before):
+            return
+
+        explicit_f = ranges[0].group(1)
+        rel: str | None = None
+        if explicit_f:
+            rel = gt.resolve_file(explicit_f)
+        elif cls_n:
+            cls_leaf = cls_n.split(".")[-1].split("::")[-1]
+            cls_outer = cls_n.split(".")[0].split("::")[0]
+            line_code_files = {
+                os.path.basename(x.replace("\\", "/"))
+                for x in re.findall(rf"[A-Za-z0-9_./\\-]+\.(?:{_ALL_CITE_EXT_PAT})", ln)
+            }
+            for cand_cls in (cls_leaf, cls_outer):
+                crels = gt.class_to_rels.get(cand_cls, [])
+                if len(crels) == 1:
+                    if not line_code_files or os.path.basename(crels[0]) in line_code_files:
+                        rel = crels[0]
+                        break
+        if not rel or rel not in gt.contracts:
+            return
+        cd = gt.contracts[rel]
+
+        cited_ranges: list[tuple[int, int]] = []
+        for rm in ranges:
+            rf = rm.group(1)
+            if rf and gt.resolve_file(rf) != rel:
+                continue
+            s0 = int(rm.group(2))
+            e0 = int(rm.group(3)) if rm.group(3) else s0
+            cited_ranges.append((s0, e0))
+        if not cited_ranges:
+            return
+
+        is_field = False
+        matching_cls: list[dict[str, Any]] = []
+        matching_methods: list[tuple[dict[str, Any] | None, dict[str, Any]]] = []
+        sibling_pool: list[dict[str, Any]] = []
+
+        if cls_n:
+            cls_dot = cls_n.replace("::", ".")
+            cls_leaf = cls_dot.split(".")[-1]
+            for c in cd.get("classes") or []:
+                cq_dot = c["qualname"].replace("::", ".")
+                if c["name"] == cls_n or cq_dot == cls_dot or cq_dot.endswith("." + cls_dot) or c["name"] == cls_leaf:
+                    matching_cls.append(c)
+            if not matching_cls:
+                return
+            # Prefer exact qualname match over outer/leaf collision when nested class named explicitly
+            exact_q = [c for c in matching_cls if c["qualname"].replace("::", ".") == cls_dot]
+            if exact_q:
+                matching_cls = exact_q
+            for c in matching_cls:
+                for f in c.get("fields") or []:
+                    if f["name"] == mth_n:
+                        is_field = True
+                for m in c.get("methods") or []:
+                    sibling_pool.append(m)
+                    if m["name"] == mth_n:
+                        matching_methods.append((c, m))
+            if is_field:
+                return
+        else:
+            # Standalone function check (GLSL, Python, C/C++, TS/JS, Rust, Go, Lua, WGSL)
+            all_m = _collect_methods_for_contract(cd)
+            sibling_pool = all_m
+            for m in all_m:
+                if m["name"] == mth_n:
+                    matching_methods.append((None, m))
+            # Check module constants so referencing a constant isn't flagged as missing fn
+            if not matching_methods and any(c["name"] == mth_n for c in (cd.get("constants") or [])):
+                return
+
+        ctx_block = "\n".join(prose_lines[max(0, ln_idx - 3):min(len(prose_lines), ln_idx + 2)])
+        local_clause = ln[max(0, match_start - 100):min(len(ln), match_end + 100)]
+
+        if not matching_methods:
+            has_multiln = any(e0 > s0 for s0, e0 in cited_ranges)
+            if has_multiln:
+                s0, e0 = cited_ranges[0]
+                enclosing_other = [
+                    f"{m['name']}(L{m['start_line']}-L{m['end_line']})"
+                    for m in sibling_pool
+                    if m["start_line"] <= e0 and m["end_line"] >= s0
+                ]
+                if enclosing_other:
+                    if PROPOSED_NEW_RE.search(ctx_block) or META_DEFECT_QUOTE_RE.search(local_clause):
+                        return
+                    key = f"NO_SYM:{rel}:{disp_sym}:L{s0}-{e0}"
+                    if key not in seen_sym_err:
+                        seen_sym_err.add(key)
+                        hard_denies.append({
+                            "code": "NONEXISTENT_SYMBOL_AT_RANGE",
+                            "report_line": ln_idx,
+                            "detail": f"{disp_sym} does NOT exist in {rel}; cited L{s0}-L{e0} actually lies inside {', '.join(enclosing_other[:2])}",
+                        })
+            return
+
+        method_spans = [(int(m["start_line"]), int(m["end_line"])) for _c, m in matching_methods]
+        any_overlap = any(
+            asl <= e0 and ael >= s0
+            for s0, e0 in cited_ranges
+            for asl, ael in method_spans
+        )
+        if not any_overlap:
+            s0, e0 = cited_ranges[0]
+            if all(e1 == s1 for s1, e1 in cited_ranges):
+                warnings.append({
+                    "code": "SINGLE_LINE_OUTSIDE_DEF",
+                    "report_line": ln_idx,
+                    "detail": f"{disp_sym} cited at {rel}:L{s0} (AST defs: {method_spans}; possible internal call site)",
+                })
+            else:
+                if PROPOSED_NEW_RE.search(ctx_block) or META_DEFECT_QUOTE_RE.search(local_clause):
+                    return
+                key = f"DISJOINT:{rel}:{disp_sym}:L{s0}-{e0}"
+                if key not in seen_sym_err:
+                    seen_sym_err.add(key)
+                    hard_denies.append({
+                        "code": "SYMBOL_RANGE_DISJOINT",
+                        "report_line": ln_idx,
+                        "detail": f"{disp_sym} cited at {rel}:L{s0}-L{e0} is 100% disjoint from AST span(s) {method_spans}",
+                    })
+            return
+
+        # Overlapping multi-line span checks:
+        # 1) INNER_CLASS_SPAN_FOR_METHOD (e.g. SPIRVUtils.ShaderReleaser.invoke cited as L173-L185 instead of L174/175-L184)
+        # 2) SYMBOL_RANGE_BLEEDS_SIBLING (e.g. PipelineManager.createPipeline cited as L38-L51 bleeding into createBasicPipelines L38-L43)
+        s0, e0 = cited_ranges[0]
+        if e0 <= s0:
+            return
+        if PROPOSED_NEW_RE.search(ctx_block) or META_DEFECT_QUOTE_RE.search(local_clause):
+            return
+
+        # Find best-overlapping method definition for this span
+        ov_pairs = [
+            (c, m) for c, m in matching_methods
+            if int(m["start_line"]) <= e0 and int(m["end_line"]) >= s0
+        ]
+        if not ov_pairs:
+            return
+
+        # Check INNER_CLASS_SPAN_FOR_METHOD first (only when class explicitly wraps method strictly)
+        if not CLASS_QUALIFIER_BEFORE_RE.search(before):
+            for owner_cls, m in ov_pairs:
+                if owner_cls is None or owner_cls.get("kind") in ("module", "wgsl_module", "json"):
+                    continue
+                c_s = int(owner_cls["start_line"])
+                c_d = int(owner_cls.get("decl_line", c_s))
+                c_e = int(owner_cls["end_line"])
+                m_s = int(m["start_line"])
+                m_d = int(m.get("decl_line", m_s))
+                m_e = int(m["end_line"])
+                if not (c_s <= m_s <= m_e <= c_e and (c_s < m_s or c_e > m_e)):
+                    continue
+                matches_cls_bounds = (
+                    (s0 in (c_s, c_d) or abs(s0 - c_s) <= 1)
+                    and abs(e0 - c_e) <= 1
+                )
+                wider_than_method = (
+                    (s0 < m_s and e0 > m_e)
+                    or (s0 < m_s - 1)
+                    or (e0 > m_e + 1)
+                )
+                # Ensure cited span is strictly wider than method and NOT exact method span [m_s..m_e] / [m_d..m_e]
+                if matches_cls_bounds and wider_than_method and not (s0 in (m_s, m_d) and e0 == m_e):
+                    key = f"INNER_CLS:{rel}:{disp_sym}:L{s0}-{e0}"
+                    if key not in seen_sym_err:
+                        seen_sym_err.add(key)
+                        hard_denies.append({
+                            "code": "INNER_CLASS_SPAN_FOR_METHOD",
+                            "report_line": ln_idx,
+                            "detail": (
+                                f"{disp_sym} cited with enclosing {owner_cls['kind']} {owner_cls['name']} span "
+                                f"L{s0}-L{e0} ({owner_cls['kind']}=L{c_s}-L{c_e}); actual method span is L{m_s}-L{m_e} (decl L{m_d})"
+                            ),
+                        })
+                    return
+
+        # Check SYMBOL_RANGE_BLEEDS_SIBLING (overlapping distinct sibling method/function not mentioned on line)
+        min_ms = min(int(m["start_line"]) for _c, m in ov_pairs)
+        max_me = max(int(m["end_line"]) for _c, m in ov_pairs)
+        bled_siblings: list[dict[str, Any]] = []
+        if s0 < min_ms - 2:
+            for sib in sibling_pool:
+                if sib["name"] == mth_n:
+                    continue
+                if int(sib["start_line"]) <= min_ms - 1 and int(sib["end_line"]) >= s0:
+                    bled_siblings.append(sib)
+        if e0 > max_me + 1:
+            for sib in sibling_pool:
+                if sib["name"] == mth_n:
+                    continue
+                if int(sib["start_line"]) <= e0 and int(sib["end_line"]) >= max_me + 1:
+                    if sib not in bled_siblings:
+                        bled_siblings.append(sib)
+
+        if bled_siblings:
+            # FP defense: skip if ANY bled sibling's name is also mentioned on the same report line (joint span)
+            unmentioned = [
+                sib for sib in bled_siblings
+                if not re.search(rf"\b{re.escape(sib['name'])}\b", ln)
+            ]
+            if unmentioned:
+                sib0 = unmentioned[0]
+                key = f"BLEED:{rel}:{disp_sym}:L{s0}-{e0}"
+                if key not in seen_sym_err:
+                    seen_sym_err.add(key)
+                    hard_denies.append({
+                        "code": "SYMBOL_RANGE_BLEEDS_SIBLING",
+                        "report_line": ln_idx,
+                        "detail": (
+                            f"{disp_sym} cited L{s0}-L{e0} (actual L{min_ms}-L{max_me}) bleeds into sibling "
+                            f"{sib0['name']}(L{sib0['start_line']}-L{sib0['end_line']}) in {rel}"
+                        ),
+                    })
+                return
+
+        if all(e0 > ael + 5 for _, ael in method_spans):
+            warnings.append({
+                "code": "SPAN_OVERSHOOTS_AST",
+                "report_line": ln_idx,
+                "detail": f"{disp_sym} cited L{s0}-L{e0} extends past AST {method_spans}",
+            })
+
     for ln_idx, ln in enumerate(prose_lines, 1):
-        if not ln or "." not in ln or "`" not in ln or "(" not in ln:
+        if not ln or "`" not in ln or "(" not in ln:
             continue
         in_meta_sec, in_proposed_sec, _ = sec_flags[ln_idx - 1]
         if in_proposed_sec or in_meta_sec:
             continue
-        ctx_block: str | None = None
-        for sm in sym_paren_re.finditer(ln):
-            cls_n, mth_n, paren_body = sm.group(1), sm.group(2), sm.group(3)
-            if mth_n.lower() in _file_exts:
-                continue
-            pb_low = paren_body.lower()
-            if any(tok in pb_low for tok in ("->", "→", "called", "caller", "вызов", "из ")):
-                continue
-
-            ranges = list(range_re.finditer(paren_body))
-            if not ranges:
-                continue
-            raw_before = ln[max(0, sm.start() - 60):sm.start()]
-            for sep_ch in ("|", ";", "."):
-                if sep_ch in raw_before:
-                    raw_before = raw_before.rsplit(sep_ch, 1)[-1]
-            before = raw_before.strip()
-            if CALL_VERB_RE.search(before):
-                continue
-
-            explicit_f = ranges[0].group(1)
-            if explicit_f:
-                rel = gt.resolve_file(explicit_f)
-            else:
-                line_java_files = {os.path.basename(x.replace("\\", "/")) for x in re.findall(r"[A-Za-z0-9_./\\-]+\.java", ln)}
-                if line_java_files == {f"{cls_n}.java"}:
-                    crels = gt.class_to_rels.get(cls_n, [])
-                    rel = crels[0] if len(crels) == 1 else None
-                else:
-                    rel = None
-            if not rel or rel not in gt.java_contracts:
-                continue
-            cd = gt.java_contracts[rel]
-            file_cls_names = {c["name"] for c in cd["classes"]} | {c["qualname"] for c in cd["classes"]}
-            if cls_n not in file_cls_names:
-                continue
-
-            is_field = False
-            method_spans: list[tuple[int, int]] = []
-            matching_cls = []
-            for c in cd["classes"]:
-                if c["name"] == cls_n or c["qualname"] == cls_n or c["qualname"].endswith("." + cls_n):
-                    matching_cls.append(c)
-                    for f in c["fields"]:
-                        if f["name"] == mth_n:
-                            is_field = True
-                    for m in c["methods"]:
-                        if m["name"] == mth_n:
-                            method_spans.append((m["start_line"], m["end_line"]))
-            if is_field:
-                continue
-
-            cited_ranges: list[tuple[int, int]] = []
-            for rm in ranges:
-                rf = rm.group(1)
-                if rf and gt.resolve_file(rf) != rel:
-                    continue
-                s0 = int(rm.group(2))
-                e0 = int(rm.group(3)) if rm.group(3) else s0
-                cited_ranges.append((s0, e0))
-            if not cited_ranges:
-                continue
-
-            if not method_spans:
-                has_multiln = any(e0 > s0 for s0, e0 in cited_ranges)
-                if has_multiln:
-                    s0, e0 = cited_ranges[0]
-                    enclosing_other = []
-                    for c in matching_cls:
-                        for m in c["methods"]:
-                            if m["start_line"] <= e0 and m["end_line"] >= s0:
-                                enclosing_other.append(f"{m['name']}(L{m['start_line']}-L{m['end_line']})")
-                    if enclosing_other:
-                        if ctx_block is None:
-                            ctx_block = "\n".join(prose_lines[max(0, ln_idx - 3):min(len(prose_lines), ln_idx + 2)])
-                        local_clause = ln[max(0, sm.start() - 100):min(len(ln), sm.end() + 100)]
-                        if PROPOSED_NEW_RE.search(ctx_block) or META_DEFECT_QUOTE_RE.search(local_clause):
-                            continue
-                        key = f"NO_SYM:{rel}:{cls_n}.{mth_n}:L{s0}-{e0}"
-                        if key not in seen_sym_err:
-                            seen_sym_err.add(key)
-                            hard_denies.append({
-                                "code": "NONEXISTENT_SYMBOL_AT_RANGE",
-                                "report_line": ln_idx,
-                                "detail": f"{cls_n}.{mth_n} does NOT exist in {rel}; cited L{s0}-L{e0} actually lies inside {', '.join(enclosing_other[:2])}",
-                            })
-                continue
-
-            any_overlap = any(
-                asl <= e0 and ael >= s0
-                for s0, e0 in cited_ranges
-                for asl, ael in method_spans
-            )
-            if not any_overlap:
-                s0, e0 = cited_ranges[0]
-                if all(e1 == s1 for s1, e1 in cited_ranges):
-                    warnings.append({
-                        "code": "SINGLE_LINE_OUTSIDE_DEF",
-                        "report_line": ln_idx,
-                        "detail": f"{cls_n}.{mth_n} cited at {rel}:L{s0} (AST defs: {method_spans}; possible internal call site)",
-                    })
-                else:
-                    if ctx_block is None:
-                        ctx_block = "\n".join(prose_lines[max(0, ln_idx - 3):min(len(prose_lines), ln_idx + 2)])
-                    local_clause = ln[max(0, sm.start() - 100):min(len(ln), sm.end() + 100)]
-                    if PROPOSED_NEW_RE.search(ctx_block) or META_DEFECT_QUOTE_RE.search(local_clause):
-                        continue
-                    key = f"DISJOINT:{rel}:{cls_n}.{mth_n}:L{s0}-{e0}"
-                    if key not in seen_sym_err:
-                        seen_sym_err.add(key)
-                        hard_denies.append({
-                            "code": "SYMBOL_RANGE_DISJOINT",
-                            "report_line": ln_idx,
-                            "detail": f"{cls_n}.{mth_n} cited at {rel}:L{s0}-L{e0} is 100% disjoint from AST span(s) {method_spans}",
-                        })
-            else:
-                s0, e0 = cited_ranges[0]
-                if e0 != s0 and all(e0 > ael + 5 for _, ael in method_spans):
-                    warnings.append({
-                        "code": "SPAN_OVERSHOOTS_AST",
-                        "report_line": ln_idx,
-                        "detail": f"{cls_n}.{mth_n} cited L{s0}-L{e0} extends past AST {method_spans}",
-                    })
+        if "." in ln:
+            for sm in sym_dot_re.finditer(ln):
+                cls_n, mth_n, paren_body = sm.group(1), sm.group(2), sm.group(3)
+                _check_symbol_citation(ln_idx, ln, sm.start(), sm.end(), cls_n, mth_n, paren_body, f"{cls_n}.{mth_n}")
+        if "::" in ln:
+            for sm in sym_scoped_re.finditer(ln):
+                cls_n, mth_n, paren_body = sm.group(1), sm.group(2), sm.group(3)
+                _check_symbol_citation(ln_idx, ln, sm.start(), sm.end(), cls_n, mth_n, paren_body, f"{cls_n}::{mth_n}")
+        for sm in sym_standalone_re.finditer(ln):
+            fn_n = sm.group(1) or sm.group(3)
+            paren_body = sm.group(2) or sm.group(4) or ""
+            if fn_n:
+                _check_symbol_citation(ln_idx, ln, sm.start(), sm.end(), None, fn_n, paren_body, fn_n)
 
     # CHECK 5: Total-only @Shadow numeric count contradiction
     for ln_idx, ln in enumerate(prose_lines, 1):
@@ -925,7 +1340,7 @@ def verify_report(
             rels = gt.class_to_rels.get(cname, [])
             if len(rels) != 1:
                 continue
-            cd = gt.java_contracts.get(rels[0])
+            cd = gt.contracts.get(rels[0])
             if not cd:
                 continue
             sh = (cd.get("ann_counts") or {}).get("Shadow")
@@ -1007,7 +1422,7 @@ def verify_report(
                 tgt_name = None
                 chosen_inf = matched_infos[0]
                 for inf in matched_infos:
-                    cd = gt.java_contracts.get(inf["rel_path"])
+                    cd = gt.contracts.get(inf["rel_path"])
                     if cd:
                         cls_o = next((c for c in cd["classes"] if c["name"] == mname), None)
                         if cls_o and cls_o.get("mixin_target"):
@@ -1055,9 +1470,9 @@ def verify_report(
                             if not _PROSE_PRE_RE.search(pre_ctx):
                                 cited_l = int(m_col.group(1))
                     if cited_l is not None and all(abs(cited_l - vl) > 2 for vl in valid_lines):
-                        if chosen_inf["rel_path"] not in gt.java_contracts:
+                        if chosen_inf["rel_path"] not in gt.contracts:
                             newly_loaded += gt.ensure_contracts_for([chosen_inf["rel_path"]])
-                            cd_live = gt.java_contracts.get(chosen_inf["rel_path"])
+                            cd_live = gt.contracts.get(chosen_inf["rel_path"])
                             if cd_live:
                                 cls_live = next((c for c in cd_live["classes"] if c["name"] == mname), None)
                                 if cls_live:
@@ -1084,9 +1499,10 @@ def verify_report(
             "citations_checked": cite_count,
             "hard_deny_count": len(hard_denies),
             "warning_count": len(warnings),
-            "cited_java_files": len(cited_java_rels),
+            "cited_code_files": len(cited_code_rels),
+            "cited_java_files": sum(1 for r in cited_code_rels if r.endswith(".java")),
             "newly_loaded_contracts": newly_loaded,
-            "contracts_in_memory": len(gt.java_contracts),
+            "contracts_in_memory": len(gt.contracts),
             "total_repo_files": len(gt.all_files),
             "manifest_cache_hit": gt.manifest_cache_hit,
         },
@@ -1099,8 +1515,9 @@ def verify_report_file(
     *,
     db_path: str | Path | None = None,
     lazy: bool = True,
+    cache: ace_contracts.ContractCache | None = None,
 ) -> dict[str, Any]:
-    """Verify a Markdown report file against `repo_root` using lazy cited-files-only SQLite lookup."""
+    """Verify a Markdown report file against `repo_root` using file-level fingerprinted hot caching."""
     t_total0 = time.perf_counter()
     rp = Path(report_path)
     if not rp.is_file():
@@ -1113,9 +1530,35 @@ def verify_report_file(
             "elapsed_ms": 0.0,
             "stats": {},
         }
-    with ace_contracts.ContractCache(repo_root, db_path=db_path) as cache:
+    root_p = Path(repo_root).resolve()
+    can_pin = (cache is None) and (db_path is None) and (not ace_common.is_ephemeral_repo_path(root_p))
+    reg = ace_common.get_hot_repo_registry() if can_pin else None
+
+    own_cache = False
+    if cache is not None:
+        eff_cache = cache
+    elif db_path is not None:
+        eff_cache = ace_contracts.ContractCache(root_p, db_path=db_path)
+        own_cache = True
+    elif reg is not None:
+        eff_cache = reg.get_or_create(root_p, "contract_cache", lambda: ace_contracts.ContractCache(root_p))
+    else:
+        eff_cache = ace_contracts.ContractCache(root_p)
+        own_cache = True
+
+    try:
         t_gt0 = time.perf_counter()
-        gt = RepoGroundTruth(repo_root, cache, lazy=lazy)
+        cur_fp, walked = ace_common.compute_repo_fingerprint(root_p, skip_fn=ace_common.should_skip_dir)
+        gt: RepoGroundTruth | None = None
+        if reg is not None and lazy:
+            snap = reg.get(root_p, "verify_gt_snap")
+            if isinstance(snap, tuple) and len(snap) == 2 and snap[0] == cur_fp and isinstance(snap[1], RepoGroundTruth):
+                gt = snap[1]
+                gt.manifest_cache_hit = True
+        if gt is None:
+            gt = RepoGroundTruth(root_p, eff_cache, lazy=lazy, repo_fp=cur_fp, walked_files=walked)
+            if reg is not None and lazy:
+                reg.set(root_p, "verify_gt_snap", (cur_fp, gt))
         gt_load_ms = (time.perf_counter() - t_gt0) * 1000.0
         txt = rp.read_text(encoding="utf-8", errors="replace")
         res = verify_report(txt, gt, rp.name)
@@ -1123,6 +1566,9 @@ def verify_report_file(
         res["total_in_proc_ms"] = round((time.perf_counter() - t_total0) * 1000.0, 2)
         res["lazy_mode"] = lazy
         return res
+    finally:
+        if own_cache:
+            eff_cache.close()
 
 
 def format_verify_report(res: dict[str, Any]) -> str:
@@ -1137,7 +1583,7 @@ def format_verify_report(res: dict[str, Any]) -> str:
     lines = [
         f"# ACE Verify: {st} (`{res.get('report', '<draft>')}`)",
         f"- citations={stats.get('citations_checked', 0)} | hard_errors={len(hd)} | warnings={len(wr)} | "
-        f"cited_java={stats.get('cited_java_files', 0)} | cache_hit={stats.get('manifest_cache_hit', False)} | {ms} ms",
+        f"cited_files={stats.get('cited_code_files', stats.get('cited_java_files', 0))} | cache_hit={stats.get('manifest_cache_hit', False)} | {ms} ms",
     ]
     if hd:
         lines.append("## HARD ERRORS")
@@ -1155,11 +1601,11 @@ def format_verify_report(res: dict[str, Any]) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="ACE v8.0 Zero-FP Report/Citation/Mixin Verifier CLI")
+    ap = argparse.ArgumentParser(description="AntiLimity v0.1.1 (ACE) Zero-FP Polyglot Report/Citation/Mixin Verifier CLI")
     ap.add_argument("--source", type=Path, required=True, help="Target repository root")
     ap.add_argument("--verify", type=Path, required=True, help="Markdown report file to verify")
     ap.add_argument("--db", type=Path, default=None, help="Optional isolated SQLite contracts cache DB path")
-    ap.add_argument("--eager", action="store_true", help="Disable lazy mode (load all Java contracts)")
+    ap.add_argument("--eager", action="store_true", help="Disable lazy mode (load all code contracts)")
     ap.add_argument("--fail-on-deny", action="store_true", help="Exit with code 2 if hard errors are found")
     ap.add_argument("--json", action="store_true", help="Emit JSON output instead of Markdown")
     ns = ap.parse_args(argv)

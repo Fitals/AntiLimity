@@ -2,12 +2,14 @@
     [string]$TargetHome = "",
     [Alias("Silent")]
     [switch]$NonInteractive,
-    [switch]$NoRestart
+    [switch]$NoRestart,
+    [switch]$KeepMemory
 )
 
 $ErrorActionPreference = "Stop"
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $OutputEncoding = [System.Text.Encoding]::UTF8
+$AntiLimityVersion = "0.1.1"
 $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 
 if ([string]::IsNullOrWhiteSpace($TargetHome)) {
@@ -45,12 +47,25 @@ function Copy-TreeMerge([string]$src, [string]$dst) {
     }
 }
 
+function Remove-FileBestEffort([string]$targetFile) {
+    if (-not (Test-Path -LiteralPath $targetFile -PathType Leaf)) { return }
+    try {
+        Remove-Item -LiteralPath $targetFile -Force -ErrorAction Stop
+    } catch {
+        $oldBak = "$targetFile.old." + [guid]::NewGuid().ToString("N").Substring(0, 8)
+        try {
+            Move-Item -LiteralPath $targetFile -Destination $oldBak -Force -ErrorAction Stop
+            Remove-Item -LiteralPath $oldBak -Force -ErrorAction SilentlyContinue
+        } catch {}
+    }
+}
+
 Write-Host "====================================================================" -ForegroundColor Yellow
-Write-Host "   AntiLimity v0.1.0 — Uninstaller                                  " -ForegroundColor Yellow
+Write-Host "   AntiLimity v$AntiLimityVersion — Uninstaller                                  " -ForegroundColor Yellow
 Write-Host "====================================================================" -ForegroundColor Yellow
 
 $BackupDir = ""
-foreach ($ptrName in @("_antilimity_last_backup.txt", "_ace_v8_last_backup.txt", "_ace_v7_last_backup.txt", "_quotaguard_last_backup.txt")) {
+foreach ($ptrName in @("_antilimity_last_backup.txt", "_quotaguard_last_backup.txt")) {
     $ptr = Join-Path $GeminiDir $ptrName
     if (Test-Path -LiteralPath $ptr -PathType Leaf) {
         $cand = ([System.IO.File]::ReadAllText($ptr, [System.Text.Encoding]::UTF8)).Trim()
@@ -114,9 +129,31 @@ $installedScripts = @(
 )
 foreach ($sf in $installedScripts) {
     $p = Join-Path $ScriptsDir $sf
-    if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force }
+    Remove-FileBestEffort $p
 }
-foreach ($sub in @("src", "ace_cache", ".venv_ace", "vendor_py312", "__pycache__")) {
+if (Test-Path -LiteralPath $ScriptsDir -PathType Container) {
+    foreach ($pat in @("quota_guard_fast.exe.old*", "quota_guard_fast.exe.new*", "quota_guard_fast.compile.*.exe", "vendor_py312.old*", "vendor_py312.new*")) {
+        foreach ($stale in @(Get-ChildItem -LiteralPath $ScriptsDir -Filter $pat -Force -ErrorAction SilentlyContinue)) {
+            Remove-Item -LiteralPath $stale.FullName -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+$aceCacheDir = Join-Path $ScriptsDir "ace_cache"
+if ($KeepMemory) {
+    if (Test-Path -LiteralPath $aceCacheDir -PathType Container) {
+        foreach ($entry in @(Get-ChildItem -LiteralPath $aceCacheDir -Force -ErrorAction SilentlyContinue)) {
+            if ($entry.Name -notin @("ace_state.db", "ace_state.db-wal", "ace_state.db-shm")) {
+                Remove-Item -LiteralPath $entry.FullName -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
+        Write-Host "[OK] Preserved ace_cache\ace_state.db (-KeepMemory)" -ForegroundColor Green
+    }
+} else {
+    if (Test-Path -LiteralPath $aceCacheDir) {
+        Remove-Item -LiteralPath $aceCacheDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+foreach ($sub in @("src", ".venv_ace", "vendor_py312", "__pycache__")) {
     $sp = Join-Path $ScriptsDir $sub
     if (Test-Path -LiteralPath $sp) { Remove-Item -LiteralPath $sp -Recurse -Force -ErrorAction SilentlyContinue }
 }
@@ -136,7 +173,7 @@ $dstAgents = Join-Path $ConfigDir "AGENTS.md"
 if (Test-Path -LiteralPath $dstAgents) { Remove-Item -LiteralPath $dstAgents -Force }
 
 # Restore backup using Copy-TreeMerge (zero directory nesting bug)
-$restoredNote = "AntiLimity v0.1.0 files have been removed."
+$restoredNote = "AntiLimity v$AntiLimityVersion files have been removed."
 if ($BackupDir) {
     Write-Host "[OK] Restoring configuration from backup: $BackupDir" -ForegroundColor Green
     $bakItems = @(Get-ChildItem -LiteralPath $BackupDir -Force)
@@ -175,5 +212,5 @@ if (-not $NoRestart -and -not $NonInteractive) {
     }
 }
 
-Show-Popup "AntiLimity v0.1.0 — Uninstalled" "AntiLimity v0.1.0 has been removed.`n`n$restoredNote`n`nRestart Antigravity if it is currently running." "Information"
+Show-Popup "AntiLimity v$AntiLimityVersion — Uninstalled" "AntiLimity v$AntiLimityVersion has been removed.`n`n$restoredNote`n`nRestart Antigravity if it is currently running." "Information"
 exit 0

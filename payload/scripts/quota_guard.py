@@ -1,50 +1,31 @@
 #!/usr/bin/env python3
 """
-Antigravity QuotaGuard v4.0 — Full-Power Zero-Waste Lifecycle Hook Engine
+AntiLimity v0.1.1 (QuotaGuard) — Full-Power Zero-Waste Lifecycle Hook Engine
 
 Uses 100% official public Antigravity hooks (`PreInvocation`, `PreToolUse`,
-`PostInvocation`), a Native C++20 x64 fast-path dispatcher (`quota_guard_fast.exe`,
-~14 ms p50 via Windows built-in `winsqlite3.dll`), and atomic SQLite WAL state
-(`%TEMP%\\agy_quota_guard\\state.db`) to maximize weekly quota longevity at
-100%+ FULL POWER (zero 200k root cage, zero silent architect/critic downgrades):
+`PostInvocation`, `PostToolUse`), a Native C++20 x64 fast-path dispatcher
+(`quota_guard_fast.exe`, ~8-13 ms p50 via Windows built-in `winsqlite3.dll`),
+and self-healing SQLite WAL state (`%TEMP%\\agy_quota_guard\\state.db`) to
+maximize weekly quota longevity at 100% FULL MODEL INTELLIGENCE:
 
-  1. Pillar 1 — PostInvocation Zero-Waste Auto-Park (`terminationBehavior: "terminate"`):
-     - Trigger P1 (Child Final `send_message` Auto-Park): skips the wasted unread
-       closing-echo turn after a non-swarm child subagent delivers its final report
-       to its parent (`parent_cid` parsed from transcript line 0 — `internal_only`-safe!).
-     - Trigger P2 (Tightened Async Background `run_command` Auto-Park): queries
-       authoritative `conversations/<cid>.db` `steps` (`status=2 RUNNING`) to skip
-       wasted empty `"Waiting for task-X"` turns while preserving live background
-       tasks & reactive wakeup (`IsDaemon!=true`, `WaitMsBeforeAsync>=5000`, server/
-       watcher denylist, pure `run_command` + passive-only turns, fire-once per step).
-  2. Pillar 2 — Hybrid Native C++20 Fast-Path (`quota_guard_fast.exe`) + `python -S -B`:
-     - Cuts `PreInvocation` & `PostInvocation` p50 latency from ~95-103 ms -> ~14 ms
-       (~7x faster) and lazy-imports `quota_media_sheets` / `datetime` only on demand.
-  3. Pillar 3 — Crash-Proof `ffmpeg` HD Contact-Sheet Engine (`quota_media_sheets.py`):
-     - On >8 MB raw video or >=6 same-folder image bursts, auto-generates a cached
-       timestamped HD JPEG contact sheet (~160-200 KB) using explicit Windows font
-       (`consola.ttf` + plain-tile fallback, -ss fast seek for long videos, scale+pad
-       for mixed-res PNGs). Attempt #2 ALWAYS allows raw `.mp4` / individual PNGs.
-  4. Pillar 4 — Zero-Downgrade Subagent/Swarm Routing + Post-Compaction Brake Fix:
-     - Preserves explicit `Model`, `image-generator`, `EXPLICIT_FULL_MODEL_RE`, all
-       `HIGH_JUDGMENT_KEEP_RE` architects/critics/auditors/reversers/VETO councils,
-       and active writers on full `Gemini 4 Neon XHigh`; routes mechanical workers
-       and built-in `research`/`browser` to `flash`.
-     - Safe `swarm(action="add")`: uses `PreToolUse.overwrite` ONLY when a verified
-       `swarm_fast_model` is configured; otherwise safe warn-once advisory.
-     - Syncs `CHECKPOINT` BEFORE Section 0 (`subagent_hard_brake`) so compacted
-       subagents immediately disarm the 440k brake and are never stuck post-compaction.
-  5. Pillar 5 — Post-`CHECKPOINT` Hidden Working-Set Index + Surgical Text/Dump Guards:
-     - On fresh `CHECKPOINT`, injects ONE hidden `ephemeralMessage` (plain string,
-       `internal_only=0`, `render_info.hidden=true`, <250 tokens) listing top edited/
-       inspected files & ranges (>=3 files) to prevent post-compaction re-read spirals.
-     - Range-aware unmodified text re-read guard (`[1, 800]` for unranged, tracks
-       `ByteOffset`, invalidates on `mtime_ns:size` change, warn-once >=85% overlap)
-       + giant unranged text/log guard (>450 lines & >28 KB) + unbounded `cat`/
-       `Get-Content` dump guard (>25 KB) — Attempt #2 ALWAYS allowed (0% capability loss).
-     - Calibrated 50-min (`3000s`, `>=150k`) Neon/Opus child cold-cache guard +
-       diagnostic-only root cold-wakeup & `cr==0` streak telemetry (0 bytes injected
-       into root chat up to 512k!).
+  1. PostInvocation Zero-Waste Auto-Park (`terminationBehavior: "terminate"`):
+     - Child final `send_message` auto-park (skips unread closing-echo turn).
+     - Async background `run_command` auto-park (verified against live DB steps).
+  2. Hybrid Native C++20 Fast-Path (`quota_guard_fast.exe`) + `python -S -B`:
+     - Native fast-pass across 13 high-frequency tools including paginated
+       `read_file`, `write_file`, `run_command`, `search_web`, `manage_task`,
+       and child->parent `send_message`, plus in-process C++20 `.json` syntax
+       diagnostics (0 Python spawns) and 16-way contention immunity.
+  3. Crash-Proof `ffmpeg` HD Contact-Sheet Engine (`quota_media_sheets.py`):
+     - Auto-generates cached timestamped HD JPEG contact sheets for large raw
+       videos (>8 MB) and same-folder image bursts (>=6 images).
+  4. Zero-Downgrade Subagent/Swarm Routing & Post-Compaction Reset:
+     - Preserves high-judgment roles and active writers on full model; routes
+       strictly mechanical read-only tasks to `flash`.
+  5. Adaptive Predictive Pre-Cliff Telemetry, Branch Path-Jail & Async Diags:
+     - Calibrated EWMA pre-cliff telemetry with tool-bloat attribution,
+       `exploratory_streak` advisory, strict positive `patch_verify` allowlists,
+       and offline 14-language Tree-sitter async post-edit diagnostics.
 
 Strictly fail-open, pure binary UTF-8 stdin & ASCII JSON stdout, zero secret access.
 """
@@ -228,7 +209,8 @@ JAIL_BLOCKED_TEMP_SCRIPT_EXTS = {
     ".py", ".pyw", ".ps1", ".psm1", ".bat", ".cmd", ".sh", ".js", ".mjs", ".cjs", ".vbs", ".wsf", ".exe", ".dll",
 }
 
-ACE_CACHE_DIR = Path(__file__).resolve().parent / "ace_cache"
+_ENV_ACE_CACHE = os.environ.get("ACE_CACHE_DIR", "").strip()
+ACE_CACHE_DIR = Path(_ENV_ACE_CACHE) if _ENV_ACE_CACHE else (Path(__file__).resolve().parent / "ace_cache")
 ACE_STATE_DB = ACE_CACHE_DIR / "ace_state.db"
 ACE_PIDS_DIR = ACE_CACHE_DIR / "pids"
 ACE_PID_FILE = ACE_CACHE_DIR / "ace_mcp.pid"
@@ -248,12 +230,13 @@ READ_BATCH_CODE_EXTS = {
 
 PASSIVE_UI_TOOLS = {"update_focus", "update_steps"}
 
+# Functional model-routing override tokens (intentionally allowlisted)
 EXPLICIT_FULL_MODEL_RE = re.compile(
     r"(?i)\b(xhigh|full\s+model|keep\s+inherit|no\s+flash|use\s+neon|полную\s+модель|полной\s+модели)\b"
 )
 
-# High-judgment cognitive / architecture / adversarial / VETO / audit / RE / specialist roles that MUST stay on Neon XHigh
-HIGH_JUDGMENT_KEEP_RE_V6 = re.compile(
+# High-judgment cognitive / architecture / adversarial / VETO / audit / RE / specialist roles that MUST stay on full model
+HIGH_JUDGMENT_KEEP_RE_MAIN = re.compile(
     r"(?i)(?:^|[^a-zа-яё0-9])("
     r"architect\w*|scientist\w*|critic\w*|skeptic\w*|red[-_ ]?team\w*|arbiter\w*|"
     r"supreme|council|veto(?=$|[^a-zа-яё0-9])|adversarial|art[-_ ]?director|security|vuln\w*|reverse[-_ ]?engineer\w*|"
@@ -276,7 +259,7 @@ HIGH_JUDGMENT_KEEP_RE_V6 = re.compile(
     r"рефактор\w*|песочниц\w*|слаб\w*\s+мест\w*|оптимиз\w*|производительн\w*"
     r")"
 )
-HIGH_JUDGMENT_KEEP_RE = HIGH_JUDGMENT_KEEP_RE_V6
+HIGH_JUDGMENT_KEEP_RE = HIGH_JUDGMENT_KEEP_RE_MAIN
 
 WRITER_ROLE_RE = re.compile(
     r"(?i)\b(developer|engineer|coder|implementer|builder|author|writer|refactor\w*|"
@@ -417,6 +400,10 @@ def load_config() -> dict[str, Any]:
         "write_file_edit_guard_enabled": True,
         "ps_and_rewrite_enabled": True,
         "cross_agent_read_advisory_enabled": False,
+        "exploratory_streak_advisory_turns": 12,
+        "exploratory_streak_min_tokens": 120000,
+        "tool_bloat_warn_bytes": 65536,
+        "state_db_retention_days": 30,
         "test_overrides": {},
     }
     try:
@@ -442,7 +429,7 @@ def log_event(event: dict[str, Any]) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Atomic Cross-Process SQLite WAL State Store (v4.0 Schema)
+# Atomic Cross-Process SQLite WAL State Store (Schema v9, Self-Healing)
 # ---------------------------------------------------------------------------
 
 SCHEMA_SQL = """
@@ -480,6 +467,10 @@ CREATE TABLE IF NOT EXISTS conv_state (
     delta_3 REAL NOT NULL DEFAULT 0.0,
     cliff_alert_level INTEGER NOT NULL DEFAULT 0,
     cliff_alert_cp INTEGER NOT NULL DEFAULT -2,
+    bpt_ema REAL NOT NULL DEFAULT 3.1,
+    prev_pending_bytes INTEGER NOT NULL DEFAULT 0,
+    exploratory_streak INTEGER NOT NULL DEFAULT 0,
+    jail_line0_checked INTEGER NOT NULL DEFAULT 0,
     updated_at INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS defined_subagents (
@@ -550,12 +541,259 @@ CREATE TABLE IF NOT EXISTS pending_edit_diags (
     mutated_at_ns INTEGER NOT NULL,
     status TEXT NOT NULL DEFAULT 'pending',
     diag_text TEXT NOT NULL DEFAULT '',
+    updated_at INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (cid, norm_path)
 );
 """
 
 
 _DB_SCHEMA_READY_PATH: str = ""
+_SCHEMA_TARGET_VERSION = 9
+
+
+def _is_sqlite_corrupt_exc(exc: BaseException) -> bool:
+    if not isinstance(exc, sqlite3.DatabaseError):
+        return False
+    msg = str(exc).lower()
+    if "no such column" in msg or "no such table" in msg:
+        return False
+    return any(
+        needle in msg
+        for needle in ("malformed", "not a database", "file is encrypted", "corrupt", "disk i/o error")
+    )
+
+
+def _is_wal_header_corrupt(db_path: Path) -> bool:
+    wal = Path(str(db_path) + "-wal")
+    try:
+        if not wal.is_file():
+            return False
+        sz = wal.stat().st_size
+        if sz == 0:
+            return False
+        if sz < 32:
+            return True
+        with open(wal, "rb") as fh:
+            hdr = fh.read(32)
+        if len(hdr) < 32:
+            return True
+        if hdr[0:3] != b"\x37\x7f\x06" or hdr[3] not in (0x82, 0x83):
+            return True
+        if int.from_bytes(hdr[4:8], "big") != 3007000:
+            return True
+        byteorder = "big" if hdr[3] == 0x83 else "little"
+        s0 = 0
+        s1 = 0
+        for off in (0, 8, 16):
+            s0 = (s0 + int.from_bytes(hdr[off : off + 4], byteorder) + s1) & 0xFFFFFFFF
+            s1 = (s1 + int.from_bytes(hdr[off + 4 : off + 8], byteorder) + s0) & 0xFFFFFFFF
+        exp0 = int.from_bytes(hdr[24:28], "big")
+        exp1 = int.from_bytes(hdr[28:32], "big")
+        return s0 != exp0 or s1 != exp1
+    except OSError:
+        return False
+
+
+def _quarantine_corrupt_state_db(db_path: Path) -> bool:
+    """SEC-5: Atomically quarantine state.db + -wal + -shm triplet (max 3 .corrupt.* kept) & rebuild clean WAL v9."""
+    global _DB_SCHEMA_READY_PATH
+    tag = f"{int(time.time())}_{os.getpid()}"
+    wal_p = Path(str(db_path) + "-wal")
+    shm_p = Path(str(db_path) + "-shm")
+
+    def _move_retry(src: Path, dst: Path) -> bool:
+        for _ in range(6):
+            try:
+                if not src.exists():
+                    return True
+                os.replace(src, dst)
+                return True
+            except PermissionError:
+                time.sleep(0.01)
+            except OSError:
+                return False
+        return False
+
+    if db_path.exists() and not _move_retry(db_path, Path(f"{db_path}.corrupt.{tag}")):
+        return False
+    if wal_p.exists():
+        if not _move_retry(wal_p, Path(f"{wal_p}.corrupt.{tag}")):
+            try:
+                wal_p.unlink(missing_ok=True)
+            except OSError:
+                pass
+    if shm_p.exists():
+        for _ in range(6):
+            try:
+                shm_p.unlink(missing_ok=True)
+                break
+            except PermissionError:
+                time.sleep(0.01)
+            except OSError:
+                break
+
+    for pat in (f"{db_path.name}.corrupt.*", f"{db_path.name}-wal.corrupt.*"):
+        try:
+            corrupts = sorted(db_path.parent.glob(pat), key=lambda p: p.stat().st_mtime, reverse=True)
+            for old in corrupts[3:]:
+                try:
+                    old.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        except OSError:
+            pass
+
+    _DB_SCHEMA_READY_PATH = ""
+    return True
+
+
+def _ensure_state_db_schema_v9(con: sqlite3.Connection) -> None:
+    con.execute("PRAGMA journal_mode=WAL")
+    con.execute("PRAGMA synchronous=NORMAL")
+    con.execute("BEGIN IMMEDIATE")
+    try:
+        uv = int(con.execute("PRAGMA user_version").fetchone()[0])
+        if uv >= _SCHEMA_TARGET_VERSION:
+            if con.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='pending_edit_diags'"
+            ).fetchone() is not None:
+                con.execute("COMMIT")
+                return
+        if con.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='parked_steps'"
+        ).fetchone() is None:
+            for stmt in SCHEMA_SQL.split(";"):
+                s = stmt.strip()
+                if s:
+                    con.execute(s)
+        con.execute(
+            "CREATE TABLE IF NOT EXISTS pending_edit_diags ("
+            "  cid TEXT NOT NULL,"
+            "  norm_path TEXT NOT NULL,"
+            "  mutated_at_ns INTEGER NOT NULL,"
+            "  status TEXT NOT NULL DEFAULT 'pending',"
+            "  diag_text TEXT NOT NULL DEFAULT '',"
+            "  updated_at INTEGER NOT NULL DEFAULT 0,"
+            "  PRIMARY KEY (cid, norm_path)"
+            ")"
+        )
+        ped_cols = {r[1] for r in con.execute("PRAGMA table_info(pending_edit_diags)").fetchall()}
+        if "updated_at" not in ped_cols:
+            con.execute("ALTER TABLE pending_edit_diags ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0")
+        cs_cols = {r[1] for r in con.execute("PRAGMA table_info(conv_state)").fetchall()}
+        schema_alters = [
+            ("purgatory_streak", "INTEGER NOT NULL DEFAULT 0"),
+            ("purgatory_last_gen", "INTEGER NOT NULL DEFAULT -1"),
+            ("purgatory_warned_cp", "INTEGER NOT NULL DEFAULT -2"),
+            ("is_workflow_child", "INTEGER NOT NULL DEFAULT -1"),
+            ("advisory_160k_warned", "INTEGER NOT NULL DEFAULT 0"),
+            ("has_branch_jail", "INTEGER NOT NULL DEFAULT 0"),
+            ("branch_jail_root", "TEXT NOT NULL DEFAULT ''"),
+            ("branch_jail_id", "TEXT NOT NULL DEFAULT ''"),
+            ("branch_repo_root", "TEXT NOT NULL DEFAULT ''"),
+            ("branch_isolation_kind", "TEXT NOT NULL DEFAULT ''"),
+            ("full_code_reads_epoch", "INTEGER NOT NULL DEFAULT 0"),
+            ("full_code_reads_bytes", "INTEGER NOT NULL DEFAULT 0"),
+            ("full_code_reads_cp", "INTEGER NOT NULL DEFAULT -1"),
+            ("read_batch_pending", "INTEGER NOT NULL DEFAULT 0"),
+            ("read_batch_warned_cp", "INTEGER NOT NULL DEFAULT -2"),
+            ("precliff_175k_warned_cp", "INTEGER NOT NULL DEFAULT -2"),
+            ("caller_is_ro", "INTEGER NOT NULL DEFAULT -1"),
+            ("last_pr_step", "INTEGER NOT NULL DEFAULT -1"),
+            ("last_pt", "INTEGER NOT NULL DEFAULT 0"),
+            ("delta_1", "REAL NOT NULL DEFAULT 0.0"),
+            ("delta_2", "REAL NOT NULL DEFAULT 0.0"),
+            ("delta_3", "REAL NOT NULL DEFAULT 0.0"),
+            ("cliff_alert_level", "INTEGER NOT NULL DEFAULT 0"),
+            ("cliff_alert_cp", "INTEGER NOT NULL DEFAULT -2"),
+            ("bpt_ema", "REAL NOT NULL DEFAULT 3.1"),
+            ("prev_pending_bytes", "INTEGER NOT NULL DEFAULT 0"),
+            ("exploratory_streak", "INTEGER NOT NULL DEFAULT 0"),
+            ("jail_line0_checked", "INTEGER NOT NULL DEFAULT 0"),
+        ]
+        for col_name, col_def in schema_alters:
+            if col_name not in cs_cols:
+                con.execute(f"ALTER TABLE conv_state ADD COLUMN {col_name} {col_def}")
+        if uv < 5:
+            con.execute(
+                "UPDATE conv_state SET purgatory_warned_cp = -2 "
+                "WHERE purgatory_warned_cp = -1 AND purgatory_streak = 0"
+            )
+        if uv < _SCHEMA_TARGET_VERSION:
+            con.execute(f"PRAGMA user_version = {_SCHEMA_TARGET_VERSION}")
+        con.execute("COMMIT")
+    except Exception:
+        if con.in_transaction:
+            try:
+                con.execute("ROLLBACK")
+            except Exception:
+                pass
+        raise
+
+
+def run_state_db_maintenance(db_path: Path | None = None, retention_days: int = 30) -> dict[str, int]:
+    """Prune stale >retention_days rows & orphaned pending_edit_diags >30s, then TRUNCATE WAL."""
+    target = db_path or STATE_DB
+    stats = {"deleted_rows": 0, "stale_diags": 0, "wal_truncated": 0}
+    if not target.is_file():
+        return stats
+    cutoff_sec = int(time.time()) - max(1, int(retention_days)) * 86400
+    stale_ns = time.time_ns() - 30_000_000_000
+    con = sqlite3.connect(str(target), timeout=3.0, isolation_level=None)
+    try:
+        con.execute("PRAGMA busy_timeout=3000")
+        con.execute("PRAGMA synchronous=NORMAL")
+        con.execute("BEGIN IMMEDIATE")
+        tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        total_del = 0
+        if "pending_edit_diags" in tables:
+            cur = con.execute(
+                "DELETE FROM pending_edit_diags WHERE status = 'pending' AND mutated_at_ns < ?",
+                (stale_ns,),
+            )
+            stats["stale_diags"] = max(0, cur.rowcount)
+        for tbl, col in (
+            ("tool_history", "ts"),
+            ("task_polls", "ts"),
+            ("warned_once", "ts"),
+            ("parked_steps", "ts"),
+            ("text_reads", "updated_at"),
+            ("media_reads", "updated_at"),
+            ("folder_media", "updated_at"),
+            ("defined_subagents", "updated_at"),
+            ("conv_state", "updated_at"),
+        ):
+            if tbl in tables:
+                cur = con.execute(f"DELETE FROM {tbl} WHERE {col} > 0 AND {col} < ?", (cutoff_sec,))
+                total_del += max(0, cur.rowcount)
+        con.execute("COMMIT")
+        stats["deleted_rows"] = total_del
+        try:
+            con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            stats["wal_truncated"] = 1
+        except sqlite3.DatabaseError:
+            pass
+    except Exception:
+        if con.in_transaction:
+            try:
+                con.execute("ROLLBACK")
+            except Exception:
+                pass
+    finally:
+        con.close()
+    return stats
+
+
+def _maybe_daily_state_gc(db_path: Path, retention_days: int = 30) -> None:
+    try:
+        stamp = db_path.parent / ".last_gc_ts"
+        now = time.time()
+        if stamp.is_file() and (now - stamp.stat().st_mtime) < 86400.0:
+            return
+        stamp.write_text(str(int(now)), encoding="utf-8")
+        run_state_db_maintenance(db_path, retention_days=retention_days)
+    except Exception:
+        pass
 
 
 @contextmanager
@@ -563,84 +801,57 @@ def db_tx(write: bool = True) -> Iterator[sqlite3.Connection]:
     global _DB_SCHEMA_READY_PATH
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     db_str = str(STATE_DB)
-    need_init = (_DB_SCHEMA_READY_PATH != db_str) or (not STATE_DB.exists())
-    con = sqlite3.connect(db_str, timeout=3.0, isolation_level=None)
+
+    if _is_wal_header_corrupt(STATE_DB):
+        _quarantine_corrupt_state_db(STATE_DB)
+
+    con: sqlite3.Connection | None = None
+    for attempt in range(2):
+        need_init = (_DB_SCHEMA_READY_PATH != db_str) or (not STATE_DB.exists())
+        try:
+            con = sqlite3.connect(db_str, timeout=3.0, isolation_level=None)
+            con.execute("PRAGMA busy_timeout=3000")
+            con.execute("PRAGMA synchronous=NORMAL")
+            if need_init:
+                _ensure_state_db_schema_v9(con)
+                _DB_SCHEMA_READY_PATH = db_str
+                _maybe_daily_state_gc(STATE_DB, retention_days=30)
+            if write:
+                con.execute("BEGIN IMMEDIATE")
+            break
+        except Exception as exc:
+            if con is not None:
+                try:
+                    con.close()
+                except Exception:
+                    pass
+                con = None
+            if attempt == 0 and _is_sqlite_corrupt_exc(exc) and _quarantine_corrupt_state_db(STATE_DB):
+                continue
+            raise
+
+    assert con is not None
     try:
-        con.execute("PRAGMA busy_timeout=3000")
-        con.execute("PRAGMA synchronous=NORMAL")
-        if need_init:
-            con.execute("PRAGMA journal_mode=WAL")
-            # Check newest v4.0 table so existing v3.0 DBs migrate seamlessly on first run
-            if con.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='parked_steps'"
-            ).fetchone() is None:
-                con.executescript(SCHEMA_SQL)
-            con.execute(
-                "CREATE TABLE IF NOT EXISTS pending_edit_diags ("
-                "  cid TEXT NOT NULL,"
-                "  norm_path TEXT NOT NULL,"
-                "  mutated_at_ns INTEGER NOT NULL,"
-                "  status TEXT NOT NULL DEFAULT 'pending',"
-                "  diag_text TEXT NOT NULL DEFAULT '',"
-                "  PRIMARY KEY (cid, norm_path)"
-                ")"
-            )
-            # Idempotent v5.0 / v6.0 / v7.0 / v8.0 migration
-            cs_cols = {r[1] for r in con.execute("PRAGMA table_info(conv_state)").fetchall()}
-            v58_alters = [
-                ("purgatory_streak", "INTEGER NOT NULL DEFAULT 0"),
-                ("purgatory_last_gen", "INTEGER NOT NULL DEFAULT -1"),
-                ("purgatory_warned_cp", "INTEGER NOT NULL DEFAULT -2"),
-                ("is_workflow_child", "INTEGER NOT NULL DEFAULT -1"),
-                ("advisory_160k_warned", "INTEGER NOT NULL DEFAULT 0"),
-                ("has_branch_jail", "INTEGER NOT NULL DEFAULT 0"),
-                ("branch_jail_root", "TEXT NOT NULL DEFAULT ''"),
-                ("branch_jail_id", "TEXT NOT NULL DEFAULT ''"),
-                ("branch_repo_root", "TEXT NOT NULL DEFAULT ''"),
-                ("branch_isolation_kind", "TEXT NOT NULL DEFAULT ''"),
-                ("full_code_reads_epoch", "INTEGER NOT NULL DEFAULT 0"),
-                ("full_code_reads_bytes", "INTEGER NOT NULL DEFAULT 0"),
-                ("full_code_reads_cp", "INTEGER NOT NULL DEFAULT -1"),
-                ("read_batch_pending", "INTEGER NOT NULL DEFAULT 0"),
-                ("read_batch_warned_cp", "INTEGER NOT NULL DEFAULT -2"),
-                ("precliff_175k_warned_cp", "INTEGER NOT NULL DEFAULT -2"),
-                ("caller_is_ro", "INTEGER NOT NULL DEFAULT -1"),
-                ("last_pr_step", "INTEGER NOT NULL DEFAULT -1"),
-                ("last_pt", "INTEGER NOT NULL DEFAULT 0"),
-                ("delta_1", "REAL NOT NULL DEFAULT 0.0"),
-                ("delta_2", "REAL NOT NULL DEFAULT 0.0"),
-                ("delta_3", "REAL NOT NULL DEFAULT 0.0"),
-                ("cliff_alert_level", "INTEGER NOT NULL DEFAULT 0"),
-                ("cliff_alert_cp", "INTEGER NOT NULL DEFAULT -2"),
-            ]
-            for col_name, col_def in v58_alters:
-                if col_name not in cs_cols:
-                    con.execute(f"ALTER TABLE conv_state ADD COLUMN {col_name} {col_def}")
-            uv = int(con.execute("PRAGMA user_version").fetchone()[0])
-            if uv < 5:
-                con.execute("UPDATE conv_state SET purgatory_warned_cp = -2 WHERE purgatory_warned_cp = -1 AND purgatory_streak = 0")
-                con.execute("PRAGMA user_version = 5")
-            if uv < 6:
-                con.execute("PRAGMA user_version = 6")
-            if uv < 7:
-                con.execute("PRAGMA user_version = 7")
-            if uv < 8:
-                con.execute("PRAGMA user_version = 8")
-            _DB_SCHEMA_READY_PATH = db_str
-        if write:
-            con.execute("BEGIN IMMEDIATE")
         yield con
         if write and con.in_transaction:
             con.execute("COMMIT")
-    except Exception:
+    except Exception as exc:
         if write and con.in_transaction:
             try:
                 con.execute("ROLLBACK")
             except Exception:
                 pass
+        if _is_sqlite_corrupt_exc(exc):
+            try:
+                con.close()
+            except Exception:
+                pass
+            con = None
+            _quarantine_corrupt_state_db(STATE_DB)
         raise
     finally:
-        con.close()
+        if con is not None:
+            con.close()
 
 
 def _ensure_conv_row(con: sqlite3.Connection, cid: str) -> dict[str, Any]:
@@ -653,7 +864,8 @@ def _ensure_conv_row(con: sqlite3.Connection, cid: str) -> dict[str, Any]:
         "full_code_reads_epoch, full_code_reads_bytes, full_code_reads_cp, "
         "read_batch_pending, read_batch_warned_cp, precliff_175k_warned_cp, "
         "caller_is_ro, last_pr_step, last_pt, delta_1, delta_2, delta_3, "
-        "cliff_alert_level, cliff_alert_cp "
+        "cliff_alert_level, cliff_alert_cp, bpt_ema, prev_pending_bytes, "
+        "exploratory_streak, jail_line0_checked "
         "FROM conv_state WHERE cid = ?",
         (cid,),
     ).fetchone()
@@ -661,8 +873,9 @@ def _ensure_conv_row(con: sqlite3.Connection, cid: str) -> dict[str, Any]:
         now = int(time.time())
         con.execute(
             "INSERT OR IGNORE INTO conv_state(cid, purgatory_warned_cp, read_batch_warned_cp, "
-            "precliff_175k_warned_cp, caller_is_ro, cliff_alert_cp, updated_at) "
-            "VALUES(?, -2, -2, -2, -1, -2, ?)",
+            "precliff_175k_warned_cp, caller_is_ro, cliff_alert_cp, bpt_ema, prev_pending_bytes, "
+            "exploratory_streak, jail_line0_checked, updated_at) "
+            "VALUES(?, -2, -2, -2, -1, -2, 3.1, 0, 0, 0, ?)",
             (cid, now),
         )
         return {
@@ -698,6 +911,10 @@ def _ensure_conv_row(con: sqlite3.Connection, cid: str) -> dict[str, Any]:
             "delta_3": 0.0,
             "cliff_alert_level": 0,
             "cliff_alert_cp": -2,
+            "bpt_ema": 3.1,
+            "prev_pending_bytes": 0,
+            "exploratory_streak": 0,
+            "jail_line0_checked": 0,
         }
     return {
         "seen_checkpoint_step": int(row[0]),
@@ -732,6 +949,10 @@ def _ensure_conv_row(con: sqlite3.Connection, cid: str) -> dict[str, Any]:
         "delta_3": float(row[29]),
         "cliff_alert_level": int(row[30]),
         "cliff_alert_cp": int(row[31]),
+        "bpt_ema": float(row[32]) if row[32] is not None else 3.1,
+        "prev_pending_bytes": int(row[33]) if row[33] is not None else 0,
+        "exploratory_streak": int(row[34]) if row[34] is not None else 0,
+        "jail_line0_checked": int(row[35]) if row[35] is not None else 0,
     }
 
 
@@ -743,7 +964,7 @@ def _reset_window_on_checkpoint(con: sqlite3.Connection, cid: str, last_cp: int)
         "cr_zero_streak = 0, purgatory_streak = 0, purgatory_last_gen = -1, "
         "full_code_reads_epoch = 0, full_code_reads_bytes = 0, full_code_reads_cp = ?, read_batch_pending = 0, "
         "last_pr_step = -1, last_pt = 0, delta_1 = 0.0, delta_2 = 0.0, delta_3 = 0.0, "
-        "cliff_alert_level = 0, cliff_alert_cp = ?, "
+        "cliff_alert_level = 0, cliff_alert_cp = ?, prev_pending_bytes = 0, exploratory_streak = 0, "
         "updated_at = ? WHERE cid = ?",
         (last_cp, last_cp, last_cp, now, cid),
     )
@@ -1139,6 +1360,23 @@ def _ensure_branch_jail_state(
         return st
     bid = str(st.get("branch_jail_id") or "") or _extract_branch_jail_id(cid, transcript_path, last_user_input)
     if not bid:
+        if int(st.get("jail_line0_checked", 0)) == 0:
+            tp_p = _find_transcript_path(cid, transcript_path, full=True) or _find_transcript_path(cid, transcript_path, full=False)
+            if tp_p is not None:
+                try:
+                    with open(tp_p, "rb") as fh:
+                        raw_h = fh.read(65536)
+                    nl = raw_h.find(b"\n")
+                    if nl != -1:
+                        l0 = raw_h[:nl].rstrip(b"\r").decode("utf-8", errors="replace")
+                        if len(l0) >= 20 and l0.startswith("{") and l0.endswith("}") and not BRANCH_JAIL_TAG_RE.search(l0):
+                            con.execute(
+                                "UPDATE conv_state SET jail_line0_checked = 1 WHERE cid = ?",
+                                (cid,),
+                            )
+                            st["jail_line0_checked"] = 1
+                except Exception:
+                    pass
         return st
     binfo = _lookup_branch_in_ace_state(bid)
     if binfo and (binfo.get("jail_root") or binfo.get("isolation_kind") == "readonly"):
@@ -1733,7 +1971,7 @@ def _validate_diagnose_payload(
                 if prev_non_alnum or attached_short_flag:
                     return False, f"diagnose_drive_relative_path:{tok[pos:pos + 40]}"
 
-    # 3. Enforce strict allowed test/build executable allowlist on argv[0]
+    # 3. Enforce strict allowed test/build executable allowlist on argv[0] + SEC-2 wrapper integrity
     exe_tok = argv[0].replace("/", "\\")
     exe_base = os.path.basename(exe_tok).lower()
     if not exe_base:
@@ -1745,6 +1983,18 @@ def _validate_diagnose_payload(
             break
     if exe_stem not in _DIAGNOSE_ALLOWED_BINS:
         return False, f"diagnose_disallowed_executable:{exe_base[:40]}"
+    has_exe_sep = ("\\" in exe_tok) or ("/" in argv[0]) or (":" in exe_tok)
+    if has_exe_sep:
+        if exe_base not in ("gradlew", "gradlew.bat", "mvnw", "mvnw.cmd"):
+            return False, f"diagnose_path_qualified_exe_blocked:{exe_tok[:40]}"
+        # Only root-level .\gradlew / ./gradlew / gradlew.bat permitted (never nested or outside repo!)
+        rel_wrap = exe_tok.lstrip(".\\")
+        if "\\" in rel_wrap or rel_wrap.lower() != exe_base:
+            return False, f"diagnose_wrapper_nonroot_blocked:{exe_tok[:40]}"
+    if exe_stem in ("gradlew", "mvnw"):
+        ok_w, why_w = _verify_repo_wrapper_integrity(exe_base, repo_root, jail_root)
+        if not ok_w:
+            return False, f"diagnose_wrapper_tampered:{why_w}"
 
     # 4. Enforce safe Python flags & module allowlist for python/python3/py
     if exe_stem in ("python", "python3", "py"):
@@ -2702,11 +2952,125 @@ _PV_UNITTEST_PAT = frozenset({"-k", "-p", "--pattern"})
 _PV_PYTEST_BOOL = frozenset({"-q", "-v", "-vv", "-x", "--no-header", "--color=no"})
 _PV_PYTEST_TB = frozenset({"--tb=auto", "--tb=long", "--tb=short", "--tb=line", "--tb=native", "--tb=no"})
 _PV_GO_BOOL = frozenset({"-v", "-short", "-race"})
+_PV_GO_VET_BOOL = frozenset({"-v", "-n", "-x", "-json", "-race", "-all"})
+_PV_GO_TAGS_RE = re.compile(r"^[A-Za-z0-9_.,-]+$")
 _PV_CARGO_FLAGS = frozenset({"--quiet", "--lib", "--bins", "--tests", "--no-fail-fast"})
+_PV_CARGO_CLIPPY_FLAGS = frozenset({
+    "--quiet", "-q", "--verbose", "-v", "--locked", "--offline", "--frozen",
+    "--workspace", "--all-targets", "--all-features", "--no-default-features",
+    "--lib", "--bins", "--tests", "--examples", "--no-fail-fast",
+    "--message-format=short", "--message-format=human", "--message-format=json",
+})
+_PV_CARGO_MSG_FORMATS = frozenset({"short", "human", "json"})
+_PV_CARGO_PKG_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+_PV_CARGO_FEAT_RE = re.compile(r"^[A-Za-z0-9_.,+-]+$")
+_PV_CARGO_LINT_RE = re.compile(r"^[A-Za-z0-9_:-]+$")
+_PV_TSC_BOOL = frozenset({
+    "--noEmit", "--pretty", "--strict", "--skipLibCheck",
+    "--noUnusedLocals", "--noUnusedParameters",
+})
+_PV_DOTNET_BOOL = frozenset({"--no-restore", "--no-build", "--nologo", "--blame"})
+_PV_DOTNET_CONFIGS = frozenset({"Debug", "Release"})
+_PV_DOTNET_VERBOSITY = frozenset({"q", "quiet", "m", "minimal", "n", "normal", "d", "detailed"})
+_PV_DOTNET_FILTER_RE = re.compile(r"^[A-Za-z0-9_.:=~,\-\s]+$")
 _PV_NPM_SCRIPT_RE = re.compile(r"^[A-Za-z0-9:_-]+$")
 _PV_CARGO_NAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_:.-]*$")
 _PV_GO_TIMEOUT_RE = re.compile(r"^(?:0|\d+(?:ns|us|\u00b5s|ms|s|m|h)(?:\d+(?:ns|us|\u00b5s|ms|s|m|h))*)$")
-_TRANSCRIPT_FULL_TAIL_BYTES = 1_048_576  # 1 MiB tail for transcript_full.jsonl (GATE 2B P1-1)
+_TRANSCRIPT_FULL_TAIL_BYTES = 1_048_576  # 1 MiB tail for transcript_full.jsonl
+
+
+def _sha256_file(path: str) -> str | None:
+    try:
+        h = hashlib.sha256()
+        with open(path, "rb") as fh:
+            while True:
+                chunk = fh.read(65536)
+                if not chunk:
+                    break
+                h.update(chunk)
+        return h.hexdigest()
+    except OSError:
+        return None
+
+
+def _verify_repo_wrapper_integrity(wrapper_name: str, repo_root: str, jail_root: str) -> tuple[bool, str]:
+    """SEC-2: Verify repo wrapper (gradlew/mvnw) + companion dir (gradle/wrapper, .mvn/wrapper) are unmodified & link-free."""
+    wlow = wrapper_name.lower()
+    if wlow in ("gradlew", "gradlew.bat"):
+        parent_rel = "gradle"
+        comp_rel = os.path.join("gradle", "wrapper")
+    elif wlow in ("mvnw", "mvnw.cmd"):
+        parent_rel = ".mvn"
+        comp_rel = os.path.join(".mvn", "wrapper")
+    else:
+        return False, "unknown_wrapper"
+    if not repo_root or not os.path.isdir(repo_root):
+        return False, "missing_repo_root"
+    repo_abs = os.path.abspath(repo_root)
+    jail_abs = os.path.abspath(jail_root) if jail_root else ""
+    same_root = bool(jail_abs) and (_norm_path_key(jail_abs) == _norm_path_key(repo_abs))
+
+    repo_wrap = os.path.join(repo_abs, wrapper_name)
+    if _is_reparse_or_link(repo_wrap) or not os.path.isfile(repo_wrap):
+        return False, "repo_wrapper_missing_or_link"
+    repo_wrap_sha = _sha256_file(repo_wrap)
+    if not repo_wrap_sha:
+        return False, "repo_wrapper_unreadable"
+
+    repo_parent = os.path.join(repo_abs, parent_rel)
+    if _is_reparse_or_link(repo_parent):
+        return False, "repo_companion_parent_reparse"
+    repo_comp = os.path.join(repo_abs, comp_rel)
+    if _is_reparse_or_link(repo_comp) or not os.path.isdir(repo_comp):
+        return False, "repo_companion_missing_or_link"
+    # Walk repo companion dir and hash every file (rejecting any reparse/link inside)
+    repo_comp_hashes: dict[str, str] = {}
+    for dp, dns, fns in os.walk(repo_comp, followlinks=False):
+        if _is_reparse_or_link(dp):
+            return False, "repo_companion_reparse"
+        for d in dns:
+            if _is_reparse_or_link(os.path.join(dp, d)):
+                return False, "repo_companion_reparse"
+        for fn in fns:
+            fp = os.path.join(dp, fn)
+            if _is_reparse_or_link(fp):
+                return False, "repo_companion_reparse"
+            rel_f = os.path.relpath(fp, repo_comp).replace("\\", "/").lower()
+            sha = _sha256_file(fp)
+            if not sha:
+                return False, "repo_companion_unreadable"
+            repo_comp_hashes[rel_f] = sha
+
+    if jail_abs and not same_root:
+        # Check wrapper in jail_root: if present (worktree or staged), must NOT be link & MUST match repo SHA-256!
+        jail_wrap = os.path.join(jail_abs, wrapper_name)
+        if os.path.lexists(jail_wrap):
+            if _is_reparse_or_link(jail_wrap) or not os.path.isfile(jail_wrap):
+                return False, "jail_wrapper_link"
+            if _sha256_file(jail_wrap) != repo_wrap_sha:
+                return False, "jail_wrapper_modified"
+        jail_parent = os.path.join(jail_abs, parent_rel)
+        if os.path.lexists(jail_parent) and _is_reparse_or_link(jail_parent):
+            return False, "jail_companion_parent_reparse"
+        jail_comp = os.path.join(jail_abs, comp_rel)
+        if os.path.lexists(jail_comp):
+            if _is_reparse_or_link(jail_comp) or not os.path.isdir(jail_comp):
+                return False, "jail_companion_link"
+            for dp, dns, fns in os.walk(jail_comp, followlinks=False):
+                if _is_reparse_or_link(dp):
+                    return False, "jail_companion_reparse"
+                for d in dns:
+                    if _is_reparse_or_link(os.path.join(dp, d)):
+                        return False, "jail_companion_reparse"
+                for fn in fns:
+                    fp = os.path.join(dp, fn)
+                    if _is_reparse_or_link(fp):
+                        return False, "jail_companion_reparse"
+                    rel_f = os.path.relpath(fp, jail_comp).replace("\\", "/").lower()
+                    exp_sha = repo_comp_hashes.get(rel_f)
+                    if not exp_sha or _sha256_file(fp) != exp_sha:
+                        return False, f"jail_companion_tampered:{rel_f[:40]}"
+    return True, ""
 
 
 def _is_reparse_or_link(path: str | Path) -> bool:
@@ -2784,6 +3148,8 @@ def _pv_resolve_bare_exe_on_path(
             cand_names = (exe_low,)
         elif exe_low == "npm":
             cand_names = ("npm.exe", "npm.cmd")
+        elif exe_low == "tsc":
+            cand_names = ("tsc.exe", "tsc.cmd")
         else:
             cand_names = (exe_low + ".exe",)
     else:
@@ -2889,6 +3255,8 @@ def _validate_patch_verify_cmd(raw_cmd: Any, repo_root: str, jail_root: str) -> 
         s = raw_cmd.strip()
         if not s:
             return True, ""
+        if s == "dry_run":
+            return True, ""
         if "\x00" in s or _PV_SHELL_META_RE.search(s):
             return False, "pv_cmd_shell_meta"
         raw_str_input = s
@@ -2957,6 +3325,10 @@ def _validate_patch_verify_cmd(raw_cmd: Any, repo_root: str, jail_root: str) -> 
             family = "go"
         elif el in ("npm", "npm.cmd"):
             family = "npm"
+        elif el in ("tsc", "tsc.cmd", "tsc.exe"):
+            family = "tsc"
+        elif el in ("dotnet", "dotnet.exe"):
+            family = "dotnet"
         else:
             return False, f"pv_cmd_exe_not_allowlisted:{el[:40]}"
 
@@ -2974,6 +3346,12 @@ def _validate_patch_verify_cmd(raw_cmd: Any, repo_root: str, jail_root: str) -> 
         rem = val[2:] if (len(val) >= 2 and val[0].isalpha() and val[1] == ":") else val
         if ":" in rem:
             return False, f"pv_cmd_ads:{orig[:40]}"
+        for seg in re.split(r"[\\/]+", rem):
+            if not seg:
+                continue
+            stem = seg.rstrip(" .").split(".", 1)[0].lower()
+            if stem in _PV_WIN_RESERVED:
+                return False, f"pv_cmd_win_reserved:{orig[:40]}"
         if val.startswith("\\\\") or val.startswith("//"):
             cand = os.path.abspath(val)
         elif (len(val) >= 3 and val[0].isalpha() and val[1] == ":" and val[2] in ("\\", "/")) or (
@@ -3149,70 +3527,144 @@ def _validate_patch_verify_cmd(raw_cmd: Any, repo_root: str, jail_root: str) -> 
         if not has_proc_none or java_cnt == 0:
             return False, "pv_cmd_javac_requires_proc_none_and_files"
     elif family == "cargo":
-        if len(tokens) < 2 or tokens[1] not in ("check", "test"):
-            return False, "pv_cmd_cargo_must_be_check_or_test"
+        if len(tokens) < 2 or tokens[1] not in ("check", "test", "clippy"):
+            return False, "pv_cmd_cargo_must_be_check_test_or_clippy"
+        cargo_sub = tokens[1]
+        c_args = tokens[2:]
         seen_dd = False
-        for tok in tokens[2:]:
-            if ".." in tok:
-                return False, "pv_cmd_cargo_dotdot"
+        i = 0
+        while i < len(c_args):
+            tok = c_args[i]
+            if ".." in tok or tok.startswith("@") or tok.startswith("/"):
+                return False, f"pv_cmd_cargo_bad_arg:{tok[:40]}"
             is_drive_rel = len(tok) >= 2 and tok[0].isalpha() and tok[1] == ":" and (len(tok) == 2 or tok[2] != ":")
             if not seen_dd:
                 if tok == "--":
                     seen_dd = True
+                    i += 1
                     continue
-                if tok in _PV_CARGO_FLAGS:
-                    continue
-                if tok.startswith("-") or not _PV_CARGO_NAME_RE.fullmatch(tok) or is_drive_rel:
-                    return False, f"pv_cmd_cargo_bad_arg:{tok[:40]}"
+                if cargo_sub == "clippy":
+                    if tok in _PV_CARGO_CLIPPY_FLAGS:
+                        i += 1
+                        continue
+                    if tok in ("-p", "--package"):
+                        if i + 1 >= len(c_args) or ".." in c_args[i + 1] or not _PV_CARGO_PKG_RE.fullmatch(c_args[i + 1]):
+                            return False, "pv_cmd_cargo_clippy_bad_package"
+                        i += 2
+                        continue
+                    if tok.startswith("--package="):
+                        val = tok.split("=", 1)[1]
+                        if not val or ".." in val or not _PV_CARGO_PKG_RE.fullmatch(val):
+                            return False, "pv_cmd_cargo_clippy_bad_package"
+                        i += 1
+                        continue
+                    if tok == "--features":
+                        if i + 1 >= len(c_args) or ".." in c_args[i + 1] or not _PV_CARGO_FEAT_RE.fullmatch(c_args[i + 1]):
+                            return False, "pv_cmd_cargo_clippy_bad_features"
+                        i += 2
+                        continue
+                    if tok.startswith("--features="):
+                        val = tok.split("=", 1)[1]
+                        if not val or ".." in val or not _PV_CARGO_FEAT_RE.fullmatch(val):
+                            return False, "pv_cmd_cargo_clippy_bad_features"
+                        i += 1
+                        continue
+                    if tok == "--message-format":
+                        if i + 1 >= len(c_args) or c_args[i + 1] not in _PV_CARGO_MSG_FORMATS:
+                            return False, "pv_cmd_cargo_clippy_bad_msg_format"
+                        i += 2
+                        continue
+                    return False, f"pv_cmd_cargo_clippy_bad_arg:{tok[:40]}"
+                else:
+                    if tok in _PV_CARGO_FLAGS:
+                        i += 1
+                        continue
+                    if tok.startswith("-") or not _PV_CARGO_NAME_RE.fullmatch(tok) or is_drive_rel:
+                        return False, f"pv_cmd_cargo_bad_arg:{tok[:40]}"
+                    i += 1
             else:
-                if tok.startswith("-") or not _PV_CARGO_NAME_RE.fullmatch(tok) or is_drive_rel:
-                    return False, f"pv_cmd_cargo_bad_post_dd:{tok[:40]}"
+                if cargo_sub == "clippy":
+                    if tok in ("-D", "-W", "-A", "-F"):
+                        if i + 1 >= len(c_args):
+                            return False, f"pv_cmd_cargo_clippy_missing_lint:{tok}"
+                        lval = c_args[i + 1]
+                        l_drive = len(lval) >= 2 and lval[0].isalpha() and lval[1] == ":" and (len(lval) == 2 or lval[2] != ":")
+                        if ".." in lval or l_drive or not _PV_CARGO_LINT_RE.fullmatch(lval):
+                            return False, f"pv_cmd_cargo_clippy_bad_lint:{lval[:40]}"
+                        i += 2
+                        continue
+                    return False, f"pv_cmd_cargo_clippy_bad_post_dd:{tok[:40]}"
+                else:
+                    if tok.startswith("-") or not _PV_CARGO_NAME_RE.fullmatch(tok) or is_drive_rel:
+                        return False, f"pv_cmd_cargo_bad_post_dd:{tok[:40]}"
+                    i += 1
     elif family == "go":
-        if len(tokens) < 2 or tokens[1] != "test":
-            return False, "pv_cmd_go_must_be_test"
+        if len(tokens) < 2 or tokens[1] not in ("test", "vet"):
+            return False, "pv_cmd_go_must_be_test_or_vet"
+        go_sub = tokens[1]
         args = tokens[2:]
         i = 0
         while i < len(args):
             tok = args[i]
-            if tok in _PV_GO_BOOL:
-                i += 1
-                continue
-            if tok == "-run":
-                if i + 1 >= len(args):
-                    return False, "pv_cmd_go_missing_run"
-                ok, why = _chk_filter(args[i + 1], "-run")
-                if not ok:
-                    return False, why
-                i += 2
-                continue
-            if tok.startswith("-run="):
-                ok, why = _chk_filter(tok.split("=", 1)[1], "-run")
-                if not ok:
-                    return False, why
-                i += 1
-                continue
-            if tok == "-count":
-                if i + 1 >= len(args) or not re.fullmatch(r"\d+", args[i + 1]):
-                    return False, "pv_cmd_go_bad_count"
-                i += 2
-                continue
-            if tok.startswith("-count="):
-                if not re.fullmatch(r"\d+", tok.split("=", 1)[1]):
-                    return False, "pv_cmd_go_bad_count"
-                i += 1
-                continue
-            if tok == "-timeout":
-                if i + 1 >= len(args) or not _PV_GO_TIMEOUT_RE.fullmatch(args[i + 1]):
-                    return False, "pv_cmd_go_bad_timeout"
-                i += 2
-                continue
-            if tok.startswith("-timeout="):
-                if not _PV_GO_TIMEOUT_RE.fullmatch(tok.split("=", 1)[1]):
-                    return False, "pv_cmd_go_bad_timeout"
-                i += 1
-                continue
-            if tok.startswith("-"):
-                return False, f"pv_cmd_go_disallowed_flag:{tok[:30]}"
+            if tok.startswith("@"):
+                return False, f"pv_cmd_go_argfile_blocked:{tok[:30]}"
+            if go_sub == "vet":
+                if tok in _PV_GO_VET_BOOL:
+                    i += 1
+                    continue
+                if tok == "-tags":
+                    if i + 1 >= len(args) or ".." in args[i + 1] or not _PV_GO_TAGS_RE.fullmatch(args[i + 1]):
+                        return False, "pv_cmd_go_vet_bad_tags"
+                    i += 2
+                    continue
+                if tok.startswith("-tags="):
+                    val = tok.split("=", 1)[1]
+                    if not val or ".." in val or not _PV_GO_TAGS_RE.fullmatch(val):
+                        return False, "pv_cmd_go_vet_bad_tags"
+                    i += 1
+                    continue
+                if tok.startswith("-"):
+                    return False, f"pv_cmd_go_vet_disallowed_flag:{tok[:30]}"
+            else:
+                if tok in _PV_GO_BOOL:
+                    i += 1
+                    continue
+                if tok == "-run":
+                    if i + 1 >= len(args):
+                        return False, "pv_cmd_go_missing_run"
+                    ok, why = _chk_filter(args[i + 1], "-run")
+                    if not ok:
+                        return False, why
+                    i += 2
+                    continue
+                if tok.startswith("-run="):
+                    ok, why = _chk_filter(tok.split("=", 1)[1], "-run")
+                    if not ok:
+                        return False, why
+                    i += 1
+                    continue
+                if tok == "-count":
+                    if i + 1 >= len(args) or not re.fullmatch(r"\d+", args[i + 1]):
+                        return False, "pv_cmd_go_bad_count"
+                    i += 2
+                    continue
+                if tok.startswith("-count="):
+                    if not re.fullmatch(r"\d+", tok.split("=", 1)[1]):
+                        return False, "pv_cmd_go_bad_count"
+                    i += 1
+                    continue
+                if tok == "-timeout":
+                    if i + 1 >= len(args) or not _PV_GO_TIMEOUT_RE.fullmatch(args[i + 1]):
+                        return False, "pv_cmd_go_bad_timeout"
+                    i += 2
+                    continue
+                if tok.startswith("-timeout="):
+                    if not _PV_GO_TIMEOUT_RE.fullmatch(tok.split("=", 1)[1]):
+                        return False, "pv_cmd_go_bad_timeout"
+                    i += 1
+                    continue
+                if tok.startswith("-"):
+                    return False, f"pv_cmd_go_disallowed_flag:{tok[:30]}"
             if tok in ("./...", "."):
                 i += 1
                 continue
@@ -3225,6 +3677,8 @@ def _validate_patch_verify_cmd(raw_cmd: Any, repo_root: str, jail_root: str) -> 
                     return False, why
                 i += 1
                 continue
+            if tok.startswith("/"):
+                return False, f"pv_cmd_go_slash_blocked:{tok[:30]}"
             ok, why = _chk_path(tok, tok)
             if not ok:
                 return False, why
@@ -3236,6 +3690,125 @@ def _validate_patch_verify_cmd(raw_cmd: Any, repo_root: str, jail_root: str) -> 
             return False, "pv_cmd_npm_batch_meta"
         if not ((len(tokens) == 2 and tokens[1] == "test") or (len(tokens) == 3 and tokens[1] == "run" and _PV_NPM_SCRIPT_RE.fullmatch(tokens[2]))):
             return False, "pv_cmd_npm_invalid"
+    elif family == "tsc":
+        if (raw_str_input and any(c in raw_str_input for c in _PV_BATCH_META)) or any(
+            any(c in t for c in _PV_BATCH_META) for t in tokens
+        ):
+            return False, "pv_cmd_tsc_batch_meta"
+        args = tokens[1:]
+        has_no_emit = False
+        i = 0
+        while i < len(args):
+            tok = args[i]
+            if tok.startswith("@") or tok.startswith("/"):
+                return False, f"pv_cmd_tsc_forbidden_prefix:{tok[:30]}"
+            if tok in _PV_TSC_BOOL:
+                if tok == "--noEmit":
+                    has_no_emit = True
+                i += 1
+                continue
+            if tok in ("-p", "--project"):
+                if i + 1 >= len(args) or args[i + 1].startswith(("-", "@", "/")):
+                    return False, "pv_cmd_tsc_bad_project"
+                pval = args[i + 1]
+                ok, why = _chk_path(pval, pval)
+                if not ok:
+                    return False, why
+                if not pval.lower().endswith(".json"):
+                    return False, "pv_cmd_tsc_project_must_be_json"
+                i += 2
+                continue
+            if tok.startswith("--project="):
+                pval = tok.split("=", 1)[1]
+                if not pval or pval.startswith(("-", "@", "/")):
+                    return False, "pv_cmd_tsc_bad_project"
+                ok, why = _chk_path(pval, tok)
+                if not ok:
+                    return False, why
+                if not pval.lower().endswith(".json"):
+                    return False, "pv_cmd_tsc_project_must_be_json"
+                i += 1
+                continue
+            return False, f"pv_cmd_tsc_disallowed_arg:{tok[:35]}"
+        if not has_no_emit:
+            return False, "pv_cmd_tsc_requires_noEmit"
+    elif family == "dotnet":
+        if len(tokens) < 3 or tokens[1] not in ("test", "build"):
+            return False, "pv_cmd_dotnet_must_be_test_or_build"
+        args = tokens[2:]
+        has_no_restore = False
+        target_cnt = 0
+        i = 0
+        while i < len(args):
+            tok = args[i]
+            if tok.startswith("@") or tok.startswith("/") or any(c in tok for c in _PV_BATCH_META):
+                return False, f"pv_cmd_dotnet_forbidden_arg:{tok[:30]}"
+            if tok in _PV_DOTNET_BOOL:
+                if tok == "--no-restore":
+                    has_no_restore = True
+                i += 1
+                continue
+            if tok in ("-c", "--configuration"):
+                if i + 1 >= len(args) or args[i + 1] not in _PV_DOTNET_CONFIGS:
+                    return False, "pv_cmd_dotnet_bad_config"
+                i += 2
+                continue
+            if tok.startswith("--configuration="):
+                if tok.split("=", 1)[1] not in _PV_DOTNET_CONFIGS:
+                    return False, "pv_cmd_dotnet_bad_config"
+                i += 1
+                continue
+            if tok in ("-v", "--verbosity"):
+                if i + 1 >= len(args) or args[i + 1] not in _PV_DOTNET_VERBOSITY:
+                    return False, "pv_cmd_dotnet_bad_verbosity"
+                i += 2
+                continue
+            if tok.startswith("--verbosity="):
+                if tok.split("=", 1)[1] not in _PV_DOTNET_VERBOSITY:
+                    return False, "pv_cmd_dotnet_bad_verbosity"
+                i += 1
+                continue
+            if tok == "--filter":
+                if i + 1 >= len(args):
+                    return False, "pv_cmd_dotnet_missing_filter"
+                fval = args[i + 1]
+                if (
+                    not fval
+                    or fval.startswith(("-", "@", "/"))
+                    or ".." in fval
+                    or "/" in fval
+                    or "\\" in fval
+                    or any(c in fval for c in _PV_BATCH_META)
+                    or not _PV_DOTNET_FILTER_RE.fullmatch(fval)
+                ):
+                    return False, "pv_cmd_dotnet_bad_filter"
+                i += 2
+                continue
+            if tok.startswith("--filter="):
+                fval = tok.split("=", 1)[1]
+                if (
+                    not fval
+                    or fval.startswith(("-", "@", "/"))
+                    or ".." in fval
+                    or "/" in fval
+                    or "\\" in fval
+                    or any(c in fval for c in _PV_BATCH_META)
+                    or not _PV_DOTNET_FILTER_RE.fullmatch(fval)
+                ):
+                    return False, "pv_cmd_dotnet_bad_filter"
+                i += 1
+                continue
+            if tok.startswith("-"):
+                return False, f"pv_cmd_dotnet_disallowed_flag:{tok[:30]}"
+            if not tok.lower().endswith((".csproj", ".sln")) or target_cnt >= 1:
+                return False, f"pv_cmd_dotnet_bad_target:{tok[:40]}"
+            ok, why = _chk_path(tok, tok)
+            if not ok:
+                return False, why
+            target_cnt += 1
+            i += 1
+        if not has_no_restore:
+            return False, "pv_cmd_dotnet_requires_no_restore"
 
     def _scan_no_reparse_subtree(scan_root: str) -> tuple[bool, str]:
         sr_abs = os.path.abspath(scan_root)
@@ -3270,7 +3843,7 @@ def _validate_patch_verify_cmd(raw_cmd: Any, repo_root: str, jail_root: str) -> 
             u_args = tokens[3:]
             if not u_args or "discover" in u_args or not unittest_has_explicit_target:
                 needs_scan = True
-    elif family in ("go", "cargo", "npm"):
+    elif family in ("go", "cargo", "npm", "tsc", "dotnet"):
         needs_scan = True
     if needs_scan:
         ok_sc, why_sc = _scan_no_reparse_subtree(root_abs)
@@ -3293,7 +3866,7 @@ def _read_transcript_full_cliff_tail(
     transcript_path: str = "",
     max_tail_bytes: int = _TRANSCRIPT_FULL_TAIL_BYTES,
 ) -> dict[str, Any]:
-    """Read last 1 MiB of `transcript_full.jsonl` (fallback to `transcript.jsonl` ONLY if absent)."""
+    """Read tail of `transcript_full.jsonl` (fallback to `transcript.jsonl` ONLY if absent) with tool-bloat attribution."""
     tp = _find_transcript_path(cid, transcript_path, full=True)
     if tp is None:
         tp = _find_transcript_path(cid, transcript_path, full=False)
@@ -3304,6 +3877,9 @@ def _read_transcript_full_cliff_tail(
         "last_out_tok": 0,
         "last_cp": -1,
         "pending_tool_bytes": 0,
+        "pr_tool_calls": [],
+        "largest_tool_name": "",
+        "largest_tool_bytes": 0,
         "source_file": "",
     }
     if tp is None:
@@ -3336,6 +3912,7 @@ def _read_transcript_full_cliff_tail(
         last_pt = 0
         last_out_tok = 0
         found_pr = False
+        pr_tool_calls: list[dict[str, Any]] = []
         for obj in reversed(entries):
             st_type = str(obj.get("type") or "")
             sidx = int(obj["step_index"]) if "step_index" in obj and obj["step_index"] is not None else -1
@@ -3345,21 +3922,38 @@ def _read_transcript_full_cliff_tail(
                 last_pt = int(obj.get("input_tokens") or 0) + int(obj.get("cache_read_tokens") or 0)
                 last_out_tok = int(obj.get("output_tokens") or 0)
                 last_pr_step = sidx
+                raw_tcs = obj.get("tool_calls")
+                if isinstance(raw_tcs, list):
+                    pr_tool_calls = [tc for tc in raw_tcs if isinstance(tc, dict)]
                 found_pr = True
         pending_tool_bytes = 0
+        largest_tool_name = ""
+        largest_tool_bytes = 0
         if found_pr:
+            post_idx = 0
             for obj in entries:
                 sidx = int(obj["step_index"]) if "step_index" in obj and obj["step_index"] is not None else -1
                 if sidx <= last_pr_step:
                     continue
                 st_type = str(obj.get("type") or "")
-                if st_type in ("PLANNER_RESPONSE", "CHECKPOINT", "EPHEMERAL_MESSAGE"):
+                if st_type in ("PLANNER_RESPONSE", "CHECKPOINT", "EPHEMERAL_MESSAGE", "SYSTEM_MESSAGE", "USER_INPUT"):
                     continue
                 content = obj.get("content")
                 if isinstance(content, str):
-                    pending_tool_bytes += len(content.encode("utf-8", errors="replace"))
+                    item_b = len(content.encode("utf-8", errors="replace"))
                 else:
-                    pending_tool_bytes += len(json.dumps(obj, ensure_ascii=False).encode("utf-8", errors="replace"))
+                    item_b = len(json.dumps(obj, ensure_ascii=False).encode("utf-8", errors="replace"))
+                pending_tool_bytes += item_b
+                tnm = str(obj.get("tool_name") or obj.get("name") or "").strip()
+                if not tnm:
+                    if post_idx < len(pr_tool_calls):
+                        tnm = str(pr_tool_calls[post_idx].get("name") or st_type)
+                    else:
+                        tnm = st_type
+                post_idx += 1
+                if item_b > largest_tool_bytes:
+                    largest_tool_bytes = item_b
+                    largest_tool_name = tnm
         return {
             "found_pr": found_pr,
             "last_pr_step": last_pr_step,
@@ -3367,10 +3961,43 @@ def _read_transcript_full_cliff_tail(
             "last_out_tok": last_out_tok,
             "last_cp": last_cp,
             "pending_tool_bytes": pending_tool_bytes,
+            "pr_tool_calls": pr_tool_calls,
+            "largest_tool_name": largest_tool_name,
+            "largest_tool_bytes": largest_tool_bytes,
             "source_file": tp.name,
         }
     except Exception:
         return empty
+
+
+_PROGRESS_DELIVERY_TOOLS = frozenset({
+    "edit_file", "write_file", "send_message", "post_message", "finish", "ask_question",
+})
+_EXPLORATORY_STREAK_TOOLS = frozenset({
+    "read_file", "run_command", "search_web",
+    "mcp_ace_read", "mcp_ace_grep", "mcp_ace_graph", "mcp_ace_media", "mcp_ace_exec", "mcp_ace_vm",
+    "grep_search", "find_by_name", "list_dir", "view_file",
+})
+
+
+def _classify_turn_tool_calls(pr_tool_calls: list[dict[str, Any]] | None) -> tuple[bool, bool]:
+    """Return (any_progress, any_explore) from PLANNER_RESPONSE.tool_calls (1:1 parity with C++20)."""
+    any_progress = False
+    any_explore = False
+    for tc in (pr_tool_calls or []):
+        name = str(tc.get("name") or "")
+        args = tc.get("args") if isinstance(tc.get("args"), dict) else {}
+        if name in _PROGRESS_DELIVERY_TOOLS:
+            any_progress = True
+        elif name == "mcp_ace_exec" and str(args.get("action") or "") == "patch_verify":
+            any_progress = True
+        elif name == "mcp_ace_vm" and str(args.get("mode") or "") == "patch":
+            any_progress = True
+        elif name == "mcp_ace_memory" and str(args.get("action") or "") in ("pack_handoff", "save", "write"):
+            any_progress = True
+        elif name in _EXPLORATORY_STREAK_TOOLS:
+            any_explore = True
+    return any_progress, any_explore
 
 
 def _evaluate_predictive_cliff_v8(
@@ -3383,8 +4010,9 @@ def _evaluate_predictive_cliff_v8(
     pending_tool_bytes: int,
     effective_cp: int,
     direct_floor: int = 175000,
+    pr_tool_calls: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Velocity-aware Predictive Pre-Cliff Guard (GATE 2B P1-1 + Guardrail #2) persisted in conv_state."""
+    """Adaptive EWMA Predictive Pre-Cliff + Exploratory Streak Guard (1:1 parity with C++20)."""
     last_pr_step_db = int(st.get("last_pr_step", -1))
     last_pt_db = int(st.get("last_pt", 0))
     d1 = float(st.get("delta_1", 0.0))
@@ -3392,12 +4020,20 @@ def _evaluate_predictive_cliff_v8(
     d3 = float(st.get("delta_3", 0.0))
     alert_lvl = int(st.get("cliff_alert_level", 0))
     alert_cp = int(st.get("cliff_alert_cp", -2))
+    raw_bpt = float(st.get("bpt_ema", 3.1) or 3.1)
+    bpt_ema = max(2.4, min(4.2, raw_bpt if raw_bpt > 0.1 else 3.1))
+    prev_pending_db = int(st.get("prev_pending_bytes", 0))
+    exp_streak = int(st.get("exploratory_streak", 0))
 
-    def _save(lps: int, lpt: int, nd1: float, nd2: float, nd3: float, alvl: int, acp: int) -> None:
+    def _save(
+        lps: int, lpt: int, nd1: float, nd2: float, nd3: float, alvl: int, acp: int,
+        nbpt: float, npend: int, nstreak: int,
+    ) -> None:
         con.execute(
             "UPDATE conv_state SET last_pr_step = ?, last_pt = ?, delta_1 = ?, delta_2 = ?, delta_3 = ?, "
-            "cliff_alert_level = ?, cliff_alert_cp = ?, updated_at = ? WHERE cid = ?",
-            (lps, lpt, nd1, nd2, nd3, alvl, acp, int(time.time()), cid),
+            "cliff_alert_level = ?, cliff_alert_cp = ?, bpt_ema = ?, prev_pending_bytes = ?, "
+            "exploratory_streak = ?, updated_at = ? WHERE cid = ?",
+            (lps, lpt, nd1, nd2, nd3, alvl, acp, nbpt, npend, nstreak, int(time.time()), cid),
         )
         st["last_pr_step"] = lps
         st["last_pt"] = lpt
@@ -3406,6 +4042,9 @@ def _evaluate_predictive_cliff_v8(
         st["delta_3"] = nd3
         st["cliff_alert_level"] = alvl
         st["cliff_alert_cp"] = acp
+        st["bpt_ema"] = nbpt
+        st["prev_pending_bytes"] = npend
+        st["exploratory_streak"] = nstreak
 
     compaction_reset = False
     if alert_cp == -2:
@@ -3416,11 +4055,13 @@ def _evaluate_predictive_cliff_v8(
         d1 = d2 = d3 = 0.0
         alert_lvl = 0
         alert_cp = effective_cp
+        prev_pending_db = 0
+        exp_streak = 0
         compaction_reset = True
 
-    # GATE 2B Guardrail #2: Post-CHECKPOINT / pre-new-PR compaction window -> reset & NO false cliff alert!
+    # Guardrail #2: Post-CHECKPOINT / pre-new-PR compaction window -> reset & ZERO false cliff alert!
     if effective_cp >= 0 and pr_step <= effective_cp:
-        _save(-1, 0, 0.0, 0.0, 0.0, 0, effective_cp)
+        _save(-1, 0, 0.0, 0.0, 0.0, 0, effective_cp, bpt_ema, 0, 0)
         return {
             "alert": False,
             "level": 0,
@@ -3428,54 +4069,77 @@ def _evaluate_predictive_cliff_v8(
             "effective_pt": 0,
             "velocity": 0,
             "projected_next": 0,
+            "bpt_ema": bpt_ema,
+            "exploratory_streak": 0,
+            "is_new_pr_step": False,
             "compaction_reset": True,
         }
 
-    effective_pt = int(round(last_pt + last_out_tok + (pending_tool_bytes / 2.8)))
-
     # Deduplicate repeated PreInvocation calls on identical pr_step
     if pr_step >= 0 and pr_step == last_pr_step_db:
+        effective_pt = int(round(last_pt + last_out_tok + (pending_tool_bytes / bpt_ema)))
         if compaction_reset:
-            _save(last_pr_step_db, last_pt_db, d1, d2, d3, alert_lvl, alert_cp)
+            _save(last_pr_step_db, last_pt_db, d1, d2, d3, alert_lvl, alert_cp, bpt_ema, prev_pending_db, exp_streak)
         return {
             "alert": False,
             "level": 0,
             "reason": "same_pr_step_dedup",
             "effective_pt": effective_pt,
             "velocity": 0,
-            "projected_next": effective_pt + 18000,
+            "projected_next": effective_pt + 15000,
+            "bpt_ema": bpt_ema,
+            "exploratory_streak": exp_streak,
+            "is_new_pr_step": False,
             "compaction_reset": compaction_reset,
         }
 
     if last_pt_db > 0 and last_pt > last_pt_db:
-        d1, d2, d3 = d2, d3, float(last_pt - last_pt_db)
+        actual_delta = last_pt - last_pt_db
+        if prev_pending_db >= 8192 and actual_delta > 0:
+            sample_bpt = max(2.4, min(4.2, float(prev_pending_db) / float(actual_delta)))
+            bpt_ema = max(2.4, min(4.2, 0.35 * sample_bpt + 0.65 * bpt_ema))
+        d1, d2, d3 = d2, d3, float(actual_delta)
 
+    any_progress, any_explore = _classify_turn_tool_calls(pr_tool_calls)
+    if any_progress:
+        exp_streak = 0
+    elif any_explore:
+        exp_streak += 1
+
+    effective_pt = int(round(last_pt + last_out_tok + (pending_tool_bytes / bpt_ema)))
     new_last_pt = int(last_pt)
     new_last_pr_step = int(pr_step) if pr_step >= 0 else last_pr_step_db
 
-    deltas = [x for x in (d1, d2, d3) if x > 0.0]
+    prev_deltas = [x for x in (d1, d2, d3) if x > 0.0]
     cur_delta = max(0.0, float(effective_pt - last_pt))
-    recent = (deltas[-2:] + [cur_delta]) if cur_delta > 0.0 else deltas[-3:]
-    velocity = int(round(max(sum(recent) / len(recent), cur_delta))) if recent else 0
-    projected_next = effective_pt + velocity + 18000
+    if prev_deltas or cur_delta > 0.0:
+        prev_mean = (sum(prev_deltas) / len(prev_deltas)) if prev_deltas else cur_delta
+        ewma_vel = 0.6 * cur_delta + 0.4 * prev_mean
+        prev_d = d3 if d3 > 0.0 else prev_mean
+        accel = max(0.0, cur_delta - prev_d) * 0.5
+        velocity = int(round(max(ewma_vel + accel, cur_delta)))
+    else:
+        velocity = 0
+    projected_next = effective_pt + velocity + 15000
 
     alert = False
     reason = ""
-    if alert_lvl == 0:
+    # Direct single-shot jump to L2 at >=188k (eliminates adjacent L1+L2 double-fire!)
+    if alert_lvl < 2 and effective_pt >= 188000:
+        alert_lvl = 2
+        alert = True
+        reason = f"direct_l2: effective_pt={effective_pt:,} >= 188,000"
+    elif alert_lvl == 0:
         if direct_floor > 0 and effective_pt >= direct_floor:
             alert_lvl = 1
             alert = True
             reason = f"effective_pt={effective_pt:,} >= {direct_floor:,}"
-        elif effective_pt >= 160000 and projected_next >= 198000:
+        elif effective_pt >= 145000 and projected_next >= 195000 and velocity >= 18000:
             alert_lvl = 1
             alert = True
-            reason = f"effective_pt={effective_pt:,} + vel={velocity:,} + 18k -> proj={projected_next:,} >= 198,000"
-    elif alert_lvl == 1 and effective_pt >= 185000:
-        alert_lvl = 2
-        alert = True
-        reason = f"escalate: effective_pt={effective_pt:,} >= 185,000"
+            reason = f"early_l1: effective_pt={effective_pt:,} + vel={velocity:,} + 15k -> proj={projected_next:,} >= 195,000"
 
-    _save(new_last_pr_step, new_last_pt, d1, d2, d3, alert_lvl, alert_cp)
+    _save(new_last_pr_step, new_last_pt, d1, d2, d3, alert_lvl, alert_cp, bpt_ema, int(pending_tool_bytes), exp_streak)
     return {
         "alert": alert,
         "level": alert_lvl if alert else 0,
@@ -3483,6 +4147,9 @@ def _evaluate_predictive_cliff_v8(
         "effective_pt": effective_pt,
         "velocity": velocity,
         "projected_next": projected_next,
+        "bpt_ema": bpt_ema,
+        "exploratory_streak": exp_streak,
+        "is_new_pr_step": True,
         "compaction_reset": compaction_reset,
     }
 
@@ -3517,10 +4184,15 @@ def _peek_wait_pending_edit_diags(cid: str, max_wait_ms: int = 45) -> None:
 
 
 def _consume_pending_edit_diags(con: sqlite3.Connection, cid: str) -> str:
-    """Consume ready pending_edit_diags rows by exact (cid, norm_path, mutated_at_ns). Returns '' when clean."""
+    """Consume ready pending_edit_diags rows by exact (cid, norm_path, mutated_at_ns) + 30s zombie GC."""
     if not cid:
         return ""
     try:
+        stale_cutoff_ns = time.time_ns() - 30_000_000_000
+        con.execute(
+            "DELETE FROM pending_edit_diags WHERE cid = ? AND status = 'pending' AND mutated_at_ns < ?",
+            (cid, stale_cutoff_ns),
+        )
         rows = con.execute(
             "SELECT norm_path, mutated_at_ns, status, diag_text "
             "FROM pending_edit_diags WHERE cid = ? AND status IN ('error', 'clean')",
@@ -3544,8 +4216,193 @@ def _consume_pending_edit_diags(con: sqlite3.Connection, cid: str) -> str:
     return f"[ACE Async Edit Syntax Diagnostic]: {body}"[:1400]
 
 
+_DIAG_TS_EXT_TO_LANG: dict[str, str] = {
+    ".js": "javascript",
+    ".mjs": "javascript",
+    ".cjs": "javascript",
+    ".ts": "typescript",
+    ".tsx": "tsx",
+    ".jsx": "tsx",
+    ".c": "c",
+    ".cc": "cpp",
+    ".cpp": "cpp",
+    ".cxx": "cpp",
+    ".h": "cpp",
+    ".hpp": "cpp",
+    ".rs": "rust",
+    ".go": "go",
+    ".java": "java",
+    ".cs": "c_sharp",
+    ".kt": "kotlin",
+    ".lua": "lua",
+    ".glsl": "glsl",
+    ".vert": "glsl",
+    ".frag": "glsl",
+    ".comp": "glsl",
+    ".vsh": "glsl",
+    ".fsh": "glsl",
+}
+
+_DIAG_TS_LANG_SPECS: dict[str, tuple[str, str]] = {
+    "java": ("tree_sitter_java", "language"),
+    "python": ("tree_sitter_python", "language"),
+    "c": ("tree_sitter_c", "language"),
+    "cpp": ("tree_sitter_cpp", "language"),
+    "c_sharp": ("tree_sitter_c_sharp", "language"),
+    "typescript": ("tree_sitter_typescript", "language_typescript"),
+    "tsx": ("tree_sitter_typescript", "language_tsx"),
+    "javascript": ("tree_sitter_javascript", "language"),
+    "glsl": ("tree_sitter_glsl", "language"),
+    "kotlin": ("tree_sitter_kotlin", "language"),
+    "rust": ("tree_sitter_rust", "language"),
+    "go": ("tree_sitter_go", "language"),
+    "lua": ("tree_sitter_lua", "language"),
+    "json": ("tree_sitter_json", "language"),
+}
+
+_PREPROC_SHIELD_EXTS = frozenset({
+    ".c", ".cc", ".cpp", ".cxx", ".h", ".hpp",
+    ".glsl", ".vert", ".frag", ".comp", ".vsh", ".fsh",
+})
+
+
+def _load_diag_ts_parser(lang: str) -> Any | None:
+    """Load offline bundled Tree-sitter parser (via ace_common OR standalone vendor_py312 fallback)."""
+    scripts_dir = Path(__file__).resolve().parent
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    try:
+        import ace_common  # type: ignore[import-not-found]
+        parser = ace_common.get_ts_parser(lang)
+        if parser is not None:
+            return parser
+    except Exception:
+        pass
+
+    # Standalone fallback (works even in hermetic temp dirs without ace_common.py)
+    py_tag = f"vendor_py{sys.version_info.major}{sys.version_info.minor}"
+    cand_dirs: list[Path] = []
+    env_v = os.environ.get("ACE_VENDOR_DIR", "").strip()
+    if env_v:
+        cand_dirs.append(Path(env_v))
+    cand_dirs.extend([
+        scripts_dir / py_tag,
+        scripts_dir / "vendor_py312",
+        scripts_dir.parent.parent / "build" / "prebuilt" / py_tag,
+        scripts_dir.parent.parent / "build" / "prebuilt" / "vendor_py312",
+    ])
+    for d in cand_dirs:
+        if d.is_dir() and str(d) not in sys.path:
+            sys.path.insert(0, str(d))
+    spec = _DIAG_TS_LANG_SPECS.get(lang)
+    if not spec:
+        return None
+    try:
+        import importlib
+        ts_mod = importlib.import_module("tree_sitter")
+        gmod = importlib.import_module(spec[0])
+        lfn = getattr(gmod, spec[1])
+        return ts_mod.Parser(ts_mod.Language(lfn()))
+    except Exception:
+        return None
+
+
+def _check_treesitter_syntax(raw_bytes: bytes, ext: str, lang: str) -> tuple[str, str]:
+    """Offline bundled Tree-sitter AST ERROR/MISSING check with C/C++/GLSL preprocessor macro FP shield."""
+    parser = _load_diag_ts_parser(lang)
+    if parser is None:
+        return "clean", ""
+    tree = parser.parse(raw_bytes)
+    root = tree.root_node
+    if not getattr(root, "has_error", False):
+        return "clean", ""
+
+    lines = raw_bytes.decode("utf-8", errors="replace").splitlines()
+    is_preproc_lang = ext in _PREPROC_SHIELD_EXTS
+
+    def _has_preproc_ancestor_or_child(node: Any) -> bool:
+        cur = node.parent
+        while cur is not None:
+            if str(cur.type).startswith("preproc_"):
+                return True
+            cur = cur.parent
+        for ch in getattr(node, "children", ()):
+            if str(ch.type).startswith("preproc_"):
+                return True
+        return False
+
+    def _is_preproc_macro_fp(node: Any) -> bool:
+        if not is_preproc_lang:
+            return False
+        if _has_preproc_ancestor_or_child(node):
+            return True
+        row_i = int(node.start_point[0])
+        if 0 <= row_i < len(lines):
+            ln_s = lines[row_i].lstrip()
+            if ln_s.startswith("#"):
+                return True
+            if row_i > 0 and lines[row_i - 1].rstrip().endswith("\\"):
+                return True
+        # Check if error sits directly inside an #if/#ifdef/#else/#endif conditional block splitting syntax
+        if row_i >= 0 and row_i < len(lines):
+            lo = max(0, row_i - 3)
+            hi = min(len(lines), row_i + 4)
+            near_preproc = any(
+                lines[k].lstrip().startswith(("#if", "#else", "#elif", "#endif", "#define", "#include"))
+                for k in range(lo, hi)
+            )
+            if near_preproc:
+                ntxt = raw_bytes[node.start_byte:min(node.end_byte, node.start_byte + 120)].decode("utf-8", errors="replace")
+                if "#" in ntxt or node.is_missing:
+                    # Only suppress missing/split-block noise when adjacent to conditional directives,
+                    # NOT genuine missing semicolons/parens on ordinary statements far from #if!
+                    if any(
+                        lines[k].lstrip().startswith(("#ifdef", "#ifndef", "#if ", "#if(", "#else", "#elif", "#endif"))
+                        for k in range(lo, hi)
+                    ):
+                        return True
+                # Macro call/declaration attribute e.g. API_EXPORT void foo() or LAYOUT_MACRO(...)
+                if re.search(r"\b[A-Z][A-Z0-9_]{2,}\b", lines[row_i]) and not any(
+                    ch in lines[row_i] for ch in (";;;", "{{", "}}")
+                ):
+                    if "#" in "\n".join(lines[:row_i + 1]):
+                        return True
+        return False
+
+    hits: list[str] = []
+    seen_rows: set[int] = set()
+    stack = [root]
+    visited = 0
+    while stack and len(hits) < 3 and visited < 50000:
+        node = stack.pop()
+        visited += 1
+        if not getattr(node, "has_error", False) and not getattr(node, "is_missing", False):
+            continue
+        is_err = (node.type == "ERROR") or bool(getattr(node, "is_missing", False))
+        if is_err:
+            if _is_preproc_macro_fp(node):
+                continue
+            r0 = int(node.start_point[0])
+            c0 = int(node.start_point[1]) + 1
+            if r0 in seen_rows:
+                continue
+            seen_rows.add(r0)
+            src_snip = lines[r0].strip()[:80] if 0 <= r0 < len(lines) else ""
+            kind = f"missing {node.type}" if getattr(node, "is_missing", False) else "syntax error"
+            hits.append(f"SyntaxError L{r0 + 1}:{c0} ({lang}): {kind} near `{src_snip}`")
+            continue
+        children = getattr(node, "children", ())
+        for ch in reversed(children):
+            if getattr(ch, "has_error", False) or getattr(ch, "is_missing", False):
+                stack.append(ch)
+
+    if not hits:
+        return "clean", ""
+    return "error", " ; ".join(hits)[:1200]
+
+
 def _run_edit_diag_worker(argv: list[str]) -> None:
-    """Detached background syntax checker invoked by quota_guard_fast.exe PostToolUse(edit_file)."""
+    """Detached multi-language syntax checker invoked by quota_guard_fast.exe PostToolUse(edit_file|write_file)."""
     if len(argv) < 5:
         return
     state_db_path, cid, norm_path, raw_path, ts_str = argv[0], argv[1], argv[2], argv[3], argv[4]
@@ -3554,119 +4411,249 @@ def _run_edit_diag_worker(argv: list[str]) -> None:
     except ValueError:
         return
 
+    def _is_superseded() -> bool:
+        c: sqlite3.Connection | None = None
+        try:
+            c = sqlite3.connect(state_db_path, timeout=1.0)
+            c.execute("PRAGMA busy_timeout=1000")
+            row = c.execute(
+                "SELECT mutated_at_ns FROM pending_edit_diags WHERE cid = ? AND norm_path = ?",
+                (cid, norm_path),
+            ).fetchone()
+            if row is not None and int(row[0]) > mutated_at_ns:
+                return True
+        except Exception:
+            pass
+        finally:
+            if c is not None:
+                try:
+                    c.close()
+                except Exception:
+                    pass
+        return False
+
+    # Double Stale-Worker CAS Check #1: exit immediately if already superseded before doing work!
+    if _is_superseded():
+        return
+
     status = "clean"
     diag_text = ""
     ext = os.path.splitext(raw_path)[1].lower()
     try:
         if not os.path.isfile(raw_path):
             status = "clean"
-        elif ext in (".py", ".pyw"):
-            with open(raw_path, "rb") as fh:
-                src = fh.read()
-            try:
-                compile(src, raw_path, "exec")
-            except SyntaxError as exc:
-                if (exc.msg or "") == "'await' outside function" and b"PyCF_ALLOW_TOP_LEVEL_AWAIT" in src:
-                    import ast
+        else:
+            fsize = os.path.getsize(raw_path)
+            if fsize > 1_048_576:
+                status = "clean"
+            else:
+                with open(raw_path, "rb") as fh:
+                    src = fh.read()
+                if b"\x00" in src[:8192]:
+                    status = "clean"
+                elif ext == ".json":
                     try:
-                        compile(src, raw_path, "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
-                        exc = None  # type: ignore[assignment]
-                    except SyntaxError as exc2:
-                        exc = exc2
-                if exc is not None:
-                    lineno = exc.lineno or 0
-                    offset = exc.offset or 0
-                    msg = exc.msg or str(exc)
-                    status = "error"
-                    diag_text = f"SyntaxError L{lineno}:{offset}: {msg}"[:1200]
-            except ValueError as exc:
-                status = "error"
-                diag_text = f"ValueError: {exc}"[:1200]
-        elif ext in (".js", ".mjs", ".cjs"):
-            import shutil
-            import subprocess
-            node_exe = shutil.which("node")
-            if node_exe:
-                cf = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-                cp = subprocess.run(
-                    [node_exe, "--check", raw_path],
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=5.0,
-                    creationflags=cf,
-                )
-                if cp.returncode != 0:
-                    err_txt = (cp.stderr or cp.stdout or "").strip()
-                    if err_txt:
+                        json.loads(src.decode("utf-8"))
+                    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
                         status = "error"
-                        diag_text = " ".join(err_txt.splitlines()[:4])[:1200]
-        elif ext == ".java":
-            import shutil
-            import subprocess
-            javac_exe = shutil.which("javac")
-            if javac_exe:
-                cf = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-                tmp_out = tempfile.mkdtemp(prefix="ace_jchk_")
-                try:
-                    cp = subprocess.run(
-                        [javac_exe, "-proc:none", "-d", tmp_out, raw_path],
-                        capture_output=True,
-                        text=True,
-                        encoding="utf-8",
-                        errors="replace",
-                        timeout=8.0,
-                        creationflags=cf,
-                    )
-                    if cp.returncode != 0:
-                        syntax_pat = re.compile(
-                            r"(?i)error:\s*(?:.*expected|illegal|unclosed|reached end of file|"
-                            r"not a statement|invalid method declaration|orphaned|<identifier>)"
-                        )
-                        hits = [ln.strip() for ln in (cp.stderr or "").splitlines() if syntax_pat.search(ln)]
-                        if hits:
+                        diag_text = f"JSONSyntaxError: {exc}"[:1200]
+                elif ext in (".py", ".pyw"):
+                    try:
+                        compile(src, raw_path, "exec")
+                    except SyntaxError as exc:
+                        if (exc.msg or "") == "'await' outside function" and (
+                            b"PyCF_ALLOW_TOP_LEVEL_AWAIT" in src or os.path.basename(raw_path) == "ace_branch_runner.py"
+                        ):
+                            import ast
+                            try:
+                                compile(src, raw_path, "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
+                                exc = None  # type: ignore[assignment]
+                            except SyntaxError as exc2:
+                                exc = exc2
+                        if exc is not None:
+                            lineno = exc.lineno or 0
+                            offset = exc.offset or 0
+                            msg = exc.msg or str(exc)
                             status = "error"
-                            diag_text = " ; ".join(hits[:3])[:1200]
-                finally:
-                    shutil.rmtree(tmp_out, ignore_errors=True)
-        elif ext in (".c", ".cc", ".cpp", ".cxx"):
-            import shutil
-            import subprocess
-            cl_exe = shutil.which("cl")
-            if cl_exe:
-                cf = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-                cp = subprocess.run(
-                    [cl_exe, "/nologo", "/Zs", "/std:c++20", "/utf-8", raw_path],
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=8.0,
-                    creationflags=cf,
-                )
-                if cp.returncode != 0:
-                    syn_pat = re.compile(r"error C(?:1004|1075|2001|2017|2059|2143|2144|2146):")
-                    hits = [ln.strip() for ln in (cp.stdout + "\n" + cp.stderr).splitlines() if syn_pat.search(ln)]
-                    if hits:
+                            diag_text = f"SyntaxError L{lineno}:{offset}: {msg}"[:1200]
+                    except ValueError as exc:
                         status = "error"
-                        diag_text = " ; ".join(hits[:3])[:1200]
+                        diag_text = f"ValueError: {exc}"[:1200]
+                    if status == "clean":
+                        import shutil
+                        import subprocess
+                        ruff_exe = shutil.which("ruff")
+                        if ruff_exe and not _is_superseded():
+                            cf = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                            cp = subprocess.run(
+                                [ruff_exe, "check", "--select", "E9,F63,F7,F82", "--no-cache", "--output-format", "concise", raw_path],
+                                stdin=subprocess.DEVNULL,
+                                capture_output=True,
+                                text=True,
+                                encoding="utf-8",
+                                errors="replace",
+                                timeout=3.5,
+                                creationflags=cf,
+                            )
+                            if cp.returncode != 0:
+                                err_lines = [
+                                    ln.strip() for ln in (cp.stdout or "").splitlines()
+                                    if ln.strip() and not ln.startswith("Found ")
+                                ]
+                                if err_lines:
+                                    status = "error"
+                                    diag_text = " ; ".join(err_lines[:3])[:1200]
+                elif ext == ".toml":
+                    try:
+                        import tomllib  # Python 3.11+ stdlib
+                        tomllib.loads(src.decode("utf-8"))
+                    except ImportError:
+                        pass
+                    except Exception as exc:
+                        status = "error"
+                        diag_text = f"TOMLDecodeError: {exc}"[:1200]
+                elif ext == ".xml":
+                    import xml.etree.ElementTree as ET
+                    try:
+                        ET.fromstring(src.decode("utf-8"))
+                    except Exception as exc:
+                        status = "error"
+                        diag_text = f"XMLParseError: {exc}"[:1200]
+                elif ext in (".ps1", ".psm1"):
+                    import shutil
+                    import subprocess
+                    ps_exe = shutil.which("pwsh") or shutil.which("powershell.exe") or shutil.which("powershell")
+                    if ps_exe and not _is_superseded():
+                        cf = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                        env = dict(os.environ)
+                        env["ACE_DIAG_PATH"] = raw_path
+                        ps_cmd = (
+                            "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;"
+                            "$t=$null;$e=$null;"
+                            "[void][System.Management.Automation.Language.Parser]::ParseFile($env:ACE_DIAG_PATH,[ref]$t,[ref]$e);"
+                            "if($e -and $e.Count -gt 0){"
+                            "foreach($x in $e | Select-Object -First 3){"
+                            "Write-Output ('L'+$x.Extent.StartLineNumber+':'+$x.Extent.StartColumnNumber+': '+$x.Message)"
+                            "};exit 1};exit 0"
+                        )
+                        cp = subprocess.run(
+                            [ps_exe, "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
+                            stdin=subprocess.DEVNULL,
+                            capture_output=True,
+                            text=True,
+                            encoding="utf-8",
+                            errors="replace",
+                            env=env,
+                            timeout=4.0,
+                            creationflags=cf,
+                        )
+                        if cp.returncode != 0:
+                            hits = [ln.strip() for ln in (cp.stdout or cp.stderr or "").splitlines() if ln.strip()]
+                            if hits:
+                                status = "error"
+                                diag_text = " ; ".join(hits[:3])[:1200]
+                elif ext in (".js", ".mjs", ".cjs"):
+                    # Offline Tree-sitter javascript parser is primary: catches BOTH broken ESM & CJS
+                    # with 0 subprocess spawns (Node.js v24 `node --check` silently returns rc=0 on broken ESM .js!)
+                    if _load_diag_ts_parser("javascript") is not None:
+                        status, diag_text = _check_treesitter_syntax(src, ext, "javascript")
+                    else:
+                        import shutil
+                        import subprocess
+                        node_exe = shutil.which("node")
+                        if node_exe and not _is_superseded():
+                            cf = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                            cp = subprocess.run(
+                                [node_exe, "--check", raw_path],
+                                stdin=subprocess.DEVNULL,
+                                capture_output=True,
+                                text=True,
+                                encoding="utf-8",
+                                errors="replace",
+                                timeout=3.5,
+                                creationflags=cf,
+                            )
+                            if cp.returncode != 0:
+                                err_txt = (cp.stderr or cp.stdout or "").strip()
+                                if err_txt:
+                                    status = "error"
+                                    diag_text = " ".join(err_txt.splitlines()[:4])[:1200]
+                elif ext in _DIAG_TS_EXT_TO_LANG:
+                    lang = _DIAG_TS_EXT_TO_LANG[ext]
+                    status, diag_text = _check_treesitter_syntax(src, ext, lang)
+                    if status == "clean" and ext == ".go":
+                        import shutil
+                        import subprocess
+                        gofmt_exe = shutil.which("gofmt")
+                        if gofmt_exe and not _is_superseded():
+                            cf = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                            cp = subprocess.run(
+                                [gofmt_exe, "-e", raw_path],
+                                stdin=subprocess.DEVNULL,
+                                capture_output=True,
+                                text=True,
+                                encoding="utf-8",
+                                errors="replace",
+                                timeout=3.5,
+                                creationflags=cf,
+                            )
+                            if cp.returncode != 0:
+                                hits = [ln.strip() for ln in (cp.stderr or "").splitlines() if ln.strip()]
+                                if hits:
+                                    status = "error"
+                                    diag_text = " ; ".join(hits[:3])[:1200]
+                    elif status == "clean" and ext in (".vert", ".frag", ".comp", ".vsh", ".fsh"):
+                        txt_head = src[:4096].decode("utf-8", errors="replace")
+                        if "#version" in txt_head and "#include" not in txt_head:
+                            import shutil
+                            import subprocess
+                            glv = shutil.which("glslangValidator")
+                            stage_map = {".vert": "vert", ".vsh": "vert", ".frag": "frag", ".fsh": "frag", ".comp": "comp"}
+                            stage = stage_map.get(ext, "")
+                            if glv and stage and not _is_superseded():
+                                cf = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                                cp = subprocess.run(
+                                    [glv, "-S", stage, raw_path],
+                                    stdin=subprocess.DEVNULL,
+                                    capture_output=True,
+                                    text=True,
+                                    encoding="utf-8",
+                                    errors="replace",
+                                    timeout=3.5,
+                                    creationflags=cf,
+                                )
+                                if cp.returncode != 0:
+                                    hits = [ln.strip() for ln in (cp.stdout + "\n" + cp.stderr).splitlines() if "ERROR:" in ln]
+                                    if hits:
+                                        status = "error"
+                                        diag_text = " ; ".join(hits[:3])[:1200]
     except Exception:
         status = "clean"
         diag_text = ""
 
+    # Double Stale-Worker CAS Check #2: strict atomic WHERE mutated_at_ns = ?
     con = None
     try:
         con = sqlite3.connect(state_db_path, timeout=5.0, isolation_level=None)
         con.execute("PRAGMA busy_timeout=5000")
         con.execute("PRAGMA synchronous=NORMAL")
-        con.execute("BEGIN IMMEDIATE")
-        con.execute(
-            "UPDATE pending_edit_diags SET status = ?, diag_text = ? "
-            "WHERE cid = ? AND norm_path = ? AND mutated_at_ns = ?",
-            (status, diag_text, cid, norm_path, mutated_at_ns),
-        )
-        con.execute("COMMIT")
+        for _attempt in range(8):
+            try:
+                con.execute("BEGIN IMMEDIATE")
+                con.execute(
+                    "UPDATE pending_edit_diags SET status = ?, diag_text = ? "
+                    "WHERE cid = ? AND norm_path = ? AND mutated_at_ns = ?",
+                    (status, diag_text, cid, norm_path, mutated_at_ns),
+                )
+                con.execute("COMMIT")
+                break
+            except sqlite3.OperationalError:
+                if con.in_transaction:
+                    try:
+                        con.execute("ROLLBACK")
+                    except Exception:
+                        pass
+                time.sleep(0.01)
     except Exception:
         if con is not None and con.in_transaction:
             try:
@@ -3976,10 +4963,14 @@ def handle_pre_invocation(payload: dict[str, Any], cfg: dict[str, Any]) -> dict[
                     "model": stats["model"],
                 })
 
-        # Velocity-Aware Predictive Pre-Cliff Guard (transcript_full.jsonl 1 MiB tail + GATE 2B Guardrail #2)
+        # Adaptive EWMA Predictive Pre-Cliff Guard + Tool-Bloat Attribution + Exploratory Streak
         precliff_on = bool(ov.get("precliff_175k_enabled", cfg.get("precliff_175k_enabled", True)))
         precliff_tok = int(ov.get("precliff_175k_tokens", cfg.get("precliff_175k_tokens", 175000)))
-        cliff_ev: dict[str, Any] = {"alert": False, "level": 0, "effective_pt": eff, "projected_next": eff, "reason": ""}
+        cliff_ev: dict[str, Any] = {
+            "alert": False, "level": 0, "effective_pt": eff, "projected_next": eff,
+            "reason": "", "bpt_ema": float(st.get("bpt_ema", 3.1) or 3.1),
+            "exploratory_streak": int(st.get("exploratory_streak", 0)), "is_new_pr_step": False,
+        }
         if precliff_on:
             c_pr_step = int(cliff_tail["last_pr_step"]) if cliff_tail["found_pr"] else last_gen
             c_last_pt = int(cliff_tail["last_pt"]) if cliff_tail["found_pr"] else pt
@@ -3995,9 +4986,48 @@ def handle_pre_invocation(payload: dict[str, Any], cfg: dict[str, Any]) -> dict[
                 pending_tool_bytes=c_pending,
                 effective_cp=effective_cp,
                 direct_floor=precliff_tok,
+                pr_tool_calls=cliff_tail.get("pr_tool_calls"),
             )
 
-        # ROOT INTERACTIVE CHATS: 100% unrestricted 512k power (+ Predictive Pre-Cliff PCSC v2 + Model C Purgatory Radar)
+        c_bpt = max(2.4, min(4.2, float(cliff_ev.get("bpt_ema", 3.1) or 3.1)))
+        l_tool_name = str(cliff_tail.get("largest_tool_name") or "")
+        l_tool_bytes = int(cliff_tail.get("largest_tool_bytes") or 0)
+        bloat_note = ""
+        if l_tool_bytes >= 16384 and l_tool_name:
+            kb_in = max(1, (l_tool_bytes + 512) // 1024)
+            est_k = max(1, int(round(l_tool_bytes / (c_bpt * 1000.0))))
+            bloat_note = (
+                f" Turn inflow: {l_tool_name} (+{kb_in} KB / ~{est_k}k tok) — "
+                f"prefer mcp_ace_read(mode='contract'|'symbol') or targeted StartLine/EndLine."
+            )
+
+        bloat_warn_b = int(ov.get("tool_bloat_warn_bytes", cfg.get("tool_bloat_warn_bytes", 65536)))
+        bloat_standalone_msg = ""
+        if (
+            not post_cp_msg
+            and not cliff_ev["alert"]
+            and cliff_ev.get("is_new_pr_step")
+            and bloat_warn_b > 0
+            and l_tool_bytes >= bloat_warn_b
+            and l_tool_name in ("read_file", "run_command")
+            and not _check_and_mark_warned(con, cid, f"tool_bloat:{effective_cp}")
+        ):
+            kb_in = max(1, (l_tool_bytes + 512) // 1024)
+            est_k = max(1, int(round(l_tool_bytes / (c_bpt * 1000.0))))
+            log_event({
+                "event": "tool_bloat_inflow_notice",
+                "cid": cid[:12],
+                "tool": l_tool_name,
+                "kb": kb_in,
+                "est_k": est_k,
+                "effective_cp": effective_cp,
+            })
+            bloat_standalone_msg = (
+                f"[ACE Context Inflow Notice]: Last turn loaded {l_tool_name} (+{kb_in} KB / ~{est_k}k tok). "
+                f"Prefer mcp_ace_read(mode='contract'|'symbol') or targeted StartLine/EndLine/filters to preserve 1x KV runway."
+            )
+
+        # ROOT INTERACTIVE CHATS: 100% unrestricted 512k power (+ Adaptive Pre-Cliff PCSC v2.1 + Model C Purgatory Radar)
         if not is_subagent:
             precliff_msg = ""
             if cliff_ev["alert"] and not post_cp_msg:
@@ -4021,19 +5051,24 @@ def handle_pre_invocation(payload: dict[str, Any], cfg: dict[str, Any]) -> dict[
                     "gen_idx": last_gen,
                     "model": stats["model"],
                 })
+                tier_desc = (
+                    f"approaching 200k 2x tier (~{200000 - eff_p:,} tok headroom)"
+                    if eff_p < 200000
+                    else f"crossed 200k 2x tier (+{eff_p - 200000:,} tok over cliff)"
+                )
                 if lvl == 1:
                     precliff_msg = (
                         f"[ACE Predictive Pre-Cliff Advisory L1]: Effective context ~{eff_p:,} tok "
-                        f"(projected next ~{proj_p:,} tok, approaching 200k 2x pricing tier). "
+                        f"(projected next ~{proj_p:,} tok, {tier_desc}). "
                         f"Full 512k remains 100% unlocked — NEVER rush, compress reasoning, or skip verification. "
-                        f"At your next natural completed milestone, consider mcp_ace_memory(action='pack_handoff') (PCSC v2) "
-                        f"+ /compact to reset back to 1x (~20k) with zero amnesia."
+                        f"At your next natural completed milestone, consider mcp_ace_memory(action='pack_handoff') (PCSC v2.1) "
+                        f"+ /compact to reset back to 1x (~20k) with zero amnesia.{bloat_note}"
                     )
                 else:
                     precliff_msg = (
                         f"[ACE Predictive Pre-Cliff Advisory L2]: Effective context ~{eff_p:,} tok "
-                        f"(projected next ~{proj_p:,} tok, imminent 200k 2x tier). Full 512k remains unlocked; "
-                        f"wrap current milestone cleanly or call mcp_ace_memory(action='pack_handoff') (PCSC v2) + /compact when ready."
+                        f"(projected next ~{proj_p:,} tok, {tier_desc}). Full 512k remains unlocked; "
+                        f"wrap current milestone cleanly or call mcp_ace_memory(action='pack_handoff') (PCSC v2.1) + /compact when ready.{bloat_note}"
                     )
 
             purgatory_msg = ""
@@ -4089,6 +5124,8 @@ def handle_pre_invocation(payload: dict[str, Any], cfg: dict[str, Any]) -> dict[
                 root_steps.append({"ephemeralMessage": read_batch_msg})
             if precliff_msg:
                 root_steps.append({"ephemeralMessage": precliff_msg})
+            elif bloat_standalone_msg:
+                root_steps.append({"ephemeralMessage": bloat_standalone_msg})
             if purgatory_msg:
                 root_steps.append({"ephemeralMessage": purgatory_msg})
             if root_steps:
@@ -4144,6 +5181,32 @@ def handle_pre_invocation(payload: dict[str, Any], cfg: dict[str, Any]) -> dict[
         if post_cp_msg and eff < soft:
             return {"injectSteps": sub_prefix_steps + [{"ephemeralMessage": post_cp_msg}]}
 
+        exp_turns_lim = int(ov.get("exploratory_streak_advisory_turns", cfg.get("exploratory_streak_advisory_turns", 12)))
+        exp_min_tok = int(ov.get("exploratory_streak_min_tokens", cfg.get("exploratory_streak_min_tokens", 120000)))
+        exp_streak_msg = ""
+        if (
+            not post_cp_msg
+            and cliff_ev.get("is_new_pr_step")
+            and exp_turns_lim > 0
+            and int(cliff_ev.get("exploratory_streak", 0)) >= exp_turns_lim
+            and int(cliff_ev.get("effective_pt", eff)) >= exp_min_tok
+            and eff < soft
+            and not _check_and_mark_warned(con, cid, f"exp_streak:{effective_cp}")
+        ):
+            estk = int(cliff_ev.get("exploratory_streak", 0))
+            ept_s = int(cliff_ev.get("effective_pt", eff))
+            log_event({
+                "event": "subagent_exploratory_streak_advisory",
+                "cid": cid[:12],
+                "streak": estk,
+                "effective_pt": ept_s,
+                "effective_cp": effective_cp,
+            })
+            exp_streak_msg = (
+                f"[QuotaGuard Exploratory Streak Advisory]: {estk} consecutive read/search turns without edits or delivery "
+                f"(~{ept_s:,} tok). Batch remaining lookups via mcp_ace_vm or begin synthesizing findings; full 512k remains 100% unlocked."
+            )
+
         if cliff_ev["alert"] and eff < soft:
             lvl = int(cliff_ev["level"])
             eff_p = int(cliff_ev["effective_pt"])
@@ -4163,13 +5226,26 @@ def handle_pre_invocation(payload: dict[str, Any], cfg: dict[str, Any]) -> dict[
                 "gen_idx": last_gen,
                 "model": stats["model"],
             })
+            tier_desc = (
+                f"approaching 200k 2x tier (~{200000 - eff_p:,} tok headroom)"
+                if eff_p < 200000
+                else f"crossed 200k 2x tier (+{eff_p - 200000:,} tok over cliff)"
+            )
             msg_cliff = (
                 f"[QuotaGuard Predictive Telemetry L{lvl}]: Effective context ~{eff_p:,} tok "
-                f"(projected next ~{proj_p:,} tok, approaching 200k 2x tier). "
+                f"(projected next ~{proj_p:,} tok, {tier_desc}). "
                 f"Prefer batch mcp_ace_read(root=..., items=[...], mode='contract'|'symbol'), mcp_ace_graph(action='bundle'|'manifest'), "
-                f"and co-batch final write_file + send_message; NEVER cut short required verification — full 512k remains unlocked."
+                f"and co-batch final write_file + send_message; NEVER cut short required verification — full 512k remains unlocked.{bloat_note}"
             )
-            return {"injectSteps": sub_prefix_steps + [{"systemMessage": {"systemMessage": msg_cliff}}]}
+            out_steps = sub_prefix_steps + [{"systemMessage": {"systemMessage": msg_cliff}}]
+            if exp_streak_msg:
+                out_steps.append({"systemMessage": {"systemMessage": exp_streak_msg}})
+            return {"injectSteps": out_steps}
+
+        if bloat_standalone_msg and eff < soft:
+            sub_prefix_steps.append({"systemMessage": {"systemMessage": bloat_standalone_msg}})
+        if exp_streak_msg and eff < soft:
+            sub_prefix_steps.append({"systemMessage": {"systemMessage": exp_streak_msg}})
 
         if not precliff_on and adv_160k > 0 and eff >= adv_160k and eff < soft and not st["advisory_160k_warned"]:
             con.execute(
@@ -4596,7 +5672,7 @@ def _should_route_subagent_to_flash(
     args: dict[str, Any], def_meta: dict[str, Any] | None = None
 ) -> tuple[bool, str]:
     """
-    Zero-downgrade v6.0 precedence (0/575 FP downgrades on historical replay):
+    Zero-downgrade precedence (0/575 FP downgrades on historical replay):
       1. Explicit non-'inherit' Model -> KEEP
       2. TypeName == 'image-generator' -> KEEP
       3. EXPLICIT_FULL_MODEL_RE -> KEEP
@@ -4799,7 +5875,7 @@ def handle_pre_tool_use(payload: dict[str, Any], cfg: dict[str, Any]) -> dict[st
         st = _ensure_branch_jail_state(con, cid, st, transcript_path, last_user_input)
         pending_overwrite: dict[str, Any] = {}
 
-        # v4.0 Bugfix (Pillar 4): Sync CHECKPOINT BEFORE Section 0 so a compacted subagent
+        # Sync CHECKPOINT BEFORE Section 0 so a compacted subagent
         # IMMEDIATELY disarms subagent_hard_brake and is never stuck bricked post-compaction!
         brake_on = bool(ov.get("subagent_hard_exploration_brake", cfg.get("subagent_hard_exploration_brake", True)))
         if st["subagent_hard_brake"] and brake_on:
@@ -4833,7 +5909,7 @@ def handle_pre_tool_use(payload: dict[str, Any], cfg: dict[str, Any]) -> dict[st
                 ),
             }
 
-        # 0b. ACE v6.0 HARD Branch Path-Jail for edit_file and write_file (primary workspace clobbering is impossible!)
+        # 0b. HARD Branch Path-Jail for edit_file and write_file (primary workspace clobbering is impossible!)
         if tname == "edit_file":
             if st["has_branch_jail"]:
                 jres = _enforce_branch_jail_file_op(cid, tname, str(args.get("Path") or "").strip(), st)
@@ -4865,7 +5941,7 @@ def handle_pre_tool_use(payload: dict[str, Any], cfg: dict[str, Any]) -> dict[st
                 return {"decision": "allow", "overwrite": {"EnableMCPTools": True}}
             return {"decision": "allow"}
 
-        # 1b0. ACE v7.0/v8.0 mcp_ace_vm isolation & Branch Path-Jail enforcement (MBR-3 + GATE 2A P0-1)
+        # 1b0. mcp_ace_vm isolation & Branch Path-Jail enforcement
         if tname == "mcp_ace_vm":
             vm_mode = str(args.get("mode") or "query").strip().lower()
             if vm_mode != "query":
@@ -4915,7 +5991,7 @@ def handle_pre_tool_use(payload: dict[str, Any], cfg: dict[str, Any]) -> dict[st
                     log_event({"event": "branch_jail_vm_branch_forced", "cid": cid[:12], "branch_id": bid, "mode": vm_mode})
                     pending_overwrite["branch_id"] = bid
 
-        # 1b. GATE-2 PIN #1: HARD DENY mcp_ace_exec for read-only subagents + v6.0/v7.0/v8.0 Branch Path-Jail enforcement (GATE 2A P0-A, P0-3)
+        # 1b. HARD DENY mcp_ace_exec for read-only subagents + Branch Path-Jail enforcement
         # NB #1: On allow, fall through to Section 8 loop breaker!
         if tname == "mcp_ace_exec":
             is_ro, ro_reason = _resolve_caller_ro_with_cache(con, cid, st, payload, transcript_path)
@@ -5243,7 +6319,7 @@ def handle_pre_tool_use(payload: dict[str, Any], cfg: dict[str, Any]) -> dict[st
                     })
                     return {"decision": "allow", "overwrite": {"model": fast_model}}
                 if not _check_and_mark_warned(con, cid, f"swarm_add:{wname}"):
-                    # ACE v6.0 invariant: NEVER return token-increasing PreToolUse deny when swarm_fast_model is unconfigured!
+                    # Invariant: NEVER return token-increasing PreToolUse deny when swarm_fast_model is unconfigured!
                     log_event({"event": "swarm_add_advisory_telemetry", "cid": cid[:12], "worker": wname})
                 return {"decision": "allow"}
 
@@ -5303,7 +6379,7 @@ def handle_pre_tool_use(payload: dict[str, Any], cfg: dict[str, Any]) -> dict[st
                                         "decision": "deny",
                                         "reason": (
                                             f"QuotaGuard cold-cache guard: subagent '{recipient[:8]}' holds {rtoks:,} tokens "
-                                            f"and has been idle for {idle_sec // 60} min (past Gemini Neon's ~50-min KV cache "
+                                            f"and has been idle for {idle_sec // 60} min (past the ~50-min KV cache "
                                             f"window — waking it risks burning ~{rtoks:,} FULL UNCACHED tokens!). Spawn a fresh "
                                             f"subagent with a concise handoff brief (~10k tokens, ~{max(2, rtoks // 10000)}x cheaper, "
                                             f"same full model power), or repeat this exact send_message if its in-memory state is irreplaceable."
@@ -5680,7 +6756,7 @@ def handle_pre_tool_use(payload: dict[str, Any], cfg: dict[str, Any]) -> dict[st
                         # so repeating an exact read_file call ONCE is ALWAYS guaranteed to succeed!
                         text_retry_key = f"text_retry_ok:{norm_p}:{sig}:{req_s}:{req_e}:{req_bo}"
                         if not _is_warned(con, cid, text_retry_key):
-                            # 7a. Giant unranged text/log/JSONL advisory (>28 KB AND >450 lines; v8.0 Zero Context Truncation: non-blocking!)
+                            # 7a. Giant unranged text/log/JSONL advisory (>28 KB AND >450 lines; non-blocking!)
                             max_unr_b = int(ov.get("max_unranged_text_bytes_warn", cfg.get("max_unranged_text_bytes_warn", 28672)))
                             max_unr_l = int(ov.get("max_unranged_text_lines_warn", cfg.get("max_unranged_text_lines_warn", 450)))
                             if is_unranged and max_unr_b > 0 and fsize > max_unr_b:
@@ -5706,7 +6782,7 @@ def handle_pre_tool_use(payload: dict[str, Any], cfg: dict[str, Any]) -> dict[st
                                             )
                                             st["read_batch_pending"] = 1
 
-                            # 7a2. Cross-agent duplicate file read telemetry (ACE v6.0 invariant: NEVER return token-increasing PreToolUse deny!)
+                            # 7a2. Cross-agent duplicate file read telemetry (NEVER return token-increasing PreToolUse deny!)
                             if (
                                 bool(ov.get("cross_agent_read_advisory_enabled", cfg.get("cross_agent_read_advisory_enabled", False)))
                                 and fsize >= 8192
@@ -5898,6 +6974,12 @@ def main() -> None:
     mode = sys.argv[1] if len(sys.argv) > 1 else ""
     if mode == "--edit-diag-worker":
         _run_edit_diag_worker(sys.argv[2:])
+        return
+    if mode == "--async-edit-diag" and len(sys.argv) >= 6:
+        # Compat alias: --async-edit-diag <cid> <raw_path> <mutated_at_ns> <state_db>
+        _cid_a, _raw_a, _ts_a, _db_a = sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
+        _norm_a = os.path.normcase(os.path.abspath(_raw_a))
+        _run_edit_diag_worker([_db_a, _cid_a, _norm_a, _raw_a, _ts_a])
         return
     try:
         raw = sys.stdin.buffer.read().decode("utf-8", errors="replace")

@@ -1,6 +1,6 @@
 {
   "name": "ace_branch",
-  "description": "ACE v6.0 Branch-and-Merge isolated orchestration library (investigate, implement, compete).",
+  "description": "AntiLimity v0.1.1 (ACE) Branch-and-Merge isolated orchestration library (investigate, implement, compete).",
   "entry": "__init__.py",
   "args": {
     "type": "object",
@@ -9,7 +9,7 @@
         "type": "string",
         "enum": ["investigate", "implement", "compete"],
         "default": "implement",
-        "description": "Execution mode: read-only parallel hypotheses (investigate), single isolated branch (implement), or 2-3 competing branches with deterministic verify and Neon critic judge (compete)."
+        "description": "Execution mode: read-only parallel hypotheses (investigate), single isolated branch (implement), or 2-3 competing branches with deterministic verify and adversarial critic judge (compete)."
       },
       "goal": {
         "type": "string",

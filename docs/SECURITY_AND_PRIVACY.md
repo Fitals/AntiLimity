@@ -1,6 +1,6 @@
 # Security & Privacy Architecture
 
-AntiLimity (`v0.1.0`) is designed under a **100% local, zero-telemetry, defense-in-depth** security model. Every claim in this document is verifiable directly in the repository source code and enforced by automated adversarial regression tests (`tests/test_core_and_security.py`).
+AntiLimity (`v0.1.1`) is designed under a **100% local, zero-telemetry, defense-in-depth** security model. Every claim in this document is verifiable directly in the repository source code and enforced by automated adversarial regression suites (`tests/test_core_and_security.py` and `tests/test_v011_stress_and_gates.py`).
 
 ---
 
@@ -20,10 +20,10 @@ AntiLimity (`v0.1.0`) is designed under a **100% local, zero-telemetry, defense-
 
 ## 2. Static-CRT Native Binary Transparency (`quota_guard_fast.exe`)
 
-The Git repository commits **100% pure, auditable source code** (zero `.exe`, `.pyd`, or `.dll` binaries in Git — see `payload/scripts/README_BINARIES.md`). The prebuilt native hook dispatcher `quota_guard_fast.exe` shipped inside GitHub Release archives (`AntiLimity-v0.1.0-win64.zip`, accompanied by `SHA256SUMS.txt`) is built transparently by GitHub Actions (`.github/workflows/ci.yml`) from `payload/scripts/src/quota_guard_fast.cpp` using `payload/scripts/src/build_fast.bat` with strict MSVC static-CRT flags:
+The Git repository commits **100% pure, auditable source code** (zero `.exe`, `.pyd`, or `.dll` binaries in Git — see `payload/scripts/README_BINARIES.md`). The prebuilt native hook dispatcher `quota_guard_fast.exe` shipped inside GitHub Release archives (`AntiLimity-v0.1.1-win64.zip`, accompanied by `SHA256SUMS.txt` and `vendor_py312/MANIFEST.sha256`) is built transparently by GitHub Actions (`.github/workflows/ci.yml`) from `payload/scripts/src/quota_guard_fast.cpp` using `payload/scripts/src/build_fast.bat` with strict MSVC static-CRT and zero-PDB flags:
 
 ```bat
-cl /nologo /O2 /std:c++20 /MT /utf-8 /EHsc /W4 /Fo"%OBJ%" "%SRC%" /link /OUT:"%OUT%" winsqlite3.lib bcrypt.lib
+cl /nologo /O2 /std:c++20 /MT /utf-8 /EHsc /W4 /Fo"%OBJ%" "%SRC%" /link /DEBUG:NONE /OPT:REF /OPT:ICF /OUT:"%OUT%" winsqlite3.lib bcrypt.lib
 ```
 
 ### Verifiable 3-DLL PE32+ Import Surface
@@ -37,6 +37,7 @@ Inspecting the PE32+ Import Address Table (IAT) of `quota_guard_fast.exe` (enfor
 | `KERNEL32.dll` | Standard Win32 file, process, high-resolution time (`GetSystemTimePreciseAsFileTime`), locale case-folding (`LCMapStringEx`), and path (`GetModuleFileNameW`, `GetEnvironmentVariableW`, `CreateProcessW`) APIs |
 
 - **Zero VC++ Redistributable dependencies** (`VCRUNTIME140*`, `MSVCP140*`, `ucrtbase.dll` are statically linked via `/MT`).
+- **Zero `.pdb` / build-host path leaks** (enforced by `/DEBUG:NONE` and audited automatically by `scripts/check_repo_hygiene.py --check-exe`).
 - **Zero network DLL imports** (no `WS2_32.dll`, `WINHTTP.dll`, `WININET.dll`, or `DNSAPI.dll`).
 - **Zero hardcoded user paths** (dynamic runtime resolution via `GetModuleFileNameW`, `GetEnvironmentVariableW(L"USERPROFILE")`, and `GetTempPathW`).
 - **Reproducible local build:** Anyone with Visual Studio Build Tools can recompile `quota_guard_fast.exe` locally in ~2 seconds via `payload\scripts\src\build_fast.bat` (or switch `hooks.json` to pure-Python `quota_guard_runner.py` with zero native `.exe` execution).
@@ -50,7 +51,7 @@ Inspecting the PE32+ Import Address Table (IAT) of `quota_guard_fast.exe` (enfor
 flowchart TD
     Call["Agent Tool Invocation\n(exec patch_verify | vm | read_file | edit_file)"]
     Fast["Layer 1: C++20 quota_guard_fast.exe\nCanonical UTF-8 SHA-256 | Fail-Closed Type/Key/Float Checks"]
-    Slow["Layer 2: Python quota_guard.py\nBranch Path-Jail | RO Subagent Enforcement | 57-Vector Cmd Guard"]
+    Slow["Layer 2: Python quota_guard.py\nBranch Path-Jail | RO Subagent Enforcement | 69-Vector Cmd Guard"]
     MCP["Layer 3: ace_mcp.py + ace_vm.py Host Broker\nAtomic patch_verify | Reparse/Junction Block | CoW Tombstones"]
     Worker["Layer 4: Isolated Subprocess Workers\nWin32 Job Object (256 MiB, ActiveProcessLimit=1)\nPEP 578 sys.addaudithook | 1.5s Hard-Killed ReDoS Worker"]
 
@@ -62,32 +63,30 @@ flowchart TD
     MCP --> Worker
 ```
 
-### 3.1 `exec(action="patch_verify")` Security Boundary (`57/57` Attack Vectors Blocked)
+### 3.1 `exec(action="patch_verify")` & Branch Execution Security Boundary (SEC-1 / SEC-2 / SEC-3)
 
-Both `quota_guard.py` (dedicated `action == "patch_verify"` branch inside `PreToolUse`, never falling through to default `else:`) and `ace_vm.AtomicPatchAndVerify` enforce identical validation rules with **zero divergence** verified across `57/57` adversarial red-team payloads:
+Both `quota_guard.py` (dedicated `action == "patch_verify"` branch inside `PreToolUse`) and `ace_vm.AtomicPatchAndVerify` (`_validate_and_split_cmd` run unconditionally on ALL sessions, jailed or non-jailed) enforce identical **strict positive** validation rules with **zero divergence**:
 
-1. **Strict Positive Executable & Unclustered Flag Allowlist:**
-   - Allowed executable families (strictly bare names — **no** slashes, backslashes, drive letters, or `..` in `tokens[0]`):
+1. **Strict Positive Executable & Unclustered Flag Allowlist (9 Command Families):**
+   - Allowed executable families (strictly bare names — **no** slashes, backslashes, drive letters, `@responsefile`, `/` switches, or `..` in `tokens[0]`):
      - `python` / `python3` / `python.exe` **only** with `-m {unittest, pytest, py_compile}` (`python -c` and arbitrary scripts are rejected).
-     - `javac` / `javac.exe` **only** with mandatory `-proc:none` (disabling compile-time annotation-processor code execution).
-     - `cargo` / `cargo.exe` **only** with `check` or `test`.
-     - `go` / `go.exe` **only** with `test`.
-     - `npm` / `npm.cmd` **only** with `test` (strict script identifier regex).
-   - Explicitly blocks shell interpreters (`cmd`, `powershell`, `pwsh`, `bash`, `sh`, `zsh`, `wsl`, `wscript`, `cscript`, `mshta`, `rundll32`, `reg`, `schtasks`, `certutil`, `bitsadmin`), shell/batch metacharacters (`&&`, `||`, `;`, `|`, `&`, `>`, `<`, `` ` ``, `\r`, `\n`, `$(`, `%`, `!`, `^`), clustered short flags (e.g., `-vssub_junc`), and code-execution flags (`pytest -p`/`-o`, `go --toolexec`/`--overlay`).
-2. **System-`PATH`-Only Resolution Outside Jail and Repo:**
-   - Resolves bare executables exclusively from absolute directories on `PATH` that lie **outside both `active_root` and `repo_root`**.
-   - Neutralizes Windows `CreateProcessW` current-working-directory hijacking (e.g., a malicious `npm.cmd`, `cargo.exe`, or `python.exe` planted inside the repository or branch jail).
-3. **`javac @argfile` Blocked Everywhere:**
-   - Rejects any `@`-prefixed token anywhere in a `javac` invocation (including after `-d` or quoted forms), preventing indirect flag/path injection through compiler argument files.
-4. **Reparse-Point / NTFS Junction Containment & Recursive Subtree Scan:**
-   - `_is_reparse_or_link()` checks `os.path.islink`, `os.path.isjunction`, and Windows `FILE_ATTRIBUTE_REPARSE_POINT` (`0x0400`) via `os.lstat` / `GetFileAttributesW`, paired with `os.path.realpath()` containment on **every existing ancestor** of every edit path and path-like command argument (for both existing and newly created files).
-   - Rejects drive-relative paths (`C:evil.py`), Windows device prefixes (`\\?\`, `\\.\`), NTFS Alternate Data Streams (`file.py:stream`), NUL bytes, and `..` escapes (except exact `go test ./...`).
-   - Performs a recursive subtree scan (`_scan_no_reparse_subtree`) before `unittest` discovery flags (`-s`, `-t`, `-k`, `-p`, or implicit discovery) so hidden NTFS junctions nested inside the test tree cannot be traversed.
-   - Enforces `iso_kind == "readonly"` denial and read-only subagent denial (`caller_is_ro != 0`).
+     - `javac` / `javac.exe` **only** with mandatory `-proc:none` and zero `@argfile` tokens anywhere.
+     - `cargo` / `cargo.exe` **only** with `check`, `test`, or `clippy` (positive flag allowlist; after `--`, strictly `-D`/`-W`/`-A`/`-F` + safe lint identifier; blocks `--config`).
+     - `go` / `go.exe` **only** with `test` or `vet` (positive flag allowlist; blocks `-vettool`/`--vettool`, `-exec`/`--exec`, `-toolexec`, `-overlay`, `-modfile`, `-C`, `-gcflags`).
+     - `npm` / `npm.cmd` **only** with `test` or strict safe script identifier.
+     - `tsc` / `tsc.cmd` **only** via system `PATH` outside `repo_root`/`jail_root` (explicitly rejecting in-repo `node_modules/.bin/tsc`), requiring `--noEmit` with a strict positive flag allowlist (blocks `--incremental`, `--tsBuildInfoFile`, `--generateTrace`, `--watch`, `--build`, `--outDir`, `@rsp`).
+     - `dotnet` / `dotnet.exe` **only** with `test` or `build` and mandatory `--no-restore`, strict positive flag allowlist (blocks `@rsp`, `/p:`, `-p:`, `--property`, `-t:`, `-bl:`, `--binaryLogger`, `-o`/`--output`, `--results-directory`, `--settings`, `--diag`).
+   - Explicitly blocks shell interpreters (`cmd`, `powershell`, `pwsh`, `bash`, `sh`, `zsh`, `wsl`, `wscript`, `cscript`, `mshta`, `rundll32`, `reg`, `schtasks`, `certutil`, `bitsadmin`) and shell/batch metacharacters.
+2. **System-`PATH`-Only Resolution & Companion-Dir Wrapper Integrity (SEC-2):**
+   - Resolves bare executables exclusively from absolute directories on `PATH` lying **outside both `active_root` and `repo_root`** with `NoDefaultCurrentDirectoryInExePath=1`, neutralizing CWD hijacking (e.g. a planted `python.exe`, `.\pytest.bat`, or `npm.cmd`).
+   - In `ace_branch._resolve_isolated_executable()`, path-qualified binaries are rejected EXCEPT repo wrappers (`gradlew`, `gradlew.bat`, `mvnw`, `mvnw.cmd`) ONLY when: (a) `ace_common.is_reparse_or_link()` is `False` on the wrapper AND companion directory (`gradle/wrapper` or `.mvn/wrapper`), (b) zero staged/added/modified entries exist in the branch for the wrapper OR any file inside the companion directory, AND (c) every file in the wrapper + companion directory matches `repo_root`'s unmodified SHA-256 byte-for-byte (blocking both modified `./gradlew` and staged trojan `gradle-wrapper.jar`).
+3. **Fail-Closed Reparse/Junction Containment, ADS/Device Rejection & Gate-4 TOCTOU Guard (SEC-1):**
+   - Shared `ace_common.is_reparse_or_link()` checks Win32 `FILE_ATTRIBUTE_REPARSE_POINT` (`0x0400`) and fails closed (`True`) on unreadable existing paths; `ace_common.has_unsafe_win_name_or_ads()` rejects Win32 reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1-9`, `LPT1-9`) and NTFS Alternate Data Streams (`:`).
+   - `merge_branch` re-verifies reparse points AND `verify_patch_sha256` against staged bytes immediately before every Gate-4 write or unlink, neutralizing time-of-check-to-time-of-use (TOCTOU) attacks.
+4. **Subprocess Secret Stripping (SEC-3):**
+   - Both `AtomicPatchAndVerify._run_auto_check()` and `.apply()` execute verification commands inside `_build_safe_subprocess_env()` with `NoDefaultCurrentDirectoryInExePath=1`, stripping API keys, OAuth tokens, GitHub PATs, and cloud credentials from the child process environment.
 5. **Atomic Writes & Guaranteed SHA-256 Rollback:**
-   - Writes through a temporary file in the target directory followed by atomic `os.replace`, preserving original UTF-8 BOM and exact per-line `\r\n` / `\n` line endings.
-   - Wraps apply + verify inside `try / except (TimeoutExpired, OSError, Exception)` with byte-exact SHA-256 restoration of every modified file and deletion of any newly created files on syntax error, test failure, timeout, or OS error.
-   - In CoW branches, unstaged edits stage into `jail_root` while keeping the primary `repo_root` strictly untouched.
+   - Writes through a temporary file + atomic `os.replace`, preserving original UTF-8 BOM and exact per-line `\r\n` / `\n` line endings, with guaranteed SHA-256 rollback on syntax error, test failure, timeout, or OS error (plus zero-write `cmd="dry_run"` preview).
 
 ### 3.2 `ace_vm` Host-Broker & Worker Sandbox Isolation
 
@@ -106,23 +105,23 @@ Both `quota_guard.py` (dedicated `action == "patch_verify"` branch inside `PreTo
 4. **Artifact Output Containment (`C.write_artifact`):**
    - Restricted strictly to non-executable text/data extensions (`.md`, `.txt`, `.json`, `.csv`) inside the caller's own conversation scratch directory or `%TEMP%\ace_vm_artifacts\`, explicitly denying `%TEMP%\agy_quota_guard`, `%TEMP%\ace_branches`, other conversations' directories, and all executable/script extensions.
 
-### 3.3 C++20 <-> Python Fail-Closed Parity & Concurrency Guards
+### 3.3 C++20 <-> Python Fail-Closed Parity, Edge Hardening & Corrupt-DB Self-Heal (SEC-4 / SEC-5)
 
 1. **Byte-Exact Canonical UTF-8 SHA-256 Loop Hashing:**
-   - C++20 `SerializeCanonicalJsonUtf8` and Python `json.dumps(args, sort_keys=True, ensure_ascii=False, separators=(",", ":"))` produce 100% byte-identical SHA-256 digests across ASCII, Cyrillic, CJK, emoji, UTF-16 surrogate pairs, control escapes, unsorted Unicode keys, `-0`, and arbitrary-precision integers.
-2. **Strict Fail-Closed Delegation (`DELEGATE_PY:*`):**
-   - `quota_guard_fast.exe` **never** guesses on ambiguous inputs. It immediately delegates to Python `quota_guard.py` whenever it detects:
+   - C++20 `SerializeCanonicalJsonUtf8` and Python `json.dumps(args, sort_keys=True, ensure_ascii=False, separators=(",", ":"))` produce 100% byte-identical SHA-256 digests across ASCII, Cyrillic, CJK, emoji, UTF-16 surrogate pairs, control escapes, unsorted Unicode keys, `-0`, arbitrary-precision integers, and `run_command` `"toolSummary"` stripping.
+2. **Strict Fail-Closed Delegation (`DELEGATE_PY:*`, SEC-4):**
+   - `quota_guard_fast.exe` **never** guesses on ambiguous inputs. It immediately delegates to Python `quota_guard.py` on:
      - Any floating-point JSON number token (`.`/`e`/`E` -> `DELEGATE_PY:float_arg_hash`)
+     - Invalid UTF-8 sequences (`MB_ERR_INVALID_CHARS` / `WC_ERR_INVALID_CHARS` -> `DELEGATE_PY:invalid_utf8`)
      - Invalid or lone UTF-16 surrogate escapes (`DELEGATE_PY:invalid_surrogate`)
-     - Duplicate JSON object keys (`DELEGATE_PY:duplicate_json_key`)
-     - Non-string guard fields (`mode`, `branch_id`, `path`, `last_user_input`, `transcript_path`)
-     - Stdin exceeding `8 MiB` (`DELEGATE_PY:stdin_truncated`)
-     - Jailed sessions where `mcp_ace_vm` omits or mismatches `branch_id`, or `mcp_ace_exec` / `edit_file` hits a jailed conversation
-     - Unknown or read-only caller privileges (`caller_is_ro != 0`, default `-1` -> `DELEGATE_PY:exec_caller_ro_or_unknown` — never caching `caller_is_ro = 0` without verified write authority)
-     - Transcript-head `[ACE_BRANCH_JAIL:]` tags or non-default `quota_guard_config.json` overrides
-3. **Monotonic Stale-Worker Guard (`PostToolUse(edit_file)`):**
-   - Stamps every edit with `GetSystemTimePreciseAsFileTime` wrapped in a SQLite `BEGIN IMMEDIATE` monotonic `MAX(?, COALESCE((SELECT MAX(mutated_at_ns) FROM ...), 0) + 1)` expression on `pending_edit_diags` and `ON CONFLICT(norm_path) DO UPDATE` on `file_mutations`.
-   - Background syntax-check workers update results using `WHERE cid = ? AND norm_path = ? AND mutated_at_ns = ?`. If a newer edit supersedes an in-flight syntax check, the stale worker's `UPDATE` affects `0` rows and cannot poison subsequent turns with outdated errors.
+     - 64-bit integer overflow (`DELEGATE_PY:int64_overflow`)
+     - Duplicate JSON object keys (`DELEGATE_PY:duplicate_json_key`) or objects exceeding 512 keys (neutralizing quadratic DoS)
+     - Non-string guard fields or non-boolean `write_file.Overwrite` (e.g. string `"true"`)
+     - Missing/incomplete Turn-0 `transcript_full.jsonl` line 0 (`jail_line0_checked` stays `0` until a complete `\n`-terminated JSON line 0 confirms no `[ACE_BRANCH_JAIL:]` tag; `send_message` delegates fail-closed on missing line 0)
+     - Jailed sessions (`has_branch_jail != 0`) on `mcp_ace_exec`, `edit_file`, `write_file`, `run_command`, or `mcp_ace_vm` with omitted/mismatched `branch_id`, and unknown/read-only caller privileges (`caller_is_ro != 0`)
+3. **Atomic Corrupt-DB Triplet Self-Heal (SEC-5) & Double Stale-Worker CAS Guard:**
+   - On `SQLITE_CORRUPT` or `SQLITE_NOTADB` (whether caused by corrupted `state.db` header OR corrupted `-wal` frames), `quota_guard_fast.exe` closes handles, atomically quarantines/removes the full triplet (`state.db` -> `state.db.corrupt.<ts>`, `state.db-wal` -> `state.db-wal.corrupt.<ts>`, `state.db-shm` -> unlink, keeping max 3 `.corrupt.*` files), rebuilds fresh WAL `user_version = 9` schema, and retries cleanly in 1 call.
+   - Async post-edit diagnostics check `mutated_at_ns` before spawning any subprocess AND enforce `WHERE cid = ? AND norm_path = ? AND mutated_at_ns = ?` on final `UPDATE`, preventing stale workers from overwriting newer edits.
 
 ---
 
@@ -130,7 +129,7 @@ Both `quota_guard.py` (dedicated `action == "patch_verify"` branch inside `PreTo
 
 | Threat Vector | Primary Controls | Verification |
 | :--- | :--- | :--- |
-| Arbitrary command execution via `patch_verify` | Positive bare-exe & unclustered flag allowlist, `PATH`-outside-root resolution, `javac -proc:none`, `@argfile` block | `57/57` red-team parity tests (`quota_guard` == `ace_vm`) |
+| Arbitrary command execution via `patch_verify` | Positive bare-exe & unclustered flag allowlist, `PATH`-outside-root resolution, `javac -proc:none`, `@argfile` block | `69/69` core attack vectors (`test_core_and_security.py`) + `97` C++/Python parity & allowlist vectors (`G6`) |
 | Path traversal / NTFS junction / ADS escape | `_is_reparse_or_link` + `realpath` on all ancestors & discovery subtrees, drive-relative/ADS/device-path rejection | Automated junction/symlink/ADS probes |
 | Branch CoW tombstone leakage on Windows NTFS | `_norm_tombstone_key` case-fold + trailing-dot/space stripping across both `G.*` and `S.*` | Automated 15-variant tombstone leak suite |
 | Catastrophic ReDoS freezing MCP server | Static nested-quantifier filter + `1.5 s` hard-killed `python -I -S` child worker + `2 MiB`/binary cap | Automated exponential & polynomial ReDoS kill probes |

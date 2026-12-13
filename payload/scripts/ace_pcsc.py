@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""ACE v8.0 Proof-Carrying State Capsule (PCSC v2) & Zero-Token Out-of-Band Recovery.
+"""AntiLimity v0.1.1 Proof-Carrying State Capsule (PCSC v2.1) & Zero-Token Out-of-Band Recovery.
 
 Capabilities:
   - pack_handoff(...) / build_pcsc(...): Promote ALL seen_files (`lines`, `symbol`,
     `contract`, `read_file`, `outline`) + focus_files via AST `enclosing_symbols_for_range()`
     with exact `[Lstart-Lend]` + `body_sha1`, auto-embed 0-LLM-token Core Contract Cards
-    (`ace_contracts`), evict 47% duplicate JSON from Markdown (store structured JSON in SQLite
-    `handoff_capsules`), write full ~11.8 KB 10-card capsule atomically to
-    `<artifacts_dir>/ACE_HANDOFF_<id>.md`, and enforce STRICT HARD <= 9,400 B inline cutoff.
+    (with `[guards: ...]` & literal/flag `const_val`), factor shared path prefixes (`@base:`),
+    evict duplicate JSON from Markdown (stored in SQLite `handoff_capsules`), write full
+    10-card capsule atomically to `<artifacts_dir>/ACE_HANDOFF_<id>.md`, and enforce
+    STRICT HARD <= 8,400 B inline cutoff (guaranteeing <= 9,200 B brief with 0 `@h:xx` spills!).
   - extract_out_of_band(cid, ...): Recover structured state from cold/stale Antigravity
     conversations with ZERO LLM tokens spent.
   - verify_pcsc(handoff_id_or_text, ...): Pre-flight re-verify all body_sha1, mtime/size,
@@ -40,9 +41,16 @@ import ace_common
 import ace_contracts
 import ace_outliner
 
-PCSC_SCHEMA_VERSION = "2.0"
-MAX_PCSC_INLINE_BYTES = 9_400  # STRICT HARD CUTOFF (GATE 2B P0-1 & Guardrail #4, < MAX_MCP_UTF8_BYTES=9600)
+PCSC_SCHEMA_VERSION = "2.1"
+MAX_PCSC_INLINE_BYTES = 8_400  # STRICT HARD CUTOFF (PCSC v2.1 <= 8,400 B -> guaranteed <= 9,200 B brief, 0 @h:xx spills!)
 MAX_PCSC_FULL_ARTIFACT_BYTES = 12_200
+
+
+def _resolve_state_db() -> Path:
+    """Resolve active ace_state.db path, dynamically honoring ACE_CACHE_DIR env override."""
+    if str(os.environ.get("ACE_CACHE_DIR", "") or "").strip():
+        return ace_common.resolve_ace_cache_dir() / "ace_state.db"
+    return Path(ace_common.ACE_STATE_DB)
 AG_BASE_DIRS = [
     Path.home() / ".gemini" / "antigravity",
     Path.home() / ".gemini" / "antigravity-ide",
@@ -65,8 +73,8 @@ _SECRET_RE = re.compile(
     r"(?:oauth_token|access_token|refresh_token|api_key|client_secret|password|cookie)\s*[:=]\s*['\"]?[^\s'\",;}{]{8,}"
     r")"
 )
-_MANIFEST_FENCE_RE = re.compile(r"```json\s*(\{[^\n]*\"pcsc\"\s*:\s*\"[12]\.0\"[\s\S]*?\})\s*```")
-_PCSC2_TAG_RE = re.compile(r"<!--\s*PCSC/2\.0\s+id=([A-Za-z0-9_-]+)\b")
+_MANIFEST_FENCE_RE = re.compile(r"```json\s*(\{[^\n]*\"pcsc\"\s*:\s*\"[12]\.[01]\"[\s\S]*?\})\s*```")
+_PCSC2_TAG_RE = re.compile(r"<!--\s*PCSC/2\.[01]\s+id=([A-Za-z0-9_-]+)\b")
 _EXIT_CODE_RE = re.compile(r"Command exited with code (-?\d+)")
 _ACE_EXEC_RE = re.compile(r"EXEC run_id=(\S+)\s+(rc=(-?\d+)|TIMEOUT)")
 _ACE_DIAGNOSE_RE = re.compile(r"(?m)^\[ace_diagnose\s+([^\]]+)\]")
@@ -513,12 +521,15 @@ def _render_pcsc_v2_card(
                     fmods = f.get("modifiers") or []
                     fm = _compact_mods(fmods)
                     ft = _short_type(f.get("type") or "", outer_name)
-                    finit = str(f.get("init") or "")
+                    finit = str(f.get("const_val") or f.get("init") or "")
                     show_init = bool(finit) and (
-                        (not f.get("clinit_hazard"))
-                        and ("static" in fmods and "final" in fmods and len(finit) <= 10 and "new " not in finit)
+                        bool(f.get("const_val"))
+                        or (
+                            (not f.get("clinit_hazard"))
+                            and ("static" in fmods and "final" in fmods and len(finit) <= 10 and "new " not in finit)
+                        )
                     )
-                    init_s = f"={finit[:14]}" if show_init else ""
+                    init_s = f"={finit[:22]}" if show_init else ""
                     bit = f"{f['line']}:{fm} {ft} {f['name']}{init_s}"
                     allow_unbounded = (not strict_cap) and ((not t.get("is_nested")) or f.get("clinit_hazard"))
                     if allow_unbounded or (f_used + _utf8_len(bit) + 8 <= f_budget):
@@ -591,7 +602,14 @@ def _render_pcsc_v2_card(
                     comp_p = "()"
                 else:
                     comp_p = "(..)"
-                bit = f"{m['start_line']}-{m['end_line']}:{mm} {ret_s}{m['name']}{comp_p}"
+                guards_m = m.get("guards") or []
+                g_tag = ""
+                if guards_m:
+                    g_bits = [f"L{g.get('line')}:{str(g.get('cond') or '')[:22]}->{g.get('action')}" for g in guards_m[:2]]
+                    g_tag = f"[g:{';'.join(g_bits)}]"
+                bit = f"{m['start_line']}-{m['end_line']}:{mm} {ret_s}{m['name']}{comp_p}{g_tag}"
+                if g_tag and m_used + _utf8_len(bit) + 8 > m_budget:
+                    bit = f"{m['start_line']}-{m['end_line']}:{mm} {ret_s}{m['name']}{comp_p}"
                 if m_used + _utf8_len(bit) + 8 <= m_budget:
                     chosen.append((int(m["start_line"]), bit))
                     m_used += _utf8_len(bit) + 1
@@ -1011,11 +1029,12 @@ def _render_pcsc_v2_markdown(
     unk_cnt = int(ver_info.get("unknown") or 0)
     unk_part = f", {unk_cnt} UNKNOWN" if unk_cnt else ""
     header_lines = [
-        f"# PCSC Proof-Carrying State Capsule (`{ho_id}`)",
+        f"# PCSC v{PCSC_SCHEMA_VERSION} Proof-Carrying State Capsule (`{ho_id}`)",
         f"- **Source**: `{source_mode}` | `cid={root_cid}` | `ts={now_iso}` | **{git_hdr}**",
         f"- **Repo**: `{repo_root or '-'}` (`{repo_id or '-'}`) | **Verify**: `{ver_info['fresh']}/{ver_info['total']} FRESH`, "
         f"`{ver_info['stale']} STALE`, `{ver_info['missing']} MISSING`{unk_part} ({ver_info['elapsed_ms']:.2f} ms; "
-        f"{symbol_anchored_files}/{max(1, total_anchor_files)} AST-anchored; JSON in SQLite `handoff_capsules`, 0 LLM tok)",
+        f"{symbol_anchored_files}/{max(1, total_anchor_files)} AST-anchored; 0 dup JSON, 0 LLM tok)",
+        "- **Stage-2 Rule**: Anchors & contract cards below are SHA-1 verified — do NOT re-read full Stage-1 markdown prose or FRESH files unless editing or auditing an unlisted line range.",
     ]
     if artifact_path:
         header_lines.append(f"- **Full 10-Card Capsule Artifact**: `{artifact_path}`")
@@ -1079,7 +1098,7 @@ def _render_pcsc_v2_markdown(
         if rel not in hotspot_set:
             sec_anchor_lines.append(line_str)
 
-    pref_note = f" (`{common_pref}`)" if common_pref else ""
+    pref_note = f" (`@base: {common_pref}`)" if common_pref else ""
     extra_sections: list[tuple[str, list[str]]] = []
     if open_tasks:
         extra_sections.append((f"OPEN TASKS ({len(open_tasks)})", [f"- [ ] {_clean_oneline(t, 220)}" for t in open_tasks[:12]]))
@@ -1112,7 +1131,7 @@ def _render_pcsc_v2_markdown(
     if artifacts:
         extra_sections.append((f"BRAIN ARTIFACTS ({len(artifacts)})", [f"- `{a}`" for a in artifacts[:6]]))
 
-    trailer = f"\n<!-- PCSC/2.0 id={ho_id} store=sqlite:handoff_capsules anchors={len(compact_anchors)} -->"
+    trailer = f"\n<!-- PCSC/{PCSC_SCHEMA_VERSION} id={ho_id} store=sqlite:handoff_capsules anchors={len(compact_anchors)} -->"
     trailer_b = _utf8_len(trailer)
 
     def _assemble_with_budget(target_cap: int, allow_full_cards: bool) -> str:
@@ -1289,10 +1308,10 @@ def build_pcsc(
         repo_id, canon_repo = ace_common.ace_repo_id(base_root)
 
     own_con = con is None
-    db = con if con is not None else ace_common.open_sqlite_wal(ace_common.ACE_STATE_DB, init_wal=True)
+    db = con if con is not None else ace_common.open_sqlite_wal(_resolve_state_db(), init_wal=True)
     try:
         if own_con or not db.in_transaction:
-            ace_common.ensure_ace_state_v6_schema(db)
+            ace_common.ensure_ace_state_schema(db)
             _ensure_handoffs_table(db)
 
         mutations = _load_mutations_map(db)
@@ -1475,11 +1494,22 @@ def build_pcsc(
         contracts_map: dict[str, dict[str, Any]] = {}
         contract_order: list[str] = []
         ccache: ace_contracts.ContractCache | None = None
+        ccache_owned = False
         if canon_repo and os.path.isdir(canon_repo):
             try:
-                ccache = ace_contracts.ContractCache(canon_repo, db_path=contracts_db_path)
+                if contracts_db_path is None and not ace_common.is_ephemeral_repo_path(canon_repo):
+                    ccache = ace_common.get_hot_repo_registry().get_or_create(
+                        canon_repo,
+                        "contract_cache",
+                        lambda: ace_contracts.ContractCache(canon_repo),
+                    )
+                    ccache_owned = False
+                else:
+                    ccache = ace_contracts.ContractCache(canon_repo, db_path=contracts_db_path)
+                    ccache_owned = True
             except Exception:
                 ccache = None
+                ccache_owned = False
 
         def _get_file_contract(abs_p: str, disp_p: str) -> dict[str, Any] | None:
             if disp_p in contracts_map:
@@ -1668,7 +1698,7 @@ def build_pcsc(
                 seen_mode=str(mode or ""),
             )
 
-        if ccache is not None:
+        if ccache is not None and ccache_owned:
             ccache.close()
 
         # Cross-file <clinit> hazard propagation (2-pass superclass fixed point)
@@ -1898,7 +1928,7 @@ def pack_handoff(
     contracts_db_path: str | Path | None = None,
     save: bool = True,
 ) -> dict[str, Any]:
-    """Canonical ACE v8.0 PCSC v2 pack_handoff entrypoint (strict <= 9,400 B inline + atomic disk artifact)."""
+    """Canonical AntiLimity v0.1.1 PCSC v2.1 pack_handoff entrypoint (strict <= 8,400 B inline + atomic disk artifact)."""
     return build_pcsc(
         root_cid=root_cid,
         repo_root=repo_root,
@@ -2519,7 +2549,7 @@ def _extract_manifest_from_input(
     raw = str(handoff_id_or_text or "").strip()
     if not raw:
         return "", None
-    eff_db = Path(db_path) if db_path is not None else ace_common.ACE_STATE_DB
+    eff_db = Path(db_path) if db_path is not None else _resolve_state_db()
 
     def _lookup_id_in_db(ho_id: str) -> dict[str, Any] | None:
         if not eff_db.is_file():
@@ -2630,7 +2660,7 @@ def verify_pcsc(
     is_git, _, cur_head = _read_git_head_fast(eff_repo) if eff_repo else (False, "", "")
     git_changed = bool(rec_head and cur_head and rec_head != cur_head)
 
-    eff_state_db = Path(db_path) if db_path is not None else ace_common.ACE_STATE_DB
+    eff_state_db = Path(db_path) if db_path is not None else _resolve_state_db()
     mutations: dict[str, int] = {}
     if eff_state_db.is_file():
         con = ace_common.open_sqlite_wal(eff_state_db, init_wal=False)
@@ -2690,7 +2720,7 @@ def format_verify_report(ver: dict[str, Any]) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="AntiLimity v0.1.0 PCSC Proof-Carrying State Capsule CLI")
+    ap = argparse.ArgumentParser(description="AntiLimity v0.1.1 PCSC v2.1 Proof-Carrying State Capsule CLI")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p_ext = sub.add_parser("extract", help="Zero-token out-of-band PCSC extraction from a conversation ID")
@@ -2705,7 +2735,7 @@ def main(argv: list[str] | None = None) -> int:
     p_ver.add_argument("--repo", default="", help="Optional repo root override")
     p_ver.add_argument("--json", action="store_true", help="Emit JSON result")
 
-    p_bld = sub.add_parser("build", help="Build live PCSC v1 capsule from ace_state.db")
+    p_bld = sub.add_parser("build", help="Build live PCSC v2.1 capsule from ace_state.db")
     p_bld.add_argument("root_cid", help="Root conversation ID")
     p_bld.add_argument("--repo", default="", help="Repo root path")
     p_bld.add_argument("--summary", default="", help="Executive summary")

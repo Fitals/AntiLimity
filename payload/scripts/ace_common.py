@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
-"""Shared ACE v8.0 utilities: unified repo identity, SQLite WAL+incremental vacuum,
-cache LRU pruning, portable vendor_py312/venv Tree-sitter loading, BufferedAceStatePool,
-symbol-body hashing, Virtual Context Handles (@h:xx), and strict UTF-8 byte clamping.
+"""Shared AntiLimity v0.1.1 (ACE) utilities: unified repo identity, source-aware
+directory filtering, fail-closed security helpers, file-level repo fingerprinting,
+handle-safe HotRepoCacheRegistry, hardened SQLite WAL + incremental vacuum,
+cache LRU pruning, portable vendor_py312/venv Tree-sitter loading,
+BufferedAceStatePool, symbol-body hashing, Virtual Context Handles (@h:xx),
+and strict UTF-8 byte clamping.
 """
 
 from __future__ import annotations
@@ -11,9 +14,11 @@ import collections
 import hashlib
 import importlib
 import os
+import random
 import re
 import site
 import sqlite3
+import stat
 import sys
 import tempfile
 import threading
@@ -24,22 +29,67 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import quote
 
+ACE_VERSION: str = "0.1.1"
+
 SCRIPTS_DIR = Path(__file__).resolve().parent
-ACE_CACHE_DIR = SCRIPTS_DIR / "ace_cache"
-ACE_STATE_DB = ACE_CACHE_DIR / "ace_state.db"
-ACE_PIDS_DIR = ACE_CACHE_DIR / "pids"
+
+
+def resolve_ace_cache_dir() -> Path:
+    """Resolve ACE cache directory, honoring non-empty ACE_CACHE_DIR env override."""
+    raw = str(os.environ.get("ACE_CACHE_DIR", "") or "").strip()
+    if raw:
+        return Path(os.path.abspath(os.path.expanduser(raw)))
+    return SCRIPTS_DIR / "ace_cache"
+
+
+ACE_CACHE_DIR: Path = resolve_ace_cache_dir()
+ACE_STATE_DB: Path = ACE_CACHE_DIR / "ace_state.db"
+ACE_PIDS_DIR: Path = ACE_CACHE_DIR / "pids"
 ACE_VENV_DIR = SCRIPTS_DIR / ".venv_ace"
 ACE_BRANCHES_DIR = Path(tempfile.gettempdir()) / "ace_branches"
+
+
+def refresh_cache_paths(cache_dir: str | Path | None = None) -> tuple[Path, Path, Path]:
+    """Recompute module-level ACE_CACHE_DIR, ACE_STATE_DB, and ACE_PIDS_DIR."""
+    global ACE_CACHE_DIR, ACE_STATE_DB, ACE_PIDS_DIR
+    resolved = Path(os.path.abspath(os.path.expanduser(os.fspath(cache_dir)))) if cache_dir is not None else resolve_ace_cache_dir()
+    ACE_CACHE_DIR = resolved
+    ACE_STATE_DB = resolved / "ace_state.db"
+    ACE_PIDS_DIR = resolved / "pids"
+    return ACE_CACHE_DIR, ACE_STATE_DB, ACE_PIDS_DIR
+
 
 DEFAULT_MAX_REPO_CACHES = 12
 DEFAULT_MAX_CACHE_BYTES = 250 * 1024 * 1024  # 250 MiB
 
-# ACE v8.0 Virtual Context Handles & strict MCP UTF-8 transport cap (LOCKED — GATE 2B P0-1)
-# Safely under Antigravity's binary-verified 10,240 B tool-output-max-bytes ceiling.
+# Virtual Context Handles (@h:xx) & strict MCP UTF-8 transport cap.
+# Safely under Antigravity's verified 10,240 B tool-output-max-bytes ceiling.
 MAX_MCP_UTF8_BYTES = 9_600
 DEFAULT_MAX_HANDLES = 200
 DEFAULT_MAX_HANDLES_BYTES = 25 * 1024 * 1024  # 25 MiB
 _HANDLE_AUTO_RE = re.compile(r"^@h:(\d+)$")
+
+# Canonical source-tree-aware directory skip sets (shared across all walkers)
+ALWAYS_SKIP_DIRS: frozenset[str] = frozenset({
+    ".git", ".hg", ".svn", "node_modules", "__pycache__", ".gradle",
+    ".venv", ".venv_ace", "venv", ".idea", ".vs", ".vscode", "ace_cache",
+    ".mypy_cache", ".pytest_cache", ".ruff_cache", ".next", ".nuxt",
+    "coverage", "cmake-build-debug", "cmake-build-release", ".cache",
+})
+BUILD_ROOT_SKIP_DIRS: frozenset[str] = frozenset({
+    "target", "build", "dist", "out", "bin", "obj", "run", "logs",
+})
+SOURCE_ANCESTOR_NAMES: frozenset[str] = frozenset({
+    "src", "sources", "app", "pkg", "crates", "lib",
+})
+
+_FILE_ATTRIBUTE_REPARSE_POINT: int = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+_WIN_RESERVED_STEMS: frozenset[str] = frozenset({
+    "con", "prn", "aux", "nul",
+    *(f"com{i}" for i in range(1, 10)),
+    *(f"lpt{i}" for i in range(1, 10)),
+})
+_HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
 
 _TS_LOCK = threading.Lock()
 _TS_LOADED = False
@@ -73,15 +123,118 @@ _HANDLES_SCHEMA_READY: set[str] = set()
 _HANDLES_SCHEMA_COLS: dict[str, set[str]] = {}
 
 
-def norm_path_key(path: str) -> str:
+def norm_path_key(path: str | Path) -> str:
     """Canonical Windows case-folded path matching Win32 LCMapStringEx(INVARIANT, LOWERCASE)."""
-    return os.path.normcase(os.path.abspath(path)).rstrip("\\/")
+    return os.path.normcase(os.path.abspath(os.fspath(path))).rstrip("\\/")
 
 
-def find_git_root_fast(path: str) -> str | None:
+def should_skip_dir(dir_name: str, rel_parts_lower: tuple[str, ...] = ()) -> bool:
+    """Return True if directory `dir_name` under ancestor parts `rel_parts_lower` should be skipped.
+
+    Always skips VCS, dependency, IDE, and cache directories in ALWAYS_SKIP_DIRS.
+    Skips build-root directories (target, build, dist, out, bin, obj, run, logs) ONLY when
+    no ancestor in `rel_parts_lower` is in SOURCE_ANCESTOR_NAMES (src, sources, app, pkg, crates, lib).
+    """
+    low = str(dir_name or "").lower()
+    if not low:
+        return False
+    if low in ALWAYS_SKIP_DIRS:
+        return True
+    if low in BUILD_ROOT_SKIP_DIRS:
+        if not rel_parts_lower:
+            return True
+        return not any(str(p).lower() in SOURCE_ANCESTOR_NAMES for p in rel_parts_lower)
+    return False
+
+
+def is_reparse_or_link(path: str | Path) -> bool:
+    """Fail-closed detection of symlinks, NTFS junctions, and Win32 reparse points.
+
+    Returns False ONLY for non-existent paths (FileNotFoundError/NotADirectoryError) or
+    verified normal files/directories. Fails closed (True) on PermissionError or any
+    unexpected probe error on an existing path.
+    """
+    if not path:
+        return False
+    p_str = os.fspath(path)
+    if not p_str:
+        return False
+    # Strip trailing slash (except drive root) so lstat inspects the link/junction itself on Windows.
+    p_clean = p_str
+    if len(p_clean) > 1 and p_clean[-1] in ("\\", "/"):
+        stripped = p_clean.rstrip("\\/")
+        if len(stripped) == 2 and stripped[1] == ":":
+            p_clean = stripped + "\\"
+        elif stripped:
+            p_clean = stripped
+    try:
+        st = os.lstat(p_clean)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
+
+    if stat.S_ISLNK(st.st_mode):
+        return True
+
+    attrs = getattr(st, "st_file_attributes", None)
+    if attrs is not None:
+        if attrs & _FILE_ATTRIBUTE_REPARSE_POINT:
+            return True
+    elif os.name == "nt":
+        try:
+            import ctypes
+            w_attrs = ctypes.windll.kernel32.GetFileAttributesW(p_clean)
+            if w_attrs == 0xFFFFFFFF:
+                return True
+            if w_attrs & _FILE_ATTRIBUTE_REPARSE_POINT:
+                return True
+        except Exception:
+            return True
+
+    try:
+        if os.path.islink(p_clean):
+            return True
+        isj = getattr(os.path, "isjunction", None)
+        if callable(isj) and isj(p_clean):
+            return True
+    except OSError:
+        return True
+    return False
+
+
+def has_unsafe_win_name_or_ads(rel_posix: str) -> bool:
+    """Return True if `rel_posix` contains NTFS ADS (':'), control chars, traversal ('..'),
+    trailing dots/spaces, or Windows reserved device names (CON, PRN, AUX, NUL, COM1-9, LPT1-9).
+    """
+    if not isinstance(rel_posix, str) or not rel_posix:
+        return True
+    if any(ord(ch) < 32 for ch in rel_posix):
+        return True
+    if ":" in rel_posix:
+        return True
+    if rel_posix.startswith("\\\\") or rel_posix.startswith("//"):
+        return True
+    parts = [seg for seg in re.split(r"[\\/]+", rel_posix) if seg]
+    if not parts or all(seg == "." for seg in parts):
+        return True
+    for seg in parts:
+        if seg == ".":
+            continue
+        if seg == "..":
+            return True
+        if seg.endswith(".") or seg.endswith(" "):
+            return True
+        stem = seg.split(".", 1)[0].rstrip(" ").lower()
+        if stem in _WIN_RESERVED_STEMS:
+            return True
+    return False
+
+
+def find_git_root_fast(path: str | Path) -> str | None:
     """Pure-Python upward .git walk (<0.05 ms; handles both .git dir and worktree .git file)."""
     try:
-        cur = Path(os.path.realpath(os.path.abspath(path)))
+        cur = Path(os.path.realpath(os.path.abspath(os.fspath(path))))
         if cur.is_file():
             cur = cur.parent
         for _ in range(48):
@@ -97,14 +250,165 @@ def find_git_root_fast(path: str) -> str | None:
     return None
 
 
-def ace_repo_id(root: str) -> tuple[str, str]:
-    """Return (repo_id_hex16, canonical_repo_root) unified across ace_graph, ace_fts, ace_state, ace_branch."""
+def read_git_head_fast(repo_root: str | Path, *, short: bool = True) -> str:
+    """Pure-Python (<0.1 ms) Git HEAD commit SHA reader (supports .git dir, worktree file, packed-refs)."""
+    git_top = find_git_root_fast(repo_root)
+    if not git_top:
+        return ""
+    dot_git = Path(git_top) / ".git"
+    git_dir = dot_git
     try:
-        real_p = os.path.realpath(os.path.abspath(root))
+        if dot_git.is_file():
+            raw = dot_git.read_text(encoding="utf-8", errors="replace").strip()
+            if raw.lower().startswith("gitdir:"):
+                gd = raw.split(":", 1)[1].strip()
+                git_dir = (Path(git_top) / gd).resolve() if not os.path.isabs(gd) else Path(gd)
+            else:
+                return ""
+        head_file = git_dir / "HEAD"
+        if not head_file.is_file():
+            return ""
+
+        search_dirs: list[Path] = [git_dir]
+        cd_file = git_dir / "commondir"
+        if cd_file.is_file():
+            cd_rel = cd_file.read_text(encoding="utf-8", errors="replace").strip()
+            if cd_rel:
+                common_dir = (git_dir / cd_rel).resolve() if not os.path.isabs(cd_rel) else Path(cd_rel)
+                if common_dir != git_dir:
+                    search_dirs.append(common_dir)
+
+        head_txt = head_file.read_text(encoding="utf-8", errors="replace").strip()
+        sha = ""
+        for _ in range(4):
+            if not head_txt:
+                return ""
+            if head_txt.lower().startswith("ref:"):
+                ref_name = head_txt.split(":", 1)[1].strip()
+                if not ref_name:
+                    return ""
+                next_txt = ""
+                for sd in search_dirs:
+                    ref_path = sd / ref_name
+                    if ref_path.is_file():
+                        next_txt = ref_path.read_text(encoding="utf-8", errors="replace").strip()
+                        break
+                if next_txt:
+                    head_txt = next_txt
+                    continue
+                for sd in search_dirs:
+                    pr = sd / "packed-refs"
+                    if not pr.is_file():
+                        continue
+                    for ln in pr.read_text(encoding="utf-8", errors="replace").splitlines():
+                        if not ln or ln[0] in ("#", "^"):
+                            continue
+                        parts = ln.split()
+                        if len(parts) >= 2 and parts[1] == ref_name:
+                            sha = parts[0].strip()
+                            break
+                    if sha:
+                        break
+                break
+            sha = head_txt.split()[0]
+            break
+
+        if not sha or not _HEX_SHA_RE.match(sha):
+            return ""
+        return sha[:12].lower() if short else sha.lower()
+    except OSError:
+        return ""
+
+
+def compute_repo_fingerprint(
+    repo_root: str | Path,
+    skip_fn: Callable[[str, tuple[str, ...]], bool] | None = should_skip_dir,
+) -> tuple[str, list[tuple[str, int, int]]]:
+    """Compute a deterministic file-level repo fingerprint via recursive os.scandir.
+
+    Reads (rel_posix, st_mtime_ns, st_size) straight from DirEntry (WIN32_FIND_DATA on
+    Windows NTFS — zero extra stat() syscalls, zero blind burst windows, instant invalidation
+    on external in-place file edits). Skips symlinks, NTFS junctions, and Win32 reparse
+    points, with cycle and depth protection.
+
+    Returns (sha1_hex, [(rel_posix, st_mtime_ns, st_size), ...]) sorted by rel_posix.
+    """
+    root_str = os.path.abspath(os.fspath(repo_root))
+    if not os.path.isdir(root_str):
+        return hashlib.sha1(b"").hexdigest(), []
+
+    files: list[tuple[str, int, int]] = []
+    seen_dev_ino: set[tuple[int, int]] = set()
+    try:
+        rst = os.stat(root_str)
+        if rst.st_ino and rst.st_dev:
+            seen_dev_ino.add((rst.st_dev, rst.st_ino))
+    except OSError:
+        pass
+
+    # Stack entries: (dir_abs_path, rel_prefix_posix, rel_parts_lower, depth)
+    stack: list[tuple[str, str, tuple[str, ...], int]] = [(root_str, "", (), 0)]
+    max_depth = 64
+
+    while stack:
+        cur_dir, rel_prefix, rel_parts_lower, depth = stack.pop()
+        try:
+            sc_it = os.scandir(cur_dir)
+        except OSError:
+            continue
+        with sc_it:
+            for ent in sc_it:
+                name = ent.name
+                try:
+                    if ent.is_symlink():
+                        continue
+                    is_junc = getattr(ent, "is_junction", None)
+                    if callable(is_junc) and is_junc():
+                        continue
+                    st = ent.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+
+                attrs = getattr(st, "st_file_attributes", 0)
+                if attrs & _FILE_ATTRIBUTE_REPARSE_POINT:
+                    continue
+
+                mode = st.st_mode
+                if stat.S_ISLNK(mode):
+                    continue
+
+                if stat.S_ISDIR(mode):
+                    if depth >= max_depth:
+                        continue
+                    if skip_fn is not None and skip_fn(name, rel_parts_lower):
+                        continue
+                    if st.st_ino and st.st_dev:
+                        di = (st.st_dev, st.st_ino)
+                        if di in seen_dev_ino:
+                            continue
+                        seen_dev_ino.add(di)
+                    sub_rel = f"{rel_prefix}/{name}" if rel_prefix else name
+                    stack.append((ent.path, sub_rel, rel_parts_lower + (name.lower(),), depth + 1))
+                elif stat.S_ISREG(mode):
+                    rel_posix = f"{rel_prefix}/{name}" if rel_prefix else name
+                    files.append((rel_posix, int(st.st_mtime_ns), int(st.st_size)))
+
+    files.sort(key=lambda item: item[0])
+    h = hashlib.sha1()
+    for rel, mtime_ns, size in files:
+        h.update(f"{rel}\x00{mtime_ns}\x00{size}\n".encode("utf-8", errors="replace"))
+    return h.hexdigest(), files
+
+
+def ace_repo_id(root: str | Path) -> tuple[str, str]:
+    """Return (repo_id_hex16, canonical_repo_root) unified across ace_graph, ace_fts, ace_state, ace_branch."""
+    raw_root = os.fspath(root)
+    try:
+        real_p = os.path.realpath(os.path.abspath(raw_root))
         if os.path.isfile(real_p):
             real_p = os.path.dirname(real_p)
     except OSError:
-        real_p = os.path.abspath(root)
+        real_p = os.path.abspath(raw_root)
     git_top = find_git_root_fast(real_p)
     anchor = git_top if git_top else real_p
     canon = os.path.normcase(os.path.abspath(anchor)).rstrip("\\/")
@@ -113,9 +417,394 @@ def ace_repo_id(root: str) -> tuple[str, str]:
     return rid, canon
 
 
+def _is_subpath_norm(child_norm: str, parent_norm: str) -> bool:
+    if not child_norm or not parent_norm:
+        return False
+    c = child_norm.rstrip("\\/")
+    p = parent_norm.rstrip("\\/")
+    if c == p:
+        return True
+    return c.startswith(p + os.sep) or c.startswith(p + "/")
+
+
+def is_ephemeral_repo_path(repo_root: str | Path) -> bool:
+    """Return True if `repo_root` lies inside temp or ace_branches and must never be pinned."""
+    if not repo_root:
+        return True
+    raw_str = os.fspath(repo_root)
+    cand_norms: set[str] = {norm_path_key(raw_str)}
+    try:
+        cand_norms.add(norm_path_key(os.path.realpath(os.path.abspath(raw_str))))
+    except OSError:
+        pass
+
+    for cn in cand_norms:
+        parts = [seg for seg in re.split(r"[\\/]+", cn) if seg]
+        if "ace_branches" in parts:
+            return True
+
+    ephemeral_roots: set[str] = set()
+    raw_roots: list[str] = [str(ACE_BRANCHES_DIR)]
+    try:
+        raw_roots.append(tempfile.gettempdir())
+    except Exception:
+        pass
+    for env_k in ("TEMP", "TMP", "TMPDIR"):
+        val = str(os.environ.get(env_k, "") or "").strip()
+        if val:
+            raw_roots.append(val)
+    for rt in raw_roots:
+        ephemeral_roots.add(norm_path_key(rt))
+        try:
+            ephemeral_roots.add(norm_path_key(os.path.realpath(os.path.abspath(rt))))
+        except OSError:
+            pass
+
+    for cn in cand_norms:
+        for er in ephemeral_roots:
+            if _is_subpath_norm(cn, er):
+                return True
+    return False
+
+
+def _close_slot_value(value: Any) -> None:
+    """Best-effort close of SQLite/cache handles held in a HotRepoCacheRegistry slot."""
+    if value is None:
+        return
+    for method_name in ("close", "close_all", "shutdown"):
+        fn = getattr(value, method_name, None)
+        if callable(fn):
+            try:
+                fn()
+            except Exception:
+                pass
+            return
+
+
+class _HotRepoEntry:
+    __slots__ = ("slots", "last_used")
+
+    def __init__(self, now: float) -> None:
+        self.slots: dict[str, Any] = {}
+        self.last_used: float = now
+
+
+def _atexit_close_hot_registry(reg_ref: "weakref.ReferenceType[HotRepoCacheRegistry]") -> None:
+    reg = reg_ref()
+    if reg is not None:
+        try:
+            reg.close_all()
+        except Exception:
+            pass
+
+
+class HotRepoCacheRegistry:
+    """Thread-safe bounded LRU holding warm per-repo cache handles with an idle TTL reaper.
+
+    Handle-safety invariants:
+      - Never pins ephemeral temp or branch directories (`tempfile.gettempdir()`, `ace_branches`),
+        preventing Windows `WinError 32` sharing violations on `shutil.rmtree`.
+      - Closes evicted/expired/replaced/invalidated handles strictly OUTSIDE the registry lock.
+      - Lazy background daemon reaper automatically evicts & closes entries idle > `idle_ttl_sec`.
+      - Automatic `atexit` cleanup registered via weakref.
+    """
+
+    def __init__(
+        self,
+        max_repos: int = 8,
+        idle_ttl_sec: float = 180.0,
+        *,
+        allow_ephemeral: bool = False,
+        register_atexit: bool = True,
+    ) -> None:
+        self.max_repos = max(1, int(max_repos))
+        self.idle_ttl_sec = max(0.01, float(idle_ttl_sec))
+        self.allow_ephemeral = bool(allow_ephemeral)
+        self._lock = threading.RLock()
+        self._entries: collections.OrderedDict[str, _HotRepoEntry] = collections.OrderedDict()
+        self._slot_locks: dict[tuple[str, str], threading.RLock] = {}
+        self._stop_ev = threading.Event()
+        self._reaper_thread: threading.Thread | None = None
+        self._evictions = 0
+        self._reaped = 0
+        self._ephemeral_skips = 0
+        if register_atexit:
+            atexit.register(_atexit_close_hot_registry, weakref.ref(self))
+
+    @staticmethod
+    def _repo_key(repo_root: str | Path) -> str:
+        raw = os.fspath(repo_root)
+        try:
+            return norm_path_key(os.path.realpath(os.path.abspath(raw)))
+        except OSError:
+            return norm_path_key(raw)
+
+    def _should_skip_pin(self, repo_root: str | Path) -> bool:
+        if self.allow_ephemeral:
+            return False
+        return is_ephemeral_repo_path(repo_root)
+
+    def _ensure_reaper_started(self) -> None:
+        # Caller holds self._lock
+        if self._reaper_thread is not None and self._reaper_thread.is_alive():
+            return
+        self._stop_ev.clear()
+        t = threading.Thread(
+            target=self._reaper_loop,
+            name="ace-hot-repo-reaper",
+            daemon=True,
+        )
+        self._reaper_thread = t
+        t.start()
+
+    def _reaper_loop(self) -> None:
+        poll_sec = min(15.0, max(0.02, self.idle_ttl_sec * 0.5))
+        while not self._stop_ev.wait(poll_sec):
+            try:
+                self.reap_idle()
+            except Exception:
+                pass
+
+    def _get_slot_lock(self, repo_key: str, slot: str) -> threading.RLock:
+        sk = (repo_key, slot)
+        with self._lock:
+            lk = self._slot_locks.get(sk)
+            if lk is None:
+                if len(self._slot_locks) > self.max_repos * 16:
+                    stale_keys = [k for k in self._slot_locks if k[0] not in self._entries]
+                    for k in stale_keys:
+                        self._slot_locks.pop(k, None)
+                lk = threading.RLock()
+                self._slot_locks[sk] = lk
+            return lk
+
+    def _pop_expired_locked(self, repo_key: str, now: float, to_close: list[Any]) -> bool:
+        entry = self._entries.get(repo_key)
+        if entry is not None and (now - entry.last_used) > self.idle_ttl_sec:
+            self._entries.pop(repo_key, None)
+            to_close.extend(entry.slots.values())
+            self._reaped += 1
+            return True
+        return False
+
+    def _evict_overflow_locked(self, to_close: list[Any]) -> None:
+        while len(self._entries) > self.max_repos:
+            _old_k, old_entry = self._entries.popitem(last=False)
+            to_close.extend(old_entry.slots.values())
+            self._evictions += 1
+
+    def get(self, repo_root: str | Path, slot: str, default: Any = None) -> Any:
+        """Return cached value for (repo_root, slot) if pinned and within TTL, else `default`."""
+        if self._should_skip_pin(repo_root):
+            return default
+        rk = self._repo_key(repo_root)
+        to_close: list[Any] = []
+        now = time.monotonic()
+        val = default
+        with self._lock:
+            if not self._pop_expired_locked(rk, now, to_close):
+                entry = self._entries.get(rk)
+                if entry is not None:
+                    entry.last_used = now
+                    self._entries.move_to_end(rk)
+                    if slot in entry.slots:
+                        val = entry.slots[slot]
+        for obj in to_close:
+            _close_slot_value(obj)
+        return val
+
+    def set(self, repo_root: str | Path, slot: str, value: Any) -> bool:
+        """Pin `value` under (repo_root, slot). Returns False without pinning for ephemeral paths."""
+        if self._should_skip_pin(repo_root):
+            with self._lock:
+                self._ephemeral_skips += 1
+            return False
+        rk = self._repo_key(repo_root)
+        to_close: list[Any] = []
+        now = time.monotonic()
+        with self._lock:
+            self._pop_expired_locked(rk, now, to_close)
+            entry = self._entries.get(rk)
+            if entry is None:
+                entry = _HotRepoEntry(now)
+                self._entries[rk] = entry
+            else:
+                entry.last_used = now
+                self._entries.move_to_end(rk)
+                old_val = entry.slots.get(slot)
+                if old_val is not None and old_val is not value:
+                    to_close.append(old_val)
+            entry.slots[slot] = value
+            self._evict_overflow_locked(to_close)
+            self._ensure_reaper_started()
+        for obj in to_close:
+            _close_slot_value(obj)
+        return True
+
+    def get_or_create(self, repo_root: str | Path, slot: str, factory: Callable[[], Any]) -> Any:
+        """Return pinned slot value or construct via `factory()`.
+
+        For ephemeral temp/branch paths, calls `factory()` and returns the result WITHOUT
+        pinning it in the registry so callers/GC release OS handles immediately.
+        """
+        if self._should_skip_pin(repo_root):
+            with self._lock:
+                self._ephemeral_skips += 1
+            return factory()
+
+        rk = self._repo_key(repo_root)
+        to_close: list[Any] = []
+        now = time.monotonic()
+        with self._lock:
+            if not self._pop_expired_locked(rk, now, to_close):
+                entry = self._entries.get(rk)
+                if entry is not None and slot in entry.slots:
+                    entry.last_used = now
+                    self._entries.move_to_end(rk)
+                    return entry.slots[slot]
+        for obj in to_close:
+            _close_slot_value(obj)
+        to_close.clear()
+
+        slot_lock = self._get_slot_lock(rk, slot)
+        with slot_lock:
+            now = time.monotonic()
+            with self._lock:
+                if not self._pop_expired_locked(rk, now, to_close):
+                    entry = self._entries.get(rk)
+                    if entry is not None and slot in entry.slots:
+                        entry.last_used = now
+                        self._entries.move_to_end(rk)
+                        return entry.slots[slot]
+            for obj in to_close:
+                _close_slot_value(obj)
+            to_close.clear()
+
+            created = factory()
+
+            now = time.monotonic()
+            with self._lock:
+                self._pop_expired_locked(rk, now, to_close)
+                entry = self._entries.get(rk)
+                if entry is None:
+                    entry = _HotRepoEntry(now)
+                    self._entries[rk] = entry
+                else:
+                    entry.last_used = now
+                    self._entries.move_to_end(rk)
+                    old_val = entry.slots.get(slot)
+                    if old_val is not None and old_val is not created:
+                        to_close.append(old_val)
+                entry.slots[slot] = created
+                self._evict_overflow_locked(to_close)
+                self._ensure_reaper_started()
+            for obj in to_close:
+                _close_slot_value(obj)
+            return created
+
+    def invalidate(self, repo_root: str | Path | None = None, slot: str | None = None) -> int:
+        """Evict and close cached slots for `repo_root` (or all repos if None)."""
+        to_close: list[Any] = []
+        removed = 0
+        with self._lock:
+            if repo_root is None:
+                removed = len(self._entries)
+                for entry in self._entries.values():
+                    to_close.extend(entry.slots.values())
+                self._entries.clear()
+            else:
+                rk = self._repo_key(repo_root)
+                entry = self._entries.get(rk)
+                if entry is not None:
+                    if slot is None:
+                        self._entries.pop(rk, None)
+                        to_close.extend(entry.slots.values())
+                        removed = 1
+                    elif slot in entry.slots:
+                        to_close.append(entry.slots.pop(slot))
+                        removed = 1
+                        if not entry.slots:
+                            self._entries.pop(rk, None)
+        for obj in to_close:
+            _close_slot_value(obj)
+        return removed
+
+    def reap_idle(self, now: float | None = None) -> int:
+        """Evict and close all repos idle longer than `idle_ttl_sec`. Returns evicted repo count."""
+        now_t = time.monotonic() if now is None else float(now)
+        to_close: list[Any] = []
+        evicted_keys: list[str] = []
+        with self._lock:
+            for rk, entry in list(self._entries.items()):
+                if (now_t - entry.last_used) > self.idle_ttl_sec:
+                    evicted_keys.append(rk)
+            for rk in evicted_keys:
+                entry = self._entries.pop(rk, None)
+                if entry is not None:
+                    to_close.extend(entry.slots.values())
+                    self._reaped += 1
+        for obj in to_close:
+            _close_slot_value(obj)
+        return len(evicted_keys)
+
+    def close_all(self) -> int:
+        """Stop the idle reaper and close all pinned handles across every repo."""
+        self._stop_ev.set()
+        t = self._reaper_thread
+        if t is not None and t.is_alive() and threading.current_thread() is not t:
+            t.join(timeout=2.0)
+        to_close: list[Any] = []
+        with self._lock:
+            closed_repos = len(self._entries)
+            for entry in self._entries.values():
+                to_close.extend(entry.slots.values())
+            self._entries.clear()
+            self._slot_locks.clear()
+        for obj in to_close:
+            _close_slot_value(obj)
+        return closed_repos
+
+    def stats(self) -> dict[str, Any]:
+        with self._lock:
+            total_slots = sum(len(e.slots) for e in self._entries.values())
+            return {
+                "repos": len(self._entries),
+                "slots": total_slots,
+                "max_repos": self.max_repos,
+                "idle_ttl_sec": self.idle_ttl_sec,
+                "evictions": self._evictions,
+                "reaped": self._reaped,
+                "ephemeral_skips": self._ephemeral_skips,
+            }
+
+
+_HOT_REPO_REG_LOCK = threading.Lock()
+_HOT_REPO_REGISTRY: HotRepoCacheRegistry | None = None
+
+
+def get_hot_repo_registry() -> HotRepoCacheRegistry:
+    """Return process-singleton HotRepoCacheRegistry (max_repos=8, idle_ttl_sec=180.0)."""
+    global _HOT_REPO_REGISTRY
+    with _HOT_REPO_REG_LOCK:
+        if _HOT_REPO_REGISTRY is None:
+            _HOT_REPO_REGISTRY = HotRepoCacheRegistry(max_repos=8, idle_ttl_sec=180.0)
+        return _HOT_REPO_REGISTRY
+
+
 _SQLITE_INIT_REGISTRY_LOCK = threading.Lock()
 _SQLITE_INIT_PATH_LOCKS: dict[str, threading.Lock] = {}
 _SQLITE_SCHEMA_READY: set[tuple[str, str]] = set()
+
+
+def _sqlite_busy_sleep(attempt: int) -> None:
+    """Bounded jittered sleep for SQLITE_BUSY / SQLITE_LOCKED retry loops."""
+    base = min(0.005 * (attempt + 1), 0.15)
+    time.sleep(base + random.uniform(0.001, 0.015))
+
+
+def _is_sqlite_busy_error(exc: sqlite3.OperationalError) -> bool:
+    msg = str(exc).lower()
+    return "locked" in msg or "busy" in msg
 
 
 def get_sqlite_path_lock(db_path: str | Path) -> tuple[str, threading.Lock]:
@@ -129,6 +818,13 @@ def get_sqlite_path_lock(db_path: str | Path) -> tuple[str, threading.Lock]:
         return key, lk
 
 
+def _db_file_empty_or_missing(p: Path) -> bool:
+    try:
+        return p.stat().st_size == 0
+    except OSError:
+        return True
+
+
 def connect_sqlite_wal(
     db_path: str | Path,
     ddl: list[str] | tuple[str, ...] = (),
@@ -136,19 +832,26 @@ def connect_sqlite_wal(
     timeout: float = 10.0,
     isolation_level: str | None = None,
     foreign_keys: bool = True,
+    check_same_thread: bool = False,
 ) -> sqlite3.Connection:
     """Open SQLite WAL DB safely under concurrent threads/processes without WAL-init races."""
     p = Path(db_path)
     p.parent.mkdir(parents=True, exist_ok=True)
     key, lk = get_sqlite_path_lock(p)
-    con = sqlite3.connect(str(p), timeout=timeout, isolation_level=isolation_level)
+    con = sqlite3.connect(
+        str(p),
+        timeout=timeout,
+        isolation_level=isolation_level,
+        check_same_thread=check_same_thread,
+    )
     try:
+        # Always set busy_timeout first before any other PRAGMA or DDL.
         con.execute(f"PRAGMA busy_timeout={int(timeout * 1000)}")
         if foreign_keys:
             con.execute("PRAGMA foreign_keys=ON")
         con.execute("PRAGMA synchronous=NORMAL")
         ready_key = (key, schema_tag) if schema_tag else None
-        need_init = (ready_key is None) or (ready_key not in _SQLITE_SCHEMA_READY) or (not p.exists()) or p.stat().st_size == 0
+        need_init = (ready_key is None) or (ready_key not in _SQLITE_SCHEMA_READY) or _db_file_empty_or_missing(p)
         if not need_init and ddl:
             try:
                 sv = int((con.execute("PRAGMA schema_version").fetchone() or (0,))[0])
@@ -158,7 +861,7 @@ def connect_sqlite_wal(
                 need_init = True
         if need_init:
             with lk:
-                need_again = (ready_key is None) or (ready_key not in _SQLITE_SCHEMA_READY) or (not p.exists()) or p.stat().st_size == 0
+                need_again = (ready_key is None) or (ready_key not in _SQLITE_SCHEMA_READY) or _db_file_empty_or_missing(p)
                 if not need_again and ddl:
                     try:
                         sv = int((con.execute("PRAGMA schema_version").fetchone() or (0,))[0])
@@ -181,13 +884,12 @@ def connect_sqlite_wal(
                                 _SQLITE_SCHEMA_READY.add(ready_key)
                             break
                         except sqlite3.OperationalError as exc:
-                            msg = str(exc).lower()
-                            if ("locked" in msg or "busy" in msg) and attempt < 24:
+                            if _is_sqlite_busy_error(exc) and attempt < 24:
                                 try:
                                     con.rollback()
                                 except Exception:
                                     pass
-                                time.sleep(min(0.015 * (attempt + 1), 0.25))
+                                _sqlite_busy_sleep(attempt)
                                 continue
                             raise
         return con
@@ -200,7 +902,7 @@ def connect_sqlite_wal(
 
 
 def sqlite_write_immediate(con: sqlite3.Connection, db_path: str | Path, fn: Callable[[], Any]) -> Any:
-    """Execute a write batch inside BEGIN IMMEDIATE with per-path lock and SQLITE_BUSY backoff."""
+    """Execute a write batch inside BEGIN IMMEDIATE with per-path lock and jittered SQLITE_BUSY backoff."""
     _key, lk = get_sqlite_path_lock(db_path)
     with lk:
         for attempt in range(25):
@@ -219,9 +921,8 @@ def sqlite_write_immediate(con: sqlite3.Connection, db_path: str | Path, fn: Cal
                         con.execute("ROLLBACK")
                     except Exception:
                         pass
-                msg = str(exc).lower()
-                if ("locked" in msg or "busy" in msg) and attempt < 24:
-                    time.sleep(min(0.015 * (attempt + 1), 0.25))
+                if _is_sqlite_busy_error(exc) and attempt < 24:
+                    _sqlite_busy_sleep(attempt)
                     continue
                 raise
             except Exception:
@@ -233,36 +934,52 @@ def sqlite_write_immediate(con: sqlite3.Connection, db_path: str | Path, fn: Cal
                 raise
 
 
-def open_sqlite_wal(db_path: str | Path, init_wal: bool = False, timeout: float = 10.0) -> sqlite3.Connection:
-    """Open SQLite with busy_timeout=10000, synchronous=NORMAL, foreign_keys=ON, and optional WAL+incremental vacuum."""
+def open_sqlite_wal(
+    db_path: str | Path,
+    init_wal: bool = False,
+    timeout: float = 10.0,
+    check_same_thread: bool = False,
+) -> sqlite3.Connection:
+    """Open SQLite with busy_timeout, synchronous=NORMAL, foreign_keys=ON, and optional WAL+incremental vacuum."""
     p = Path(db_path)
     p.parent.mkdir(parents=True, exist_ok=True)
-    con = sqlite3.connect(str(p), timeout=timeout, isolation_level=None)
-    con.execute(f"PRAGMA busy_timeout={int(timeout * 1000)}")
-    con.execute("PRAGMA foreign_keys=ON")
-    con.execute("PRAGMA synchronous=NORMAL")
-    if init_wal:
-        _key, lk = get_sqlite_path_lock(p)
-        with lk:
-            for attempt in range(25):
-                try:
+    con = sqlite3.connect(
+        str(p),
+        timeout=timeout,
+        isolation_level=None,
+        check_same_thread=check_same_thread,
+    )
+    try:
+        con.execute(f"PRAGMA busy_timeout={int(timeout * 1000)}")
+        con.execute("PRAGMA foreign_keys=ON")
+        con.execute("PRAGMA synchronous=NORMAL")
+        if init_wal:
+            _key, lk = get_sqlite_path_lock(p)
+            with lk:
+                for attempt in range(25):
                     try:
-                        av = int(con.execute("PRAGMA auto_vacuum").fetchone()[0])
-                        if av == 0:
-                            con.execute("PRAGMA auto_vacuum=INCREMENTAL")
-                    except Exception:
-                        pass
-                    cur = con.execute("PRAGMA journal_mode").fetchone()
-                    if not cur or str(cur[0]).lower() != "wal":
-                        con.execute("PRAGMA journal_mode=WAL")
-                    break
-                except sqlite3.OperationalError as exc:
-                    msg = str(exc).lower()
-                    if ("locked" in msg or "busy" in msg) and attempt < 24:
-                        time.sleep(min(0.015 * (attempt + 1), 0.25))
-                        continue
-                    raise
-    return con
+                        try:
+                            av = int(con.execute("PRAGMA auto_vacuum").fetchone()[0])
+                            if av == 0:
+                                con.execute("PRAGMA auto_vacuum=INCREMENTAL")
+                        except Exception:
+                            pass
+                        cur = con.execute("PRAGMA journal_mode").fetchone()
+                        if not cur or str(cur[0]).lower() != "wal":
+                            con.execute("PRAGMA journal_mode=WAL")
+                        break
+                    except sqlite3.OperationalError as exc:
+                        if _is_sqlite_busy_error(exc) and attempt < 24:
+                            _sqlite_busy_sleep(attempt)
+                            continue
+                        raise
+        return con
+    except Exception:
+        try:
+            con.close()
+        except Exception:
+            pass
+        raise
 
 
 def maybe_incremental_vacuum(con: sqlite3.Connection, pages: int = 200) -> None:
@@ -274,14 +991,14 @@ def maybe_incremental_vacuum(con: sqlite3.Connection, pages: int = 200) -> None:
 
 
 def prune_repo_caches(
-    cache_dir: str | Path = ACE_CACHE_DIR,
+    cache_dir: str | Path | None = None,
     max_repos: int = DEFAULT_MAX_REPO_CACHES,
     max_total_bytes: int = DEFAULT_MAX_CACHE_BYTES,
     protect_repo_ids: set[str] | None = None,
     min_age_sec: float = 600.0,
 ) -> dict[str, int]:
-    """LRU-prune per-repo graph_<id>.db and fts_<id>.db pairs to enforce cache ceiling."""
-    cdir = Path(cache_dir)
+    """LRU-prune per-repo SQLite cache groups to enforce cache ceiling."""
+    cdir = Path(cache_dir) if cache_dir is not None else ACE_CACHE_DIR
     if not cdir.is_dir():
         return {"evicted_repos": 0, "freed_bytes": 0}
     protect = set(protect_repo_ids or ())
@@ -289,9 +1006,9 @@ def prune_repo_caches(
     groups: dict[str, list[Path]] = {}
     for p in cdir.glob("*.db*"):
         nm = p.name
-        if nm.startswith("graph_") or nm.startswith("fts_"):
+        if nm.startswith(("graph_", "fts_", "contracts_", "ext_oracle_", "batch_fts_")):
             stem = nm.split(".", 1)[0]
-            parts = stem.split("_", 1)
+            parts = stem.rsplit("_", 1)
             if len(parts) == 2 and len(parts[1]) == 16:
                 groups.setdefault(parts[1], []).append(p)
 
@@ -590,10 +1307,9 @@ def sha1_text_normalized(text: str) -> str:
     return hashlib.sha1(norm.encode("utf-8", errors="replace")).hexdigest()[:16]
 
 
-def ensure_ace_state_v6_schema(con: sqlite3.Connection) -> None:
-    """Idempotently create ACE v6.0 repo_knowledge and ace_branches tables inside ace_state.db."""
-    con.executescript(
-        """
+def ensure_ace_state_schema(con: sqlite3.Connection) -> None:
+    """Idempotently create ACE state tables (repo_knowledge, repo_world_snapshots, ace_branches, ace_handles)."""
+    schema_sql = """
         CREATE TABLE IF NOT EXISTS repo_knowledge (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             repo_id TEXT NOT NULL,
@@ -634,6 +1350,18 @@ def ensure_ace_state_v6_schema(con: sqlite3.Connection) -> None:
             INSERT INTO repo_knowledge_fts(repo_knowledge_fts, rowid, key, kind, value) VALUES ('delete', old.id, old.key, old.kind, old.value);
             INSERT INTO repo_knowledge_fts(rowid, key, kind, value) VALUES (new.id, new.key, new.kind, new.value);
         END;
+
+        CREATE TABLE IF NOT EXISTS repo_world_snapshots (
+            repo_id TEXT PRIMARY KEY,
+            repo_root TEXT NOT NULL,
+            git_head TEXT NOT NULL DEFAULT '',
+            repo_fp TEXT NOT NULL DEFAULT '',
+            summary_md TEXT NOT NULL,
+            top_hubs_json TEXT NOT NULL DEFAULT '[]',
+            recipes_json TEXT NOT NULL DEFAULT '[]',
+            updated_at REAL NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_rws_updated ON repo_world_snapshots(updated_at DESC);
 
         CREATE TABLE IF NOT EXISTS ace_branches (
             branch_id TEXT PRIMARY KEY,
@@ -691,17 +1419,32 @@ def ensure_ace_state_v6_schema(con: sqlite3.Connection) -> None:
             last_used_at REAL NOT NULL DEFAULT 0
         );
         """
-    )
-    # Idempotent v6.0 schema migration for existing DBs created before verify_patch_sha256
-    cols = {r[1] for r in con.execute("PRAGMA table_info(ace_branches)").fetchall()}
-    if "verify_patch_sha256" not in cols:
-        con.execute("ALTER TABLE ace_branches ADD COLUMN verify_patch_sha256 TEXT NOT NULL DEFAULT ''")
-    hcols = _migrate_handles_schema(con)
-    db_key = _sqlite_db_cache_key(con)
-    if db_key:
-        with _HANDLES_SCHEMA_LOCK:
-            _HANDLES_SCHEMA_READY.add(db_key)
-            _HANDLES_SCHEMA_COLS[db_key] = set(hcols)
+    for attempt in range(25):
+        try:
+            con.executescript(schema_sql)
+            # Idempotent schema migrations for existing DBs
+            cols = {r[1] for r in con.execute("PRAGMA table_info(ace_branches)").fetchall()}
+            if "verify_patch_sha256" not in cols:
+                con.execute("ALTER TABLE ace_branches ADD COLUMN verify_patch_sha256 TEXT NOT NULL DEFAULT ''")
+            rws_cols = {r[1] for r in con.execute("PRAGMA table_info(repo_world_snapshots)").fetchall()}
+            if "repo_fp" not in rws_cols:
+                con.execute("ALTER TABLE repo_world_snapshots ADD COLUMN repo_fp TEXT NOT NULL DEFAULT ''")
+            hcols = _migrate_handles_schema(con)
+            db_key = _sqlite_db_cache_key(con)
+            if db_key:
+                with _HANDLES_SCHEMA_LOCK:
+                    _HANDLES_SCHEMA_READY.add(db_key)
+                    _HANDLES_SCHEMA_COLS[db_key] = set(hcols)
+            break
+        except sqlite3.OperationalError as exc:
+            if _is_sqlite_busy_error(exc) and attempt < 24:
+                _sqlite_busy_sleep(attempt)
+                continue
+            raise
+
+
+# Backward-compatible alias preserved for existing callers
+ensure_ace_state_v6_schema = ensure_ace_state_schema
 
 
 def _sqlite_db_cache_key(con: sqlite3.Connection) -> str:
@@ -716,7 +1459,7 @@ def _sqlite_db_cache_key(con: sqlite3.Connection) -> str:
 
 
 def _migrate_handles_schema(con: sqlite3.Connection) -> set[str]:
-    """Ensure all ACE v7.0 ace_handles columns & indexes exist (bidirectional interop with ace_vm)."""
+    """Ensure all ace_handles columns & indexes exist (bidirectional interop with ace_vm)."""
     cols = {r[1] for r in con.execute("PRAGMA table_info(ace_handles)").fetchall()}
     migrations = (
         ("root_cid", "TEXT NOT NULL DEFAULT ''"),
@@ -1179,7 +1922,7 @@ def clamp_utf8_bytes(
 
 
 # ---------------------------------------------------------------------------
-# ACE v8.0 BufferedAceStatePool — Lock-Free WAL Readers + Batched seen_files
+# BufferedAceStatePool — Lock-Free WAL Readers + Batched seen_files
 # ---------------------------------------------------------------------------
 _STATE_POOLS_LOCK = threading.Lock()
 _STATE_POOLS: dict[str, "BufferedAceStatePool"] = {}
@@ -1197,22 +1940,25 @@ def _atexit_flush_pool(pool_ref: "weakref.ReferenceType[BufferedAceStatePool]") 
 class BufferedAceStatePool:
     """Persistent thread-safe WAL pool + in-memory batched `seen_files` writer.
 
-    Hardened invariants (GATE 2A P1-1):
-      - Single persistent WAL writer (`busy_timeout=5000`, `synchronous=NORMAL`, `foreign_keys=ON`).
+    Hardened invariants:
+      - Single persistent WAL writer (`busy_timeout=5000` set BEFORE WAL/DDL,
+        `synchronous=NORMAL`, `foreign_keys=ON`).
       - Thread-local read-only WAL connections tracking `PRAGMA data_version` STRICTLY per
         thread-local connection (`self._tls.data_ver` — NEVER shared across threads!).
-      - `flush()` preserves the queued batch in `self._seen_buf` until `COMMIT` succeeds;
-        on any transient exception executes explicit `ROLLBACK` and retains rows for retry.
+      - Caches `file_mutations`, `memory_entries`, and `repo_knowledge_anchors` snapshots
+        per thread-local reader with zero SQL queries on steady state.
+      - `flush()` uses per-path locking + jittered `SQLITE_BUSY` retry, preserving the queued
+        batch in `self._seen_buf` until `COMMIT` succeeds; rolls back explicitly on error.
       - Automatic `atexit` flush/close registered via weakref.
     """
 
     def __init__(
         self,
-        db_path: str | Path = ACE_STATE_DB,
+        db_path: str | Path | None = None,
         flush_interval_sec: float = 0.25,
         register_atexit: bool = True,
     ) -> None:
-        self.db_path = Path(db_path)
+        self.db_path = Path(db_path) if db_path is not None else ACE_STATE_DB
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.flush_interval_sec = max(0.05, float(flush_interval_sec))
         self._tls = threading.local()
@@ -1223,7 +1969,17 @@ class BufferedAceStatePool:
         self._writer_lock = threading.Lock()
         self._closed = False
         self._writer_con = self._make_conn(readonly=False)
-        self._ensure_base_tables(self._writer_con)
+        _key, path_lk = get_sqlite_path_lock(self.db_path)
+        with path_lk:
+            for attempt in range(25):
+                try:
+                    self._ensure_base_tables(self._writer_con)
+                    break
+                except sqlite3.OperationalError as exc:
+                    if _is_sqlite_busy_error(exc) and attempt < 24:
+                        _sqlite_busy_sleep(attempt)
+                        continue
+                    raise
         self._stop_ev = threading.Event()
         self._flush_count = 0
         self._flushed_rows = 0
@@ -1275,19 +2031,44 @@ class BufferedAceStatePool:
             );
             """
         )
+        ensure_ace_state_schema(con)
 
     def _make_conn(self, readonly: bool = True) -> sqlite3.Connection:
         if readonly:
             uri = "file:" + quote(str(self.db_path.resolve()).replace("\\", "/"), safe="/:") + "?mode=ro"
             con = sqlite3.connect(uri, uri=True, timeout=5.0, isolation_level=None, check_same_thread=False)
-        else:
-            con = sqlite3.connect(str(self.db_path), timeout=5.0, isolation_level=None, check_same_thread=False)
-            con.execute("PRAGMA journal_mode=WAL")
+            con.execute("PRAGMA busy_timeout=5000")
+            con.execute("PRAGMA foreign_keys=ON")
+            con.execute("PRAGMA temp_store=MEMORY")
+            return con
+
+        con = sqlite3.connect(str(self.db_path), timeout=5.0, isolation_level=None, check_same_thread=False)
+        try:
+            # Always configure busy_timeout BEFORE switching journal_mode to WAL.
+            con.execute("PRAGMA busy_timeout=5000")
+            con.execute("PRAGMA foreign_keys=ON")
             con.execute("PRAGMA synchronous=NORMAL")
-        con.execute("PRAGMA busy_timeout=5000")
-        con.execute("PRAGMA foreign_keys=ON")
-        con.execute("PRAGMA temp_store=MEMORY")
-        return con
+            con.execute("PRAGMA temp_store=MEMORY")
+            _key, path_lk = get_sqlite_path_lock(self.db_path)
+            with path_lk:
+                for attempt in range(25):
+                    try:
+                        cur = con.execute("PRAGMA journal_mode").fetchone()
+                        if not cur or str(cur[0]).lower() != "wal":
+                            con.execute("PRAGMA journal_mode=WAL")
+                        break
+                    except sqlite3.OperationalError as exc:
+                        if _is_sqlite_busy_error(exc) and attempt < 24:
+                            _sqlite_busy_sleep(attempt)
+                            continue
+                        raise
+            return con
+        except Exception:
+            try:
+                con.close()
+            except Exception:
+                pass
+            raise
 
     def _get_reader(self) -> sqlite3.Connection:
         con = getattr(self._tls, "con", None)
@@ -1297,6 +2078,7 @@ class BufferedAceStatePool:
             self._tls.data_ver = -1
             self._tls.snap_mutations = {}
             self._tls.snap_mem_by_root = {}
+            self._tls.snap_repo_anchors_by_repo = {}
             with self._conn_lock:
                 self._read_conns.append(con)
         return con
@@ -1316,15 +2098,73 @@ class BufferedAceStatePool:
                     by_root[str(rcid)].append((str(k), str(kind), str(fj or "[]")))
             except sqlite3.OperationalError:
                 pass
+            anchors_by_repo: dict[str, dict[str, list[dict[str, Any]]]] = {}
+            try:
+                anc_rows = rcon.execute(
+                    "SELECT rk.repo_id, rk.id, rk.key, rk.kind, rk.value, rk.verified_at, "
+                    "       rka.rel_path, rka.norm_path, rka.symbol_name, rka.body_sha1, "
+                    "       rka.file_mtime_ns, rka.file_size "
+                    "FROM repo_knowledge_anchors rka "
+                    "JOIN repo_knowledge rk ON rk.id = rka.entry_id "
+                    "ORDER BY rk.verified_at DESC"
+                ).fetchall()
+                for row in anc_rows:
+                    rid = str(row[0])
+                    np_key = str(row[7])
+                    repo_map = anchors_by_repo.setdefault(rid, {})
+                    repo_map.setdefault(np_key, []).append(
+                        {
+                            "entry_id": int(row[1]),
+                            "repo_id": rid,
+                            "key": str(row[2]),
+                            "kind": str(row[3]),
+                            "value": str(row[4]),
+                            "verified_at": float(row[5]),
+                            "rel_path": str(row[6]),
+                            "norm_path": np_key,
+                            "symbol_name": str(row[8] or ""),
+                            "body_sha1": str(row[9] or ""),
+                            "file_mtime_ns": int(row[10] or 0),
+                            "file_size": int(row[11] if row[11] is not None else -1),
+                        }
+                    )
+            except sqlite3.OperationalError:
+                pass
             self._tls.snap_mutations = muts
             self._tls.snap_mem_by_root = dict(by_root)
+            self._tls.snap_repo_anchors_by_repo = anchors_by_repo
             self._tls.data_ver = dver
             self._refresh_count += 1
 
     def get_mutations_snapshot(self) -> dict[str, int]:
         """Return per-thread-local cached file_mutations map (auto-refreshed on PRAGMA data_version change)."""
+        if self._closed:
+            return {}
         self._refresh_reader_if_needed()
         return dict(self._tls.snap_mutations)
+
+    def get_repo_invariants_snapshot(
+        self,
+        repo_id: str,
+        *,
+        kinds: tuple[str, ...] | frozenset[str] | None = ("invariant", "hotspot", "contract"),
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Return PRAGMA data_version-guarded repo_knowledge_anchors snapshot keyed by `norm_path`."""
+        if self._closed or not repo_id:
+            return {}
+        self._refresh_reader_if_needed()
+        repo_map = self._tls.snap_repo_anchors_by_repo.get(str(repo_id))
+        if not repo_map:
+            return {}
+        if kinds is None:
+            return {np: [dict(item) for item in items] for np, items in repo_map.items()}
+        kind_set = set(kinds)
+        out: dict[str, list[dict[str, Any]]] = {}
+        for np, items in repo_map.items():
+            filtered = [dict(item) for item in items if item.get("kind") in kind_set]
+            if filtered:
+                out[np] = filtered
+        return out
 
     def enqueue_seen(
         self,
@@ -1338,6 +2178,8 @@ class BufferedAceStatePool:
         size_bytes: int | None = None,
     ) -> None:
         """Queue a `seen_files` observation in memory for lock-free batched WAL flushing."""
+        if self._closed:
+            return
         if mtime_ns is None or size_bytes is None:
             st = os.stat(abs_path)
             mtime_ns = st.st_mtime_ns
@@ -1366,6 +2208,8 @@ class BufferedAceStatePool:
         agent_cid: str = "",
     ) -> list[tuple[str, str, str]]:
         """Queue a `seen_files` row and return matching `(key, kind, files_json)` memory entries lock-free."""
+        if self._closed:
+            return []
         self.enqueue_seen(
             root_cid=root_cid,
             abs_path=abs_path,
@@ -1380,8 +2224,10 @@ class BufferedAceStatePool:
     def flush(self) -> int:
         """Flush buffered `seen_files` rows in a single atomic BEGIN IMMEDIATE transaction.
 
-        Preserves queued batch in `self._seen_buf` until COMMIT succeeds; rolls back explicitly on error.
+        Preserves queued batch in `self._seen_buf` until COMMIT succeeds; retries transient
+        SQLITE_BUSY with jittered backoff and rolls back explicitly on error.
         """
+        _key, path_lk = get_sqlite_path_lock(self.db_path)
         with self._writer_lock:
             if self._closed:
                 return 0
@@ -1391,24 +2237,37 @@ class BufferedAceStatePool:
                 batch_len = len(self._seen_buf)
                 batch = list(self._seen_buf)
 
-            in_tx = False
-            try:
-                self._writer_con.execute("BEGIN IMMEDIATE")
-                in_tx = True
-                self._writer_con.executemany(
-                    "INSERT INTO seen_files(root_cid, norm_path, mtime_ns, size_bytes, agent_cid, mode, range_str, ts) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                    batch,
-                )
-                self._writer_con.execute("COMMIT")
-                in_tx = False
-            except Exception:
-                if in_tx or self._writer_con.in_transaction:
+            with path_lk:
+                for attempt in range(16):
+                    in_tx = False
                     try:
-                        self._writer_con.execute("ROLLBACK")
+                        self._writer_con.execute("BEGIN IMMEDIATE")
+                        in_tx = True
+                        self._writer_con.executemany(
+                            "INSERT INTO seen_files(root_cid, norm_path, mtime_ns, size_bytes, agent_cid, mode, range_str, ts) "
+                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                            batch,
+                        )
+                        self._writer_con.execute("COMMIT")
+                        in_tx = False
+                        break
+                    except sqlite3.OperationalError as exc:
+                        if in_tx or self._writer_con.in_transaction:
+                            try:
+                                self._writer_con.execute("ROLLBACK")
+                            except Exception:
+                                pass
+                        if _is_sqlite_busy_error(exc) and attempt < 15:
+                            _sqlite_busy_sleep(attempt)
+                            continue
+                        raise
                     except Exception:
-                        pass
-                raise
+                        if in_tx or self._writer_con.in_transaction:
+                            try:
+                                self._writer_con.execute("ROLLBACK")
+                            except Exception:
+                                pass
+                        raise
 
             # Pop ONLY the committed prefix after COMMIT succeeds (concurrently appended rows stay intact!)
             with self._buf_lock:
@@ -1460,20 +2319,38 @@ class BufferedAceStatePool:
                     except Exception:
                         pass
                 self._read_conns.clear()
+            if hasattr(self._tls, "con"):
+                self._tls.con = None
 
 
 def get_state_pool(
-    db_path: str | Path = ACE_STATE_DB,
+    db_path: str | Path | None = None,
     flush_interval_sec: float = 0.25,
 ) -> BufferedAceStatePool:
-    """Return process-singleton BufferedAceStatePool for `db_path`."""
-    key = norm_path_key(str(db_path))
+    """Return process-singleton BufferedAceStatePool for `db_path` (defaults to current ACE_STATE_DB)."""
+    target = Path(db_path) if db_path is not None else ACE_STATE_DB
+    key = norm_path_key(str(target))
     with _STATE_POOLS_LOCK:
         pool = _STATE_POOLS.get(key)
         if pool is None or pool._closed:
-            pool = BufferedAceStatePool(db_path=db_path, flush_interval_sec=flush_interval_sec)
+            pool = BufferedAceStatePool(db_path=target, flush_interval_sec=flush_interval_sec)
             _STATE_POOLS[key] = pool
         return pool
+
+
+def close_all_state_pools() -> int:
+    """Flush and close every process-singleton BufferedAceStatePool (releases all SQLite handles)."""
+    with _STATE_POOLS_LOCK:
+        pools = list(_STATE_POOLS.values())
+        _STATE_POOLS.clear()
+    closed = 0
+    for pool in pools:
+        try:
+            pool.close()
+            closed += 1
+        except Exception:
+            pass
+    return closed
 
 
 # -------------------- Comment-Aware Grep Match Classifier --------------------

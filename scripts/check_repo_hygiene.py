@@ -1,19 +1,22 @@
 #!/usr/bin/env python3
 """
-AntiLimity v0.1.0 — Repository, Binary & Release ZIP Hygiene Auditor.
+AntiLimity v0.1.1 — Repository, Binary & Release ZIP Hygiene Auditor.
 
 Validates:
   1. Zero private/personal strings, OAuth tokens, or conversation UUIDs across text & UTF-16LE binaries.
-  2. Zero committed binaries (.exe, .pyd, .dll, .obj, .pdb), databases (.db*), or caches (__pycache__, *.pyc, pyvenv.cfg).
-  3. Strict BOM & EOL rules:
+  2. Zero committed binaries (.exe, .pyd, .dll, .obj, .pdb), databases (.db*), or caches (__pycache__, ace_cache/, *.pyc, pyvenv.cfg).
+  3. Zero legacy internal labels (v4-v8 / codename leaks) in public code, docs, SVGs, and profiles.
+  4. Unified release version consistency across VERSION, configs, core scripts, native source, installers, profiles, docs, and SVGs.
+  5. Strict BOM & EOL rules:
      - UTF-8 BOM + CRLF strictly ONLY on *.ps1 files.
      - Zero BOM + CRLF on *.bat / *.cmd files.
-     - Zero BOM on all other text files (LF on .py, .cpp, .h, .json, .yml, .yaml, .md).
-  4. Python AST compilation (including top-level await in ace_branch_runner.py) across 100% of .py files.
-  5. Strict JSON parsing across 100% of .json files.
-  6. Windows PowerShell 5.1 Parser::ParseFile zero-error syntax check across 100% of .ps1 files.
-  7. Optional PE32+ import audit (--check-exe / --check-zip): exact 3 OS DLLs
-     ['winsqlite3.dll', 'bcrypt.dll', 'KERNEL32.dll'] + GetSystemTimePreciseAsFileTime.
+     - Zero BOM on all other text files (LF on .py, .cpp, .h, .json, .yml, .yaml, .md, .svg).
+  6. Python AST compilation (including top-level await in ace_branch_runner.py) across 100% of .py files.
+  7. Strict JSON parsing across 100% of .json files.
+  8. Windows PowerShell 5.1 Parser::ParseFile zero-error syntax check across 100% of .ps1 files.
+  9. Optional PE32+ import & PDB audit (--check-exe / --check-zip): exact 3 OS DLLs
+     ['winsqlite3.dll', 'bcrypt.dll', 'KERNEL32.dll'] + GetSystemTimePreciseAsFileTime + zero .pdb path leaks,
+     plus deterministic vendor_py312/MANIFEST.sha256 verification inside release ZIPs.
 """
 from __future__ import annotations
 
@@ -47,6 +50,10 @@ _FORBIDDEN_SPEC: list[tuple[str, str, bool]] = [
     ("jb_en", "amFpbGJyZWFr", False),
     ("jb_ru", "0LTQttC10LnQu9Cx0YDQtdC50Lo=", False),
     ("private_mod", "cmVmaW5lX3J0eF9tb2R1bGU=", False),
+    ("private_repo_1", "cmVmaW5lX3J0eA==", False),
+    ("private_repo_2", "cmVmaW5lIHJ0eA==", False),
+    ("private_pkg_dot", "ZGV2LnJlZmluZQ==", False),
+    ("private_pkg_slash", "ZGV2L3JlZmluZQ==", False),
 ]
 
 _FORBIDDEN_NEEDLES: list[tuple[str, str, bool]] = [
@@ -64,6 +71,22 @@ _SECRET_RES: list[tuple[str, re.Pattern[str]]] = [
     ),
 ]
 
+_LEGACY_WORD_SPEC: list[tuple[str, str]] = [
+    ("legacy_codename_a", "YXBleA=="),
+    ("legacy_codename_n", "bmVvbg=="),
+    ("legacy_codename_x", "eGhpZ2g="),
+]
+_LEGACY_WORDS: list[tuple[str, str]] = [
+    (tag, base64.b64decode(b64).decode("utf-8")) for tag, b64 in _LEGACY_WORD_SPEC
+]
+_LEGACY_LABEL_RES: list[tuple[str, re.Pattern[str]]] = [
+    (tag, re.compile(rf"(?i)\b{re.escape(word)}\b")) for tag, word in _LEGACY_WORDS
+] + [
+    ("legacy_product_ver", re.compile(r"(?i)\b(?:ACE|QuotaGuard|PCSC)[ _-]?v[4-8](?:\.\d+)?\b")),
+    ("legacy_ver_dot", re.compile(r"(?i)\bv[4-8]\.\d+\b")),
+    ("legacy_ver_prefix", re.compile(r"(?i)\bv[4-8]_[a-z0-9_]+\b")),
+]
+
 _REPO_SKIP_DIRS = {".git", "dist", "build"}
 _FORBIDDEN_REPO_DIRS = {"__pycache__", "vendor_py312", "ace_cache", ".pytest_cache"}
 _FORBIDDEN_REPO_EXTS = {
@@ -74,10 +97,10 @@ _FORBIDDEN_ZIP_EXTS = {".pyc", ".pyo", ".db", ".db-wal", ".db-shm", ".obj", ".pd
 
 _TEXT_EXTS = {
     ".py", ".cpp", ".h", ".hpp", ".c", ".bat", ".cmd", ".ps1",
-    ".json", ".yml", ".yaml", ".md", ".txt", ".gitignore", ".gitattributes",
+    ".json", ".yml", ".yaml", ".md", ".svg", ".txt", ".gitignore", ".gitattributes",
 }
 _TEXT_NAMES = {"LICENSE", "VERSION", ".gitignore", ".gitattributes"}
-_LF_STRICT_EXTS = {".py", ".cpp", ".h", ".hpp", ".json", ".yml", ".yaml", ".md"}
+_LF_STRICT_EXTS = {".py", ".cpp", ".h", ".hpp", ".json", ".yml", ".yaml", ".md", ".svg"}
 _CRLF_STRICT_EXTS = {".bat", ".cmd", ".ps1"}
 
 _EXPECTED_EXE_DLLS = ["winsqlite3.dll", "bcrypt.dll", "KERNEL32.dll"]
@@ -135,6 +158,33 @@ def scan_bytes_for_leaks(label: str, raw: bytes, is_text: bool) -> list[str]:
                     errs.append(f"FORBIDDEN_BIN_UTF8[{tag}] in {label}")
                 if needle in u16_text:
                     errs.append(f"FORBIDDEN_BIN_UTF16[{tag}] in {label}")
+    return errs
+
+
+def scan_legacy_labels(label: str, raw: bytes) -> list[str]:
+    """Detect legacy internal version/codename labels with strict functional allowlisting."""
+    norm = label.replace("\\", "/")
+    if norm.endswith("scripts/check_repo_hygiene.py"):
+        return []
+    text = raw.decode("utf-8", errors="replace")
+    is_quota_guard = norm.endswith("payload/scripts/quota_guard.py")
+    neon_tok = _LEGACY_WORDS[1][1]
+    xhigh_tok = _LEGACY_WORDS[2][1]
+    errs: list[str] = []
+    seen_tags: set[str] = set()
+    for lineno, line in enumerate(text.splitlines(), 1):
+        # Allowlist functional model-routing regex inside quota_guard.py only
+        if is_quota_guard and (
+            f"use\\s+{neon_tok}" in line.lower()
+            or f"({xhigh_tok}|full" in line.lower()
+            or "FORCE_FULL_MODEL" in line
+        ):
+            continue
+        for tag, rx in _LEGACY_LABEL_RES:
+            m = rx.search(line)
+            if m and tag not in seen_tags:
+                seen_tags.add(tag)
+                errs.append(f"LEGACY_LABEL[{tag}] in {label}:L{lineno} ({m.group(0)!r})")
     return errs
 
 
@@ -229,6 +279,126 @@ def audit_exe_bytes(label: str, raw: bytes) -> list[str]:
     k32 = imps.get("KERNEL32.dll", [])
     if "GetSystemTimePreciseAsFileTime" not in k32:
         errs.append(f"PE_MISSING_SYMBOL[{label}]: GetSystemTimePreciseAsFileTime not in KERNEL32.dll")
+    if re.search(rb"[A-Za-z0-9_\\/\-\.]+\.pdb\x00", raw, re.I):
+        errs.append(f"PE_PDB_PATH_LEAK[{label}]: embedded .pdb debug path found (compile with /DEBUG:NONE)")
+    return errs
+
+
+def audit_version_consistency(repo: Path, skip_release_docs: bool = False) -> list[str]:
+    """Verify unified release version across VERSION, configs, engine, native source, installers, profiles, and docs."""
+    errs: list[str] = []
+    ver_file = repo / "VERSION"
+    if not ver_file.is_file():
+        return ["VERSION_MISSING: VERSION file not found"]
+    ver = ver_file.read_text(encoding="utf-8").strip()
+    if not re.fullmatch(r"\d+\.\d+\.\d+", ver):
+        return [f"VERSION_INVALID: expected X.Y.Z in VERSION, got {ver!r}"]
+
+    stale_prev = "0.1.0" if ver != "0.1.0" else ""
+
+    # 1. quota_guard_config.json
+    qg_cfg_p = repo / "payload" / "config" / "quota_guard_config.json"
+    if qg_cfg_p.is_file():
+        try:
+            qg_cfg = json.loads(qg_cfg_p.read_text(encoding="utf-8"))
+            if qg_cfg.get("version") != ver:
+                errs.append(f"VERSION_MISMATCH[payload/config/quota_guard_config.json]: version={qg_cfg.get('version')!r}, expected {ver!r}")
+            if "release" in qg_cfg and qg_cfg.get("release") != ver:
+                errs.append(f"VERSION_MISMATCH[payload/config/quota_guard_config.json]: release={qg_cfg.get('release')!r}, expected {ver!r}")
+        except Exception as exc:
+            errs.append(f"VERSION_PARSE_FAIL[payload/config/quota_guard_config.json]: {exc}")
+
+    # 2. ace_common.py ACE_VERSION
+    ace_common_p = repo / "payload" / "scripts" / "ace_common.py"
+    if ace_common_p.is_file():
+        txt = ace_common_p.read_text(encoding="utf-8", errors="replace")
+        if not re.search(rf'ACE_VERSION\s*(?::\s*str\s*)?=\s*["\']{re.escape(ver)}["\']', txt):
+            errs.append(f"VERSION_MISMATCH[payload/scripts/ace_common.py]: ACE_VERSION != {ver!r}")
+
+    # 3. ace_mcp.py, ace_graph.py, quota_guard_fast.cpp
+    mcp_p = repo / "payload" / "scripts" / "ace_mcp.py"
+    if mcp_p.is_file():
+        txt = mcp_p.read_text(encoding="utf-8", errors="replace")
+        if stale_prev and re.search(rf'["\']version["\']\s*:\s*["\']{re.escape(stale_prev)}["\']', txt):
+            errs.append(f"VERSION_STALE[payload/scripts/ace_mcp.py]: hardcoded {stale_prev!r}")
+        if ver not in txt and "ACE_VERSION" not in txt:
+            errs.append(f"VERSION_MISMATCH[payload/scripts/ace_mcp.py]: missing {ver!r} or ACE_VERSION")
+
+    graph_p = repo / "payload" / "scripts" / "ace_graph.py"
+    if graph_p.is_file():
+        txt = graph_p.read_text(encoding="utf-8", errors="replace")
+        if stale_prev and re.search(rf'["\'](?:v)?{re.escape(stale_prev)}["\']', txt):
+            errs.append(f"VERSION_STALE[payload/scripts/ace_graph.py]: hardcoded {stale_prev!r}")
+
+    cpp_p = repo / "payload" / "scripts" / "src" / "quota_guard_fast.cpp"
+    if cpp_p.is_file():
+        txt = cpp_p.read_text(encoding="utf-8", errors="replace")
+        if ver not in txt:
+            errs.append(f"VERSION_MISMATCH[payload/scripts/src/quota_guard_fast.cpp]: missing {ver!r}")
+        if stale_prev and stale_prev in txt:
+            errs.append(f"VERSION_STALE[payload/scripts/src/quota_guard_fast.cpp]: contains {stale_prev!r}")
+
+    # 4. Installers, profiles, and skill (must contain current version and zero stale 0.1.0)
+    strict_ver_files = [
+        "installer/install.ps1",
+        "installer/uninstall.ps1",
+        "installer/install.bat",
+        "installer/uninstall.bat",
+        "installer/check_quota_audit.bat",
+        "installer/doctor.bat",
+        "payload/profiles/AGENTS_clean.md",
+        "payload/profiles/AGENTS_engineer.md",
+        "payload/skills/ace-context-engine/SKILL.md",
+    ]
+    for rel in strict_ver_files:
+        fp = repo / rel
+        if not fp.is_file():
+            errs.append(f"VERSION_FILE_MISSING: {rel}")
+            continue
+        txt = fp.read_text(encoding="utf-8", errors="replace")
+        if ver not in txt:
+            errs.append(f"VERSION_MISMATCH[{rel}]: missing {ver!r}")
+        if stale_prev and stale_prev in txt:
+            errs.append(f"VERSION_STALE[{rel}]: still contains {stale_prev!r}")
+
+    # 5. Core technical docs & notices (must contain current version; no stale active release header/zip)
+    core_docs = [
+        "docs/ARCHITECTURE.md",
+        "docs/SECURITY_AND_PRIVACY.md",
+        "docs/TROUBLESHOOTING.md",
+        "THIRD_PARTY_NOTICES.md",
+        "CHANGELOG.md",
+    ]
+    for rel in core_docs:
+        fp = repo / rel
+        if not fp.is_file():
+            continue
+        txt = fp.read_text(encoding="utf-8", errors="replace")
+        if ver not in txt:
+            errs.append(f"VERSION_MISMATCH[{rel}]: missing {ver!r}")
+        if stale_prev and rel != "CHANGELOG.md":
+            if re.search(rf"AntiLimity(?:\s+v|\s*\(`?v|-v){re.escape(stale_prev)}", txt):
+                errs.append(f"VERSION_STALE[{rel}]: stale active AntiLimity {stale_prev} reference")
+
+    # 6. Public release docs & SVGs (optional skip before Stage 5 finalization)
+    if not skip_release_docs:
+        release_docs = [
+            "README.md",
+            "README.ru.md",
+            "docs/BENCHMARKS.md",
+            "docs/assets/architecture.svg",
+            "docs/assets/benchmarks.svg",
+        ]
+        for rel in release_docs:
+            fp = repo / rel
+            if not fp.is_file():
+                continue
+            txt = fp.read_text(encoding="utf-8", errors="replace")
+            if ver not in txt:
+                errs.append(f"VERSION_MISMATCH[{rel}]: missing {ver!r}")
+            if stale_prev and rel == "docs/assets/architecture.svg" and stale_prev in txt:
+                errs.append(f"VERSION_STALE[{rel}]: still contains {stale_prev!r}")
+
     return errs
 
 
@@ -259,7 +429,7 @@ def check_ps1_syntax(ps1_files: list[Path]) -> list[str]:
     return [f"PS1_SYNTAX: {ln}" for ln in out] or [f"PS1_SYNTAX: rc={res.returncode}"]
 
 
-def audit_repo(repo: Path) -> tuple[dict[str, int], list[str]]:
+def audit_repo(repo: Path, skip_release_docs: bool = False) -> tuple[dict[str, int], list[str]]:
     errs: list[str] = []
     stats = {"files": 0, "py": 0, "json": 0, "ps1": 0, "bat": 0}
     ps1_files: list[Path] = []
@@ -291,6 +461,7 @@ def audit_repo(repo: Path) -> tuple[dict[str, int], list[str]]:
             errs.extend(scan_bytes_for_leaks(rel, raw, is_text=is_txt))
             if is_txt:
                 errs.extend(check_bom_and_eol(rel, fn, raw))
+                errs.extend(scan_legacy_labels(rel, raw))
 
             if ext == ".py":
                 stats["py"] += 1
@@ -312,22 +483,26 @@ def audit_repo(repo: Path) -> tuple[dict[str, int], list[str]]:
                 stats["bat"] += 1
 
     errs.extend(check_ps1_syntax(ps1_files))
+    errs.extend(audit_version_consistency(repo, skip_release_docs=skip_release_docs))
     return stats, errs
 
 
 def audit_zip(zip_path: Path) -> tuple[dict[str, Any], list[str]]:
     errs: list[str] = []
-    stats: dict[str, Any] = {"entries": 0, "exe_verified": False, "vendor_pkgs": 0}
+    stats: dict[str, Any] = {"entries": 0, "exe_verified": False, "vendor_pkgs": 0, "manifest_verified": False}
     if not zip_path.is_file():
         return stats, [f"ZIP_NOT_FOUND: {zip_path}"]
 
     vendor_top_dirs: set[str] = set()
+    vendor_actual_hashes: dict[str, str] = {}
+    vendor_manifest_text: str | None = None
+
     with zipfile.ZipFile(zip_path, "r") as zf:
         for info in zf.infolist():
             name = info.filename.replace("\\", "/")
             if name.endswith("/"):
                 parts = [p for p in name.split("/") if p]
-                if "__pycache__" in parts:
+                if "__pycache__" in parts or "ace_cache" in parts:
                     errs.append(f"ZIP_FORBIDDEN_DIR: {name}")
                 continue
             stats["entries"] += 1
@@ -335,22 +510,34 @@ def audit_zip(zip_path: Path) -> tuple[dict[str, Any], list[str]]:
             fname = parts[-1]
             ext = Path(fname).suffix.lower()
 
-            if "__pycache__" in parts or fname == "pyvenv.cfg" or ext in _FORBIDDEN_ZIP_EXTS or name.endswith((".db-wal", ".db-shm")):
+            if (
+                "__pycache__" in parts
+                or "ace_cache" in parts
+                or fname == "pyvenv.cfg"
+                or ext in _FORBIDDEN_ZIP_EXTS
+                or name.endswith((".db-wal", ".db-shm"))
+            ):
                 errs.append(f"ZIP_FORBIDDEN_ENTRY: {name}")
                 continue
 
-            if "vendor_py312" in parts:
-                vidx = parts.index("vendor_py312")
-                if vidx + 1 < len(parts):
-                    vendor_top_dirs.add(parts[vidx + 1])
-
             raw = zf.read(info)
             is_vendor = "vendor_py312" in parts
+            if is_vendor:
+                vidx = parts.index("vendor_py312")
+                rel_vendor = "/".join(parts[vidx + 1 :])
+                if vidx + 1 < len(parts):
+                    vendor_top_dirs.add(parts[vidx + 1])
+                if rel_vendor == "MANIFEST.sha256":
+                    vendor_manifest_text = raw.decode("utf-8", errors="replace")
+                elif rel_vendor:
+                    vendor_actual_hashes[rel_vendor] = hashlib.sha256(raw).hexdigest()
+
             is_txt = is_text_name(fname) and not is_vendor
 
             errs.extend(scan_bytes_for_leaks(f"zip:{name}", raw, is_text=is_txt))
             if is_txt:
                 errs.extend(check_bom_and_eol(f"zip:{name}", fname, raw))
+                errs.extend(scan_legacy_labels(f"zip:{name}", raw))
                 if ext == ".py":
                     try:
                         flags = ast.PyCF_ALLOW_TOP_LEVEL_AWAIT if fname == "ace_branch_runner.py" else 0
@@ -372,6 +559,27 @@ def audit_zip(zip_path: Path) -> tuple[dict[str, Any], list[str]]:
     stats["vendor_pkgs"] = len(_EXPECTED_VENDOR_PKGS & vendor_top_dirs)
     if missing_vendor:
         errs.append(f"ZIP_VENDOR_MISSING: {missing_vendor}")
+    if vendor_manifest_text is None:
+        errs.append("ZIP_VENDOR_MANIFEST_MISSING: payload/scripts/vendor_py312/MANIFEST.sha256")
+    else:
+        manifest_map: dict[str, str] = {}
+        for ln in vendor_manifest_text.splitlines():
+            if not ln.strip():
+                continue
+            parts_m = ln.split("  ", 1)
+            if len(parts_m) != 2 or not re.fullmatch(r"[0-9a-f]{64}", parts_m[0]):
+                errs.append(f"ZIP_VENDOR_MANIFEST_BAD_LINE: {ln!r}")
+                continue
+            manifest_map[parts_m[1]] = parts_m[0]
+        if manifest_map == vendor_actual_hashes and len(manifest_map) > 0:
+            stats["manifest_verified"] = True
+        else:
+            extra_m = sorted(set(manifest_map) - set(vendor_actual_hashes))
+            missing_m = sorted(set(vendor_actual_hashes) - set(manifest_map))
+            mismatched_m = [k for k in sorted(set(manifest_map) & set(vendor_actual_hashes)) if manifest_map[k] != vendor_actual_hashes[k]]
+            errs.append(
+                f"ZIP_VENDOR_MANIFEST_MISMATCH: extra={len(extra_m)} missing={len(missing_m)} hash_diff={len(mismatched_m)}"
+            )
     if not stats["exe_verified"]:
         errs.append("ZIP_MISSING_OR_INVALID_EXE: payload/scripts/quota_guard_fast.exe")
 
@@ -391,12 +599,17 @@ def main() -> int:
     ap.add_argument("--repo", default=str(Path(__file__).resolve().parent.parent), help="Repository root path")
     ap.add_argument("--check-exe", default="", help="Optional path to quota_guard_fast.exe to verify PE32+ imports")
     ap.add_argument("--check-zip", default="", help="Optional path to built release ZIP to verify")
+    ap.add_argument(
+        "--skip-release-docs",
+        action="store_true",
+        help="Skip version-consistency check on Stage-5 held release docs/SVGs (README*, BENCHMARKS.md, *.svg)",
+    )
     args = ap.parse_args()
 
     repo = Path(args.repo).resolve()
     all_errs: list[str] = []
 
-    r_stats, r_errs = audit_repo(repo)
+    r_stats, r_errs = audit_repo(repo, skip_release_docs=args.skip_release_docs)
     all_errs.extend(r_errs)
     print(
         f"[REPO] files={r_stats['files']} py={r_stats['py']} json={r_stats['json']} "
@@ -415,7 +628,8 @@ def main() -> int:
         all_errs.extend(z_errs)
         print(
             f"[ZIP ] path={zp.name} entries={z_stats['entries']} exe_ok={z_stats['exe_verified']} "
-            f"vendor_pkgs={z_stats['vendor_pkgs']}/{len(_EXPECTED_VENDOR_PKGS)} errors={len(z_errs)}"
+            f"vendor_pkgs={z_stats['vendor_pkgs']}/{len(_EXPECTED_VENDOR_PKGS)} "
+            f"manifest_ok={z_stats['manifest_verified']} errors={len(z_errs)}"
         )
 
     if all_errs:

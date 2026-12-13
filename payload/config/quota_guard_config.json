@@ -1,7 +1,7 @@
 {
   "product": "AntiLimity",
-  "release": "0.1.0",
-  "version": "0.1.0",
+  "release": "0.1.1",
+  "version": "0.1.1",
   "enabled": true,
   "root_guard_enabled": false,
   "root_soft_tokens": 440000,
@@ -46,5 +46,9 @@
   "write_file_edit_guard_enabled": true,
   "ps_and_rewrite_enabled": true,
   "cross_agent_read_advisory_enabled": false,
+  "exploratory_streak_advisory_turns": 12,
+  "exploratory_streak_min_tokens": 120000,
+  "tool_bloat_warn_bytes": 65536,
+  "state_db_retention_days": 30,
   "test_overrides": {}
 }

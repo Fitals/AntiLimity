@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Antigravity QuotaGuard v4.0 — Crash-Proof `ffmpeg` HD Contact-Sheet Engine.
+AntiLimity v0.1.1 (QuotaGuard) — Crash-Proof `ffmpeg` HD Contact-Sheet Engine.
 
 Lazy-imported ONLY on >8 MB raw video reads or >=6 same-folder image bursts
 (0 ms import cost on normal hook calls).

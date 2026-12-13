@@ -10,19 +10,31 @@ After running `installer\install.bat` (or `installer\install.ps1`):
 
 1. **Restart Antigravity IDE once.**
    - **Hooks (`quota_guard_fast.exe` / `hooks.json`)** take effect immediately on the next agent turn.
-   - **The MCP server (`ace_mcp.py`)** is spawned once per Antigravity IDE session and caches imported modules in `sys.modules`. A single IDE restart ensures Antigravity loads `ace_mcp.py` with all 6 eager + 2 lazy tools (`3,316 B` wire schema).
-2. **Verify the native C++20 dispatcher self-check:**
+   - **The MCP server (`ace_mcp.py`)** is spawned once per Antigravity IDE session and caches imported modules in `sys.modules`. A single IDE restart ensures Antigravity loads `ace_mcp.py` (`v0.1.1`) with all 6 eager + 2 lazy tools (`<= 3,316 B` wire schema).
+2. **Run the 10-point local health doctor:**
+   ```bat
+   installer\doctor.bat
+   ```
+   *(Or directly: `python -B "%USERPROFILE%\.gemini\config\scripts\agy_quota_audit.py" --doctor` — supports `--fix` and `--json`.)*
+3. **Verify the native C++20 dispatcher self-check:**
    ```bat
    "%USERPROFILE%\.gemini\config\scripts\quota_guard_fast.exe" self_check
    ```
-   Expected result: exit code `0` and JSON output reporting `"version":"0.1.0"`.
-3. **Verify `ace_mcp.py` startup without mutating caches:**
+   Expected result: exit code `0` and JSON output reporting `"version":"0.1.1"`.
+4. **Verify `ace_mcp.py` startup without mutating live caches:**
    ```powershell
-   $init = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"check","version":"1.0"}}}'
+   $env:ACE_CACHE_DIR = Join-Path $env:TEMP "antilimity_probe_cache"
+   $init = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"check","version":"0.1.1"}}}'
    $init | python -u -B "$env:USERPROFILE\.gemini\config\scripts\ace_mcp.py"
    ```
-   Expected result: JSON-RPC response containing `"serverInfo":{"name":"ace","version":"0.1.0"}`.
-4. **Verify config:** Open `%USERPROFILE%\.gemini\config\quota_guard_config.json` and confirm `"product": "AntiLimity"` and `"version": "0.1.0"`.
+   Expected result: JSON-RPC response containing `"serverInfo":{"name":"ace","version":"0.1.1"}`.
+5. **Verify config:** Open `%USERPROFILE%\.gemini\config\quota_guard_config.json` and confirm `"product": "AntiLimity"` and `"version": "0.1.1"`.
+
+### Zero-Data-Loss Upgrades (`v0.1.0 -> v0.1.1`)
+Re-running `installer\install.bat` over an existing AntiLimity installation upgrades safely without data loss:
+- Existing `quota_guard_config.json` customizations are **deep-merged** with new `0.1.1` defaults (user overrides are preserved).
+- The installer self-test runs strictly against an isolated temporary `ACE_CACHE_DIR` and temporary `state.db`, so your live `ace_state.db` (`repo_knowledge`, `vm_runs`, `exec_runs`, `repo_world_snapshots`) is **never** wiped.
+- `quota_guard_fast.exe` and `vendor_py312` (gated by `MANIFEST.sha256`) use **atomic Windows rename-swaps**, so upgrading while Antigravity briefly holds a file lock succeeds cleanly.
 
 ---
 
@@ -61,7 +73,7 @@ Windows accounts whose `%USERPROFILE%` directory contains non-ASCII characters (
 
 ## 4. Windows SmartScreen / Unsigned `quota_guard_fast.exe`
 
-The Git repository commits only pure auditable source code (`payload\scripts\src\quota_guard_fast.cpp`), while GitHub Release ZIPs (`AntiLimity-v0.1.0-win64.zip`) include a CI-built `quota_guard_fast.exe` with `SHA256SUMS.txt`. Because AntiLimity is an open-source project without a paid commercial Authenticode certificate, Windows SmartScreen or Defender may display a standard *"Windows protected your PC / Unknown publisher"* warning for the prebuilt binary.
+The Git repository commits only pure auditable source code (`payload\scripts\src\quota_guard_fast.cpp`), while GitHub Release ZIPs (`AntiLimity-v0.1.1-win64.zip`) include a CI-built `quota_guard_fast.exe` with `SHA256SUMS.txt` and `vendor_py312/MANIFEST.sha256`. Because AntiLimity is an open-source project without a paid commercial Authenticode certificate, Windows SmartScreen or Defender may display a standard *"Windows protected your PC / Unknown publisher"* warning for the prebuilt binary.
 
 You have three transparent options:
 
@@ -97,24 +109,27 @@ If an enterprise endpoint policy forbids running unsigned `.exe` binaries (or if
 
 ---
 
-## 5. Inspecting Token & Quota Telemetry
+## 5. Health Doctor & Quota Telemetry (`doctor.bat` / `check_quota_audit.bat`)
 
-Run the bundled local audit launcher:
+Run the bundled local health doctor or audit launcher:
 
 ```bat
+installer\doctor.bat
 installer\check_quota_audit.bat
+installer\check_quota_audit.bat --compare <cid_a> <cid_b>
+installer\check_quota_audit.bat --tools <cid>
 ```
 
-This invokes `%USERPROFILE%\.gemini\config\scripts\agy_quota_audit.py` strictly read-only against your local Antigravity SQLite conversation databases and reports:
+`agy_quota_audit.py` runs strictly read-only against your local Antigravity SQLite conversation databases (with `--doctor --fix` optionally repairing local config/stale lock issues) and reports:
 
+- 10-point health & configuration checks (`--doctor [--fix] [--json]`)
 - Per-conversation call count, peak `prompt_tokens`, and `>200k` 2x-cliff turns
-- Input, cache-read, thinking, and visible output token totals
-- Canonical `W1` and `W2` weighted quota consumption
-- Cache hit efficiency and per-tool breakdown
+- Input, cache-read, thinking, and visible output token totals + side-by-side A/B comparison (`--compare`)
+- Canonical `W1` and `W2` weighted quota consumption, cache hit efficiency, and per-tool breakdown (`--tools`)
 
-### Understanding Predictive Pre-Cliff Advisories (`L1` / `L2`)
-- When a long session approaches the `200k` 2x pricing cliff (`L1` at `>= 175k` effective or `>= 160k` with velocity projected `>= 198k`; `L2` at `>= 185k`), QuotaGuard injects a **non-blocking** advisory via `PreInvocation.injectSteps`.
-- The `512k` context window remains unlocked — you can continue working normally, or pack a clean `PCSC` handoff capsule (`mcp_ace_memory(action="pack_handoff")`) to resume in a fresh `<200k` thread without re-reading the codebase.
+### Understanding Adaptive Predictive Pre-Cliff Advisories (`L1` / `L2`)
+- When a long session approaches the `200k` 2x pricing cliff (calibrated `bpt_ema` early L1 at `>= 145k` when velocity-projected `>= 195k`, or direct single-shot L2 at `>= 188k`), QuotaGuard injects a **non-blocking** advisory with zero-IO tool-bloat attribution via `PreInvocation.injectSteps`.
+- The `512k` context window remains unlocked — you can continue working normally, or pack a clean non-spilling `PCSC` handoff capsule (`mcp_ace_memory(action="pack_handoff")`) to resume in a fresh `<200k` thread without re-reading the codebase.
 - To recover structured state from a past or stalled conversation with **zero LLM tokens**, run:
   ```bat
   python -B "%USERPROFILE%\.gemini\config\scripts\ace_pcsc.py" extract <conversation_id> --repo "<path_to_repo>"
@@ -127,9 +142,9 @@ This invokes `%USERPROFILE%\.gemini\config\scripts\agy_quota_audit.py` strictly 
 | Symptom | Root Cause | Resolution |
 | :--- | :--- | :--- |
 | MCP tools missing `contract`, `patch_verify`, `manifest`, or `ext_type` | Antigravity IDE has not been restarted since installation (old `ace_mcp.py` still resident in memory) | Restart Antigravity IDE once. |
-| `patch_verify` denies a verification command (`CMD_JAIL_VIOLATION`) | `patch_verify` strictly allows only bare allowlisted runners (`python -m unittest\|pytest\|py_compile`, `javac -proc:none`, `cargo check\|test`, `go test`, `npm test`) without shell chains | Use an allowlisted verifier command in `patch_verify`, or run arbitrary build scripts via `mcp_ace_exec(action="run")`. |
-| `read(mode="contract")` shows basic outline without Tree-sitter annotations | Running Python 3.11/3.13/3.14 without `tree-sitter>=0.25` installed | Install CPython 3.12 x64 (uses bundled offline `vendor_py312`) or install `tree-sitter>=0.25` wheels via `pip`. |
-| Stale repo graph or FTS index after manual external file moves | Cached SQLite DB under `ace_cache\` | Close Antigravity and delete `%USERPROFILE%\.gemini\config\scripts\ace_cache\{graph,fts,contracts}_*.db*`; caches rebuild automatically on next query. |
+| `patch_verify` denies a verification command (`CMD_JAIL_VIOLATION`) | `patch_verify` strictly allows only bare allowlisted runners (`python -m unittest\|pytest\|py_compile`, `javac -proc:none`, `cargo check\|test\|clippy`, `go test\|vet`, `npm test`, system-PATH `tsc --noEmit`, `dotnet test\|build --no-restore`) without shell chains or response files | Use an allowlisted verifier command (or `cmd="dry_run"` for zero-write preview) in `patch_verify`, or run arbitrary build scripts via `mcp_ace_exec(action="run")`. |
+| `read(mode="contract")` shows basic outline without Tree-sitter annotations | Running Python 3.10/3.11/3.13/3.14 without `tree-sitter>=0.25` installed | Install CPython 3.12 x64 (uses bundled offline `vendor_py312`) or install `tree-sitter>=0.25` wheels via `pip`. Built-in stdlib fallback still provides `>= 85%` recall and `>= 80%` precision. |
+| Stale repo graph or FTS index after manual external file moves | `v0.1.1` automatically invalidates caches on external NTFS/POSIX in-place edits via file-level `os.scandir` fingerprinting; corrupted DBs can be reset manually | Run `installer\doctor.bat` or close Antigravity and delete `%USERPROFILE%\.gemini\config\scripts\ace_cache\{graph,fts,contracts}_*.db*`; caches rebuild automatically on next query. |
 | `mcp_ace_exec` or `mcp_ace_vm(mode="patch")` denied inside a subagent | Subagent was spawned read-only (`EnableWriteTools=false`) or attached to a `readonly` branch | Expected security behavior. Run mutations only from root or write-enabled branches (`cow` / `git_worktree`). |
 | Leftover CoW staging folders in `%TEMP%\ace_branches\` after hard crash | Interrupted branch workflow | Inspect or discard branches via `mcp_ace_branch(action="list")` / `revert`, or safely remove unused subdirectories inside `%TEMP%\ace_branches\` once Antigravity is closed. |
 
@@ -145,7 +160,7 @@ To remove AntiLimity and restore your previous configuration cleanly:
    ```bat
    installer\uninstall.bat
    ```
-   *(Or silently via PowerShell: `powershell -NoProfile -ExecutionPolicy Bypass -File installer\uninstall.ps1 -Silent`)*
+   *(Or silently via PowerShell: `powershell -NoProfile -ExecutionPolicy Bypass -File installer\uninstall.ps1 -Silent` — add **`-KeepMemory`** to preserve your `ace_cache\ace_state.db` repository invariants and history while removing all scripts, hooks, and per-repo index caches.)*
 2. Restart Antigravity IDE once so the running MCP server process exits cleanly.
 
 Uninstallation restores your backed-up `AGENTS.md`, `hooks.json`, and `mcp_config.json`, removes AntiLimity-managed scripts/skills/workflows, and **never** touches your Antigravity conversation history, login session, or workspace source repositories.

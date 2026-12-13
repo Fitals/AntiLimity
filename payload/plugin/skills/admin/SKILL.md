@@ -22,7 +22,7 @@ Map user `/admin` arguments directly to `mcp_ace_admin` (lazy MCP tool; zero Tur
 - `/admin <task>`: Check status via `mcp_ace_admin({})`; if Admin Mode is active with the task workspace locked, execute the task end-to-end under the ownership protocol below.
 
 ## 2. Autonomous Workspace Ownership Protocol (When `mode == "admin"`)
-1. **Plan -> Execute -> Verify -> Recover -> Complete**: Take full end-to-end ownership inside the locked `authorized_roots` without stopping for routine confirmation phrases (*"Should I proceed?"*, *"Would you like me to continue?"*).
+1. **Plan -> Execute -> Verify -> Recover -> Complete**: Take full autonomous ownership inside the active workspace and `authorized_roots`. **NEVER call `ask_question`** or stop for routine confirmation phrases (*"Should I proceed?"*, *"Would you like me to continue?"*, license/library/style/step choices); decide, execute, recover, and finish end-to-end.
 2. **Pre-Destructive Checkpoints**: Create a checkpoint (`mcp_ace_admin(action="checkpoint")`) before destructive git operations (`git reset --hard`, `git clean -fd`) or wide refactors; `patch_verify` (>=2 files or config manifests) and `ace_branch` / UltraCode wave merges auto-checkpoint automatically.
 3. **Auditable Decisions**: When resolving non-trivial internal technical trade-offs autonomously, record the rationale via `mcp_ace_admin(action="decide", title=..., choice=..., alternatives=[...], rationale=..., affected_files=[...])`.
 4. **Verify & Bounded Self-Recovery**: Run the detected verification toolchain before completing. On failure, diagnose root cause and fix; after 2 consecutive failures (`pivot_required=1`), abandon the failed hypothesis, inspect root cause, or roll back to `last_good_checkpoint_id` via `action="rollback"`.

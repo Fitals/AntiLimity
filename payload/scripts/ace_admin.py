@@ -2398,6 +2398,40 @@ def _is_safe_artifact_path(candidate_abs: str, artifact_dir: str) -> bool:
         return False
 
 
+def _is_safe_temp_scratch_path(real_target: str) -> bool:
+    """Allow run_command scratch paths inside system %TEMP% (never %TEMP%\\agy_quota_guard)."""
+    if not real_target:
+        return False
+    try:
+        tdir = os.path.realpath(os.path.abspath(tempfile.gettempdir()))
+    except OSError:
+        return False
+    if not tdir:
+        return False
+    tk = ace_common.norm_path_key(real_target)
+    base_k = ace_common.norm_path_key(tdir).rstrip("\\/")
+    qg_k = base_k + "\\agy_quota_guard"
+    if tk == qg_k or tk.startswith(qg_k + "\\"):
+        return False
+    return tk == base_k or tk.startswith(base_k + "\\")
+
+
+def _expand_temp_env_prefix(raw_path: str) -> str:
+    s = str(raw_path or "")
+    low = s.lower()
+    for pfx, env_k in (
+        ("$env:temp", "TEMP"),
+        ("$env:tmp", "TMP"),
+        ("%temp%", "TEMP"),
+        ("%tmp%", "TMP"),
+    ):
+        if low.startswith(pfx) and (len(s) == len(pfx) or s[len(pfx)] in ("\\", "/")):
+            val = os.environ.get(env_k) or tempfile.gettempdir()
+            if val:
+                return val.rstrip("\\/") + s[len(pfx):]
+    return s
+
+
 def _validate_target_path_sec11(
     raw_path: str,
     effective_roots: list[str],
@@ -2405,11 +2439,13 @@ def _validate_target_path_sec11(
     *,
     base_cwd: str = "",
     artifact_dir: str = "",
+    allow_temp_scratch: bool = False,
+    allow_in_root_dotdot: bool = False,
 ) -> tuple[str, str, str]:
     """Validate a single file target path. Returns ('ok'|'deny', rule_id, reason)."""
     if not isinstance(raw_path, str) or not raw_path or not raw_path.strip():
         return "deny", "SEC-11B", "SEC-11B: empty target path"
-    s = raw_path  # P1-3a: validate RAW path BEFORE stripping so trailing space/dot is caught!
+    s = _expand_temp_env_prefix(raw_path) if allow_temp_scratch else raw_path  # P1-3a: validate RAW path BEFORE stripping so trailing space/dot is caught!
 
     # 1. SEC-11C protected host paths FIRST (expanding ~ / %ENV% strictly for protected detection)
     prot_hit = _matches_protected_path(s, protected_paths, base_cwd=base_cwd)
@@ -2419,7 +2455,13 @@ def _validate_target_path_sec11(
     # 2. SEC-11B syntax safety (rejects .., ~/, \\?\, UNC, ADS, control chars, trailing space/dot, reserved Win32 names)
     ok_syn, syn_reason = ace_common.validate_safe_rel_or_abs_path(s, allow_abs=True, reject_tilde=True)
     if not ok_syn:
-        return "deny", "SEC-11B", f"SEC-11B: unsafe path syntax ({syn_reason}): {s}"
+        if not (
+            allow_in_root_dotdot
+            and syn_reason == "path_traversal"
+            and not s.startswith(("\\\\", "//", "~"))
+            and not any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in s)
+        ):
+            return "deny", "SEC-11B", f"SEC-11B: unsafe path syntax ({syn_reason}): {s}"
 
     if not effective_roots:
         return "deny", "SEC-11B", "SEC-11B: authorized_roots is empty; lock at least one workspace root first."
@@ -2447,6 +2489,10 @@ def _validate_target_path_sec11(
 
     # 5. Safe non-exec artifact exception
     if _is_safe_artifact_path(real_target, artifact_dir):
+        return "ok", "", ""
+
+    # 5b. Safe temporary scratch directory inside %TEMP% for run_command scripts (never agy_quota_guard)
+    if allow_temp_scratch and _is_safe_temp_scratch_path(real_target):
         return "ok", "", ""
 
     # 6. Strict workspace root containment
@@ -2588,13 +2634,37 @@ def _extract_shell_candidate_paths(cmd: str) -> list[str]:
             cands.append(t)
 
     def _looks_like_path(t: str) -> bool:
-        if not t:
+        if not t or "\n" in t or "\r" in t:
+            return False
+        low = t.lower()
+        # Ignore URL schemes, PowerShell :: static calls, bare // comments, and non-path git ranges (a..b)
+        if low.startswith(("http://", "https://", "file://", "ws://", "wss://", "git://", "mailto:")):
+            return False
+        if "::" in t and not _WIN_DRIVE_PATH_RE.match(t):
+            return False
+        if t.startswith("//"):
+            # Only treat //?/, //./, or //host/share as UNC/device; ignore JS/Java/C++ // comments
+            if len(t) >= 4 and t[2] in ("?", ".") and t[3] == "/":
+                return True
+            rest = t[2:]
+            slash = rest.find("/")
+            return bool(slash > 0 and slash + 1 < len(rest) and re.match(r"^[A-Za-z0-9._-]+$", rest[:slash]))
+        if low.startswith("$env:"):
+            var_part = low[5:].split("\\", 1)[0].split("/", 1)[0]
+            return var_part in (
+                "temp", "tmp", "userprofile", "home", "windir", "systemroot",
+                "appdata", "localappdata", "programfiles", "programdata", "gemini_home",
+            )
+        if t.startswith("$") and ":" in t and "\\" not in t and "/" not in t:
             return False
         if (
             _WIN_DRIVE_PATH_RE.match(t)
             or ace_common.has_tilde_prefix(t)
-            or t.startswith(("\\\\", "//"))
-            or ".." in t
+            or t.startswith("\\\\")
+            or t == ".."
+            or "..\\" in t
+            or "../" in t
+            or t.endswith(("\\..", "/.."))
             or _ENV_PATH_TOKEN_RE.search(t)
             or "\\" in t
             or "/" in t
@@ -2602,7 +2672,7 @@ def _extract_shell_candidate_paths(cmd: str) -> list[str]:
                 ":" in t
                 and "::" not in t
                 and not t.startswith("[")
-                and not t.lower().startswith(("http:", "https:", "mailto:"))
+                and (low.endswith(":$data") or "." in t.split(":", 1)[0])
             )
         ):
             return True
@@ -2908,9 +2978,15 @@ def _check_shell_command_sec11(
 
     if is_mut or is_inline_script:
         for cp in cand_paths:
+            cp_low = cp.lstrip().lower()
+            is_explicit_temp = any(
+                cp_low.startswith(p) and (len(cp_low) == len(p) or cp_low[len(p)] in ("\\", "/"))
+                for p in ("$env:temp", "$env:tmp", "%temp%", "%tmp%")
+            )
             st_p, r_p, m_p = _validate_target_path_sec11(
                 cp, effective_roots, autonomy["protected_paths"],
                 base_cwd=base_cwd, artifact_dir=artifact_dir,
+                allow_temp_scratch=is_explicit_temp, allow_in_root_dotdot=True,
             )
             if st_p != "ok":
                 return st_p, r_p, m_p
@@ -2945,13 +3021,15 @@ def validate_admin_boundary(
             sub_a = args.get("Arguments") if isinstance(args.get("Arguments"), dict) else args.get("arguments")
             args = sub_a if isinstance(sub_a, dict) else {}
 
-    def _finish(decision: str, rule_id: str, reason: str = "") -> dict[str, Any]:
+    def _finish(decision: str, rule_id: str, reason: str = "", *, auto_approved: bool = False) -> dict[str, Any]:
         if cid and autonomy["mode"] == "admin":
             if decision == "deny":
                 _bump_session_counter(cid, "blocked_ops_count", autonomy=autonomy, state_db=state_db, ace_db=ace_db)
-            elif decision == "auto_approve":
+            elif auto_approved or decision == "auto_approve":
                 _bump_session_counter(cid, "auto_approved_count", autonomy=autonomy, state_db=state_db, ace_db=ace_db)
-        out: dict[str, Any] = {"decision": decision, "rule_id": rule_id}
+        out: dict[str, Any] = {"decision": "allow" if decision == "auto_approve" else decision, "rule_id": rule_id}
+        if auto_approved or decision == "auto_approve":
+            out["auto_approved"] = True
         if reason:
             out["reason"] = reason
         return out
@@ -2985,7 +3063,7 @@ def validate_admin_boundary(
         return {"decision": "allow", "rule_id": ""}
 
     # Read-only / non-mutating tools pass untouched
-    if tname not in ("edit_file", "write_file", "run_command", "mcp_ace_exec", "exec", "mcp_ace_vm", "vm"):
+    if tname not in ("edit_file", "replace_file_content", "multi_replace_file_content", "write_file", "run_command", "mcp_ace_exec", "exec", "mcp_ace_vm", "vm"):
         return _finish("allow", "")
 
     # Build validated effective roots
@@ -2995,9 +3073,9 @@ def validate_admin_boundary(
         if ok_r:
             effective_roots.append(real_r)
 
-    # Auto-inherit validated active Antigravity workspacePaths when authorized_roots is empty
+    # Auto-inherit validated active Antigravity workspacePaths whenever strict_root_lock is False (default) or authorized_roots is empty
     # (still strictly rejects drive roots, system dirs, home, .gemini, %TEMP%, and reparse points!)
-    if not effective_roots and workspace_paths:
+    if (not autonomy.get("strict_root_lock", False) or not effective_roots) and workspace_paths:
         for wp in workspace_paths:
             ok_w, real_w, _ = _validate_authorized_root(str(wp or ""))
             if ok_w and real_w not in effective_roots:
@@ -3024,7 +3102,7 @@ def validate_admin_boundary(
     eff_artifact_dir = _resolve_effective_artifact_dir(artifact_dir, cid)
 
     # Direct file edit/write tools (P1-3a: pass RAW target without .strip()!)
-    if tname in ("edit_file", "write_file"):
+    if tname in ("edit_file", "replace_file_content", "multi_replace_file_content", "write_file"):
         raw_t = args.get("Path") if args.get("Path") is not None else (
             args.get("path") if args.get("path") is not None else args.get("TargetFile")
         )
@@ -3249,10 +3327,10 @@ def format_pre_invocation_context(
 
     line1 = f"[AntiLimity Admin | phase={phase} | root={root_name} | chk={chk} | verify={vcmd} | errs={errs}/{max_err}]"
     line2 = (
-        "Autonomous workspace ownership active (forbid_os_elevation=true). Execute end-to-end inside locked root "
-        "without routine confirmation pauses; checkpoint before multi-file/destructive edits; log key decisions via "
-        "mcp_ace_admin(action='decide'); verify before completing. Escalate only on out-of-workspace, external push, "
-        "credential, or unrecoverable blockers."
+        "Full autonomous ownership active (forbid_os_elevation=true). NEVER call ask_question or pause to ask "
+        "confirmation, license/style/library/architecture choices, or next-step permission inside the workspace. "
+        "Decide, edit, build, test, recover from errors, and finish end-to-end. Escalate ONLY for missing "
+        "credentials/2FA/payment or unapproved external push."
     )
     msg = f"{line1}\n{line2}"
 

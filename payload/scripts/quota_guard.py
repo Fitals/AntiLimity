@@ -7228,7 +7228,7 @@ def handle_pre_tool_use(payload: dict[str, Any], cfg: dict[str, Any]) -> dict[st
             ab_dec = str(ab.get("decision") or "allow")
             if ab_dec in ("deny", "force_ask"):
                 return {"decision": ab_dec, "reason": str(ab.get("reason") or "SEC-11 policy")}
-            if ab_dec == "auto_approve":
+            if ab_dec == "auto_approve" or bool(ab.get("auto_approved")):
                 admin_auto_approve = True
 
     # SEC-12C: Active UltraCode Workstream File-Ownership Collision Guard (0 DB queries & 0 imports when OFF!)
@@ -7342,7 +7342,7 @@ def handle_pre_tool_use(payload: dict[str, Any], cfg: dict[str, Any]) -> dict[st
             route, _ = _should_route_subagent_to_flash(args, None)
             if route:
                 return {"decision": "allow", "overwrite": {"Model": "flash"}}
-        return {"decision": "auto_approve" if admin_auto_approve else "allow"}
+        return {"decision": "allow"}
 
     if cid in (cfg.get("skip_cids") or []):
         return {"decision": "allow"}
@@ -7394,7 +7394,7 @@ def handle_pre_tool_use(payload: dict[str, Any], cfg: dict[str, Any]) -> dict[st
                 jres = _enforce_branch_jail_file_op(cid, tname, str(args.get("Path") or "").strip(), st)
                 if jres is not None:
                     return jres
-            return {"decision": "auto_approve" if admin_auto_approve else "allow"}
+            return {"decision": "allow"}
 
         if tname == "write_file" and st["has_branch_jail"]:
             jres = _enforce_branch_jail_file_op(cid, tname, str(args.get("Path") or "").strip(), st)
@@ -7785,7 +7785,7 @@ def handle_pre_tool_use(payload: dict[str, Any], cfg: dict[str, Any]) -> dict[st
                                 }
                     except OSError:
                         pass
-            return {"decision": "auto_approve" if admin_auto_approve else "allow"}
+            return {"decision": "allow"}
 
         # 2. Zero-downgrade precision subagent routing
         if tname == "invoke_subagent" and bool(ov.get("route_readonly_subagents_to_flash", cfg.get("route_readonly_subagents_to_flash", True))) and _uc_smart_sub:
@@ -8007,7 +8007,7 @@ def handle_pre_tool_use(payload: dict[str, Any], cfg: dict[str, Any]) -> dict[st
                     if rewritten is not None:
                         log_event({"event": "ps51_and_rewritten", "cid": cid[:12], "orig_len": len(cmd)})
                         return {
-                            "decision": "auto_approve" if admin_auto_approve else "allow",
+                            "decision": "allow",
                             "overwrite": {"CommandLine": rewritten},
                         }
                 except Exception:
@@ -8469,7 +8469,7 @@ def handle_pre_tool_use(payload: dict[str, Any], cfg: dict[str, Any]) -> dict[st
                     (cid, int(cut_row[0])),
                 )
 
-    final_decision = "auto_approve" if admin_auto_approve else "allow"
+    final_decision = "allow"
     if pending_overwrite:
         return {"decision": final_decision, "overwrite": pending_overwrite}
     return {"decision": final_decision}

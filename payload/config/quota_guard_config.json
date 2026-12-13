@@ -6,6 +6,7 @@
     "mode": "default",
     "authorized_roots": [],
     "protected_paths": [],
+    "strict_root_lock": false,
     "allow_local_git": true,
     "require_consent_for_external_push": true,
     "forbid_os_elevation": true,

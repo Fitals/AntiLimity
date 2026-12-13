@@ -3726,6 +3726,7 @@ struct AutonomyConfig {
     std::vector<std::string> authorized_roots_norm;
     std::vector<std::string> protected_paths;
     std::vector<std::string> protected_paths_norm;
+    bool strict_root_lock = false;
     bool allow_local_git = true;
     bool require_consent_for_external_push = true;
     bool forbid_os_elevation = true;  // NON-OVERRIDABLE INVARIANT
@@ -4026,7 +4027,8 @@ FastConfig LoadFastConfigFromPath(const std::string& config_path_utf8) {
                 }
             }
             bool ignored_forbid_elev = true;
-            if (!read_abool("allow_local_git", cfg.autonomy.allow_local_git) ||
+            if (!read_abool("strict_root_lock", cfg.autonomy.strict_root_lock) ||
+                !read_abool("allow_local_git", cfg.autonomy.allow_local_git) ||
                 !read_abool("require_consent_for_external_push", cfg.autonomy.require_consent_for_external_push) ||
                 !read_abool("forbid_os_elevation", ignored_forbid_elev) ||
                 !read_abool("auto_checkpoint_enabled", cfg.autonomy.auto_checkpoint_enabled) ||
@@ -6197,10 +6199,49 @@ bool IsAdminCmdMutating(std::string_view raw_cmd) {
     return false;
 }
 
+bool IsWinDeviceOrUncTokenUtf8(std::string_view tok) {
+    if (tok.size() < 2) return false;
+    // Backslash UNC or Win32 device/extended prefix: \\?\..., \\.\..., \\host...
+    if (tok[0] == '\\' && tok[1] == '\\') {
+        return tok.size() >= 3 && tok[2] != '\\';
+    }
+    // Forward-slash Win32 device/extended prefix: //?/..., //./...
+    if (tok[0] == '/' && tok[1] == '/') {
+        if (tok.size() >= 4 && (tok[2] == '?' || tok[2] == '.') && tok[3] == '/') {
+            return true;
+        }
+        // Forward-slash UNC: //host/share (reject bare // or /// comments in JS/Java/C++ code!)
+        std::string_view rest = tok.substr(2);
+        size_t sl = rest.find('/');
+        if (sl == std::string_view::npos || sl == 0 || sl + 1 >= rest.size()) return false;
+        for (size_t k = 0; k < sl; ++k) {
+            char c = rest[k];
+            bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                      (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
+            if (!ok) return false;
+        }
+        return true;
+    }
+    return false;
+}
+
 bool LooksLikeCmdPathCandidate(std::string_view tok) {
     if (tok.empty()) return false;
+    for (char c : tok) {
+        if (c == '\n' || c == '\r') return false;
+    }
+    std::string low = ToLowerAsciiAndCyrillicUtf8(tok);
+    if (low.rfind("http://", 0) == 0 || low.rfind("https://", 0) == 0 ||
+        low.rfind("file://", 0) == 0 || low.rfind("ws://", 0) == 0 ||
+        low.rfind("wss://", 0) == 0 || low.rfind("git://", 0) == 0 ||
+        low.rfind("mailto:", 0) == 0) {
+        return false;
+    }
+    if (!IsDriveAbsPathUtf8(tok) && tok.find("::") != std::string_view::npos) {
+        return false;
+    }
     if (IsDriveAbsPathUtf8(tok)) return true;
-    if (tok.size() >= 2 && (tok[0] == '\\' || tok[0] == '/') && (tok[1] == '\\' || tok[1] == '/')) return true;
+    if (IsWinDeviceOrUncTokenUtf8(tok)) return true;
     if (tok == "~" || (tok.size() >= 2 && tok[0] == '~' && (tok[1] == '/' || tok[1] == '\\'))) return true;
     if (tok == ".." || tok.find("..\\") != std::string_view::npos || tok.find("../") != std::string_view::npos) return true;
     if (tok.size() >= 3 && (tok.substr(tok.size() - 3) == "\\.." || tok.substr(tok.size() - 3) == "/..")) return true;
@@ -6209,8 +6250,16 @@ bool LooksLikeCmdPathCandidate(std::string_view tok) {
         size_t p2 = (p1 != std::string_view::npos) ? tok.find('%', p1 + 1) : std::string_view::npos;
         if (p2 != std::string_view::npos && p2 > p1 + 1) return true;
     }
-    std::string low = ToLowerAsciiAndCyrillicUtf8(tok);
-    if (low.find("$env:") != std::string::npos || low.find("$home") != std::string::npos ||
+    if (low.rfind("$env:", 0) == 0) {
+        std::string_view rest = std::string_view(low).substr(5);
+        size_t sep = rest.find_first_of("\\/");
+        std::string_view var = (sep == std::string_view::npos) ? rest : rest.substr(0, sep);
+        return var == "temp" || var == "tmp" || var == "userprofile" || var == "home" ||
+               var == "windir" || var == "systemroot" || var == "appdata" ||
+               var == "localappdata" || var == "programfiles" || var == "programdata" ||
+               var == "gemini_home";
+    }
+    if (low.find("$home") != std::string::npos ||
         low.find(".gemini") != std::string::npos || low.find(".ssh") != std::string::npos ||
         low.find(".aws") != std::string::npos || low.find(".gnupg") != std::string::npos ||
         low.find(".kube") != std::string::npos || low.find(".gitconfig") != std::string::npos) {
@@ -6377,6 +6426,7 @@ void ExtractCmdPathCandidatesImpl(std::string_view raw_cmd, int depth, std::vect
 
         if (was_quoted && ShouldRecurseQuotedCmdTok(tok)) {
             ExtractCmdPathCandidatesImpl(tok, depth + 1, out);
+            continue;
         }
 
         bool inline_redir = false;
@@ -6419,6 +6469,10 @@ std::string ExpandKnownWinEnvPrefix(std::string_view raw_tok) {
         s = WideToUtf8(val) + s.substr(pfx.size());
         return true;
     };
+    if (replace_prefix("%temp%", L"TEMP")) return s;
+    if (replace_prefix("$env:temp", L"TEMP")) return s;
+    if (replace_prefix("%tmp%", L"TMP")) return s;
+    if (replace_prefix("$env:tmp", L"TMP")) return s;
     if (replace_prefix("%userprofile%", L"USERPROFILE")) return s;
     if (replace_prefix("$env:userprofile", L"USERPROFILE")) return s;
     if (replace_prefix("$home", L"USERPROFILE")) return s;
@@ -6516,11 +6570,32 @@ struct AdminBoundaryResult {
     std::string reason;
 };
 
+bool IsSafeTempScratchPathLower(const std::string& norm_path_lower) {
+    if (norm_path_lower.empty()) return false;
+    std::wstring temp_w = GetTempDirW();
+    if (temp_w.empty()) return false;
+    std::string temp_norm = CanonicalizeWinPathLowerUtf8(WideToUtf8(temp_w));
+    if (temp_norm.empty()) return false;
+    while (temp_norm.size() > 3 && temp_norm.back() == '\\') temp_norm.pop_back();
+    std::string qg_dir = temp_norm + "\\agy_quota_guard";
+    if (IsPathUnderDirLower(norm_path_lower, qg_dir)) return false;
+    if (IsPathUnderDirLower(norm_path_lower, temp_norm)) return true;
+    std::string temp_real;
+    if (TryResolveFinalPathLowerUtf8(temp_w, temp_real) && !temp_real.empty()) {
+        while (temp_real.size() > 3 && temp_real.back() == '\\') temp_real.pop_back();
+        std::string qg_real = temp_real + "\\agy_quota_guard";
+        if (IsPathUnderDirLower(norm_path_lower, qg_real)) return false;
+        if (IsPathUnderDirLower(norm_path_lower, temp_real)) return true;
+    }
+    return false;
+}
+
 AdminBoundaryResult CheckSingleFilePathAdminBoundary(
     const std::string& raw_path,
     const std::vector<std::string>& allowed_roots_norm,
     const AdminProtectedSet& prot_set,
-    const std::string& artifact_dir_norm
+    const std::string& artifact_dir_norm,
+    bool allow_temp_scratch = false
 ) {
     if (raw_path.empty()) {
         return {AdminBoundaryKind::Deny, "SEC-11B", "SEC-11B: Empty target path is denied in Admin Mode."};
@@ -6581,6 +6656,10 @@ AdminBoundaryResult CheckSingleFilePathAdminBoundary(
             return {AdminBoundaryKind::AutoApprove, "SEC-11-OK", ""};
         }
         return {AdminBoundaryKind::Deny, "SEC-11B", "SEC-11B: Executable file writes inside artifact directory are blocked in Admin Mode."};
+    }
+    // Safe temporary scratch directory inside %TEMP% for run_command scripts (never agy_quota_guard)
+    if (allow_temp_scratch && IsSafeTempScratchPathLower(norm)) {
+        return {AdminBoundaryKind::AutoApprove, "SEC-11-OK", ""};
     }
     return {AdminBoundaryKind::Deny, "SEC-11B", "SEC-11B: Target path lies outside locked authorized_roots."};
 }
@@ -7002,8 +7081,8 @@ AdminBoundaryResult EvaluateShellCmdAdminBoundary(
             return {AdminBoundaryKind::Deny, "SEC-11C", "SEC-11C: Command references protected host path."};
         }
         std::string exp = ExpandKnownWinEnvPrefix(raw_tok);
-        // Unconditionally block Win32 device/extended & UNC paths even in non-mutating commands
-        if (exp.size() >= 2 && (exp[0] == '\\' || exp[0] == '/') && (exp[1] == '\\' || exp[1] == '/')) {
+        // Unconditionally block real Win32 device/extended & UNC paths even in non-mutating commands
+        if (IsWinDeviceOrUncTokenUtf8(exp)) {
             return {AdminBoundaryKind::Deny, "SEC-11B", "SEC-11B: Win32 device/extended or UNC path is blocked in shell command."};
         }
         if (IsDriveAbsPathUtf8(exp)) {
@@ -7014,11 +7093,44 @@ AdminBoundaryResult EvaluateShellCmdAdminBoundary(
         }
         if (is_mut) {
             std::string bad_r;
+            bool resolved_safe_dotdot = false;
             if (HasAdminUnsafePathSyntaxUtf8(exp, bad_r)) {
-                return {AdminBoundaryKind::Deny, "SEC-11B", "SEC-11B: Mutating command uses unsafe path syntax (" + bad_r + ")."};
+                if (bad_r == "path_traversal" && !exp.empty() && exp[0] != '~' && !IsWinDeviceOrUncTokenUtf8(exp)) {
+                    std::string base_dir = !cwd_raw.empty()
+                        ? cwd_raw
+                        : (!first_ws_norm.empty() ? first_ws_norm
+                           : (!allowed_roots_norm.empty() ? allowed_roots_norm[0] : std::string{}));
+                    std::string joined = IsDriveAbsPathUtf8(exp)
+                        ? exp
+                        : (!base_dir.empty() ? (base_dir + "\\" + exp) : std::string{});
+                    if (!joined.empty()) {
+                        std::string canon = CanonicalizeWinPathLowerUtf8(joined);
+                        if (!canon.empty() && !IsProtectedHostPathLower(canon, prot_set) &&
+                            !HasReparsePointOnPathOrAncestorsW(Utf8ToWide(canon))) {
+                            for (const auto& r : allowed_roots_norm) {
+                                if (IsPathUnderDirLower(canon, r)) {
+                                    resolved_safe_dotdot = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (!resolved_safe_dotdot) {
+                    return {AdminBoundaryKind::Deny, "SEC-11B", "SEC-11B: Mutating command uses unsafe path syntax (" + bad_r + ")."};
+                }
             }
-            if (IsDriveAbsPathUtf8(exp)) {
-                auto pchk = CheckSingleFilePathAdminBoundary(exp, allowed_roots_norm, prot_set, artifact_dir_norm);
+            if (!resolved_safe_dotdot && IsDriveAbsPathUtf8(exp)) {
+                std::string raw_low = ToLowerAsciiAndCyrillicUtf8(TrimAsciiWhitespace(raw_tok));
+                auto starts_temp_env = [&](std::string_view pfx) -> bool {
+                    return raw_low.size() >= pfx.size() &&
+                           raw_low.compare(0, pfx.size(), pfx) == 0 &&
+                           (raw_low.size() == pfx.size() || raw_low[pfx.size()] == '\\' || raw_low[pfx.size()] == '/');
+                };
+                const bool is_explicit_temp =
+                    starts_temp_env("$env:temp") || starts_temp_env("$env:tmp") ||
+                    starts_temp_env("%temp%") || starts_temp_env("%tmp%");
+                auto pchk = CheckSingleFilePathAdminBoundary(exp, allowed_roots_norm, prot_set, artifact_dir_norm, is_explicit_temp);
                 if (pchk.kind == AdminBoundaryKind::Deny || pchk.kind == AdminBoundaryKind::Delegate) {
                     return pchk;
                 }
@@ -7481,10 +7593,10 @@ std::string BuildAdminPreInvDirective(const AdminSessionRow& s, const AutonomyCo
         " | verify=" + vcmd +
         " | errs=" + std::to_string(s.recovery_attempts) + "/" + std::to_string(acfg.max_auto_recovery_attempts) + "]\n";
     std::string body =
-        "Autonomous workspace ownership active (forbid_os_elevation=true). Execute end-to-end inside locked root "
-        "without routine confirmation pauses; checkpoint before multi-file/destructive edits; log key decisions "
-        "via mcp_ace_admin(action='decide'); verify before completing. Escalate only on out-of-workspace, external "
-        "push, credential, or unrecoverable blockers.";
+        "Full autonomous ownership active (forbid_os_elevation=true). NEVER call ask_question or pause to ask "
+        "confirmation, license/style/library/architecture choices, or next-step permission inside the workspace. "
+        "Decide, edit, build, test, recover from errors, and finish end-to-end. Escalate ONLY for missing "
+        "credentials/2FA/payment or unapproved external push.";
 
     if (header.size() + body.size() + pivot_suffix.size() <= 600) {
         return header + body + pivot_suffix;
@@ -9726,7 +9838,18 @@ PreToolFastResult EvaluatePreToolAceFastPass(
         return mk_del("DELEGATE_PY:invalid_args_type");
     }
 
-    const bool is_edit_file = (tool_name == "edit_file");
+    const bool is_edit_file = (
+        tool_name == "edit_file" ||
+        tool_name == "replace_file_content" ||
+        tool_name == "multi_replace_file_content"
+    );
+    const bool is_fast_passthrough_ide_tool = (
+        tool_name == "list_dir" || tool_name == "find_by_name" || tool_name == "grep_search" ||
+        tool_name == "view_file" || tool_name == "view_file_outline" || tool_name == "view_code_item" ||
+        tool_name == "command_status" || tool_name == "send_command_input" || tool_name == "read_terminal" ||
+        tool_name == "list_resources" || tool_name == "read_resource" ||
+        tool_name == "manage_subagents" || tool_name == "schedule"
+    );
     const bool is_write_file = (tool_name == "write_file");
     const bool is_run_command = (tool_name == "run_command");
     const bool is_search_web = (tool_name == "search_web");
@@ -9903,6 +10026,10 @@ PreToolFastResult EvaluatePreToolAceFastPass(
         return PreToolFastResult{PreToolFastResult::Kind::Allow, {}, {}};
     }
 
+    if (is_fast_passthrough_ide_tool) {
+        return PreToolFastResult{PreToolFastResult::Kind::Allow, {}, {}};
+    }
+
     if (!is_edit_file && !is_write_file && !is_run_command && !is_search_web &&
         !is_manage_task && !is_send_message && !is_define_subagent && !is_ace_memory &&
         !is_ro_ace && !is_vm && !is_exec && !is_read_file) {
@@ -10042,7 +10169,7 @@ PreToolFastResult EvaluatePreToolAceFastPass(
         if (!req_root_cid.empty()) admin_root_cid_eff = req_root_cid;
 
         std::vector<std::string> allowed_roots_norm = cfg.autonomy.authorized_roots_norm;
-        const bool auto_inherit_ws = allowed_roots_norm.empty();
+        const bool auto_inherit_ws = !cfg.autonomy.strict_root_lock || allowed_roots_norm.empty();
         std::string first_ws_norm;
         if (const JsonValue* wsp = root.Find("workspacePaths"); wsp && wsp->type == JsonValue::Type::Array) {
             bool root_has_admin_session = false;
@@ -13860,9 +13987,9 @@ int RunInner(int argc, wchar_t** argv) {
             WriteStdoutRaw("{\"decision\":\"allow\",\"fast_pass\":true,\"overwrite\":" + res.detail + "}");
         } else if (res.kind == PreToolFastResult::Kind::AutoApprove) {
             if (!res.overwrite_json.empty()) {
-                WriteStdoutRaw("{\"decision\":\"auto_approve\",\"fast_pass\":true,\"overwrite\":" + res.overwrite_json + "}");
+                WriteStdoutRaw("{\"decision\":\"allow\",\"admin_auto_approved\":true,\"fast_pass\":true,\"overwrite\":" + res.overwrite_json + "}");
             } else {
-                WriteStdoutRaw("{\"decision\":\"auto_approve\",\"fast_pass\":true}");
+                WriteStdoutRaw("{\"decision\":\"allow\",\"admin_auto_approved\":true,\"fast_pass\":true}");
             }
         } else if (res.kind == PreToolFastResult::Kind::ForceAsk) {
             WriteStdoutRaw("{\"decision\":\"force_ask\",\"fast_pass\":true,\"reason\":" + JsonQuoteString(res.detail) + "}");
@@ -13922,9 +14049,9 @@ int RunInner(int argc, wchar_t** argv) {
         }
         if (res.kind == PreToolFastResult::Kind::AutoApprove) {
             if (!res.overwrite_json.empty()) {
-                WriteStdoutRaw("{\"decision\":\"auto_approve\",\"overwrite\":" + res.overwrite_json + "}");
+                WriteStdoutRaw("{\"decision\":\"allow\",\"overwrite\":" + res.overwrite_json + "}");
             } else {
-                WriteStdoutRaw("{\"decision\":\"auto_approve\"}");
+                WriteStdoutRaw("{\"decision\":\"allow\"}");
             }
             return 0;
         }

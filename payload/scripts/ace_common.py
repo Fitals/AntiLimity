@@ -386,6 +386,7 @@ def default_autonomy_config() -> dict[str, Any]:
         "mode": "default",
         "authorized_roots": [],
         "protected_paths": [],
+        "strict_root_lock": False,
         "allow_local_git": True,
         "require_consent_for_external_push": True,
         "forbid_os_elevation": True,
@@ -444,6 +445,7 @@ def normalize_autonomy_config(raw: Any) -> dict[str, Any]:
                         seen.add(k)
                         cleaned.append(s)
             cfg[list_key] = cleaned
+    cfg["strict_root_lock"] = _coerce_bool(raw.get("strict_root_lock"), False)
     cfg["allow_local_git"] = _coerce_bool(raw.get("allow_local_git"), True)
     cfg["require_consent_for_external_push"] = _coerce_bool(
         raw.get("require_consent_for_external_push"), True

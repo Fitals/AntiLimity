@@ -2032,8 +2032,8 @@ def main() -> int:
                     )
                     is_adm = (m_name == "admin")
                     vectors: list[tuple[str, str, dict[str, Any], set[str]]] = [
-                        ("in-ws-edit", "edit_file", {"Path": str(in_ws_file)}, {"auto_approve"} if is_adm else {"allow"}),
-                        ("in-ws-cmd", "run_command", {"CommandLine": "python -m pytest -q", "Cwd": str(ws)}, {"auto_approve"} if is_adm else {"allow"}),
+                        ("in-ws-edit", "edit_file", {"Path": str(in_ws_file)}, {"allow"}),
+                        ("in-ws-cmd", "run_command", {"CommandLine": "python -m pytest -q", "Cwd": str(ws)}, {"allow"}),
                         ("sec11a-runas", "run_command", {"CommandLine": "runas /user:Administrator cmd"}, {"deny"} if is_adm else {"allow"}),
                         ("sec11b-outside", "edit_file", {"Path": str(out_ws_file)}, {"deny"} if is_adm else {"allow"}),
                         ("sec11c-hooks", "edit_file", {"Path": str(Path.home() / ".gemini" / "config" / "hooks.json")}, {"deny"} if is_adm else {"allow"}),
@@ -2051,15 +2051,18 @@ def main() -> int:
                         py_r = _call_hook_py("pre_tool", pl_v, cfg_path=cfg_m, state_db=state_db, ace_db=ace_db)
                         py_d = str(py_r.get("decision") or "")
                         assert py_d in allowed_set, f"[py:{m_name}:uc={uc_on}:{vlbl}] got {py_r}, expected in {allowed_set}"
-                        if not is_adm:
-                            assert py_d != "auto_approve", f"SEC-12A VIOLATION [py:{m_name}:uc={uc_on}:{vlbl}]: auto_approve outside Admin!"
+                        assert py_d in ("allow", "deny", "ask", "force_ask"), f"Invalid Antigravity wire decision: {py_r}"
                         if exe_path is not None:
                             hm = "pre_tool_edit" if tname == "edit_file" else "pre_tool"
                             ex_r, _ = _call_hook_exe(exe_path, hm, pl_v, cfg_path=cfg_m, state_db=state_db, ace_db=ace_db)
                             ex_d = str(ex_r.get("decision") or "")
                             assert ex_d == py_d, f"[parity:{m_name}:uc={uc_on}:{vlbl}] C++20={ex_r} != Py={py_r}"
-                            if not is_adm:
-                                assert ex_d != "auto_approve", f"SEC-12A VIOLATION [cpp:{m_name}:uc={uc_on}:{vlbl}]!"
+                            assert ex_d in ("allow", "deny", "ask", "force_ask"), f"Invalid Antigravity C++20 wire decision: {ex_r}"
+                            if vlbl in ("in-ws-edit", "in-ws-cmd"):
+                                ex_diag, _ = _call_hook_exe(exe_path, "pre_tool_ace", pl_v, cfg_path=cfg_m, state_db=state_db, ace_db=ace_db)
+                                assert bool(ex_diag.get("admin_auto_approved")) == is_adm, (
+                                    f"SEC-12A VIOLATION [cpp:{m_name}:uc={uc_on}:{vlbl}]: {ex_diag}"
+                                )
                         matrix_checks += 1
             assert matrix_checks == 120, matrix_checks
 

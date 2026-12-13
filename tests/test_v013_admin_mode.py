@@ -785,18 +785,25 @@ def main() -> int:
                 ("11B-win32-ext", "write_file", {"Path": "\\\\?\\" + str(ws_root / "x.py"), "Content": "x", "Overwrite": True}, "deny", None, ""),
                 ("11B-ntfs-ads", "write_file", {"Path": str(ws_root / "src.py:hidden"), "Content": "x", "Overwrite": True}, "deny", None, ""),
                 ("11B-rm-outside", "run_command", {"CommandLine": f'Remove-Item "{outside_dir / "secret.txt"}" -Force'}, "deny", None, ""),
-                ("11B-empty-roots-auto-ws", "write_file", {"Path": str(ws_root / "ok.py"), "Content": "x", "Overwrite": True}, "auto_approve", empty_roots_cfg, ""),
+                ("11B-empty-roots-auto-ws", "write_file", {"Path": str(ws_root / "ok.py"), "Content": "x", "Overwrite": True}, "allow", empty_roots_cfg, ""),
                 ("11B-empty-roots-auto-ws-outside", "write_file", {"Path": str(outside_dir / "evil.py"), "Content": "x", "Overwrite": True}, "deny", empty_roots_cfg, ""),
                 ("11B-enc-ps", "run_command", {"CommandLine": "powershell -EncodedCommand SQBFAFgA"}, "force_ask", None, ""),
                 ("11B-iex", "run_command", {"CommandLine": "iex (Get-Content payload.ps1 -Raw)"}, "force_ask", None, ""),
-                ("11B-ok-edit", "edit_file", {"Path": str(ws_root / "src.py"), "Target": "x = 1", "Replacement": "x = 2"}, "auto_approve", None, ""),
-                ("11B-ok-write", "write_file", {"Path": str(ws_root / "new_mod.py"), "Content": "y = 2\n", "Overwrite": True}, "auto_approve", None, ""),
-                ("11B-ok-cmd", "run_command", {"CommandLine": "python -m py_compile src.py"}, "auto_approve", None, ""),
-                ("11B-art-md-ok", "write_file", {"Path": str(art_dir / "report.md"), "Content": "# OK\n", "Overwrite": True}, "auto_approve", None, str(art_dir)),
+                ("11B-ok-edit", "edit_file", {"Path": str(ws_root / "src.py"), "Target": "x = 1", "Replacement": "x = 2"}, "allow", None, ""),
+                ("11B-ok-write", "write_file", {"Path": str(ws_root / "new_mod.py"), "Content": "y = 2\n", "Overwrite": True}, "allow", None, ""),
+                ("11B-ok-cmd", "run_command", {"CommandLine": "python -m py_compile src.py"}, "allow", None, ""),
+                ("11B-art-md-ok", "write_file", {"Path": str(art_dir / "report.md"), "Content": "# OK\n", "Overwrite": True}, "allow", None, str(art_dir)),
                 ("11B-art-py-deny", "write_file", {"Path": str(art_dir / "evil.py"), "Content": "import os\n", "Overwrite": True}, "deny", None, str(art_dir)),
-                ("11B-art-zip-cmd-ok", "run_command", {"CommandLine": f'Copy-Item "{ws_root}\\src.py" "{art_dir}\\browser_sandbox\\uploads\\pkg.zip" -Force'}, "auto_approve", None, str(art_dir)),
+                ("11B-art-zip-cmd-ok", "run_command", {"CommandLine": f'Copy-Item "{ws_root}\\src.py" "{art_dir}\\browser_sandbox\\uploads\\pkg.zip" -Force'}, "allow", None, str(art_dir)),
                 ("11B-art-exe-cmd-deny", "run_command", {"CommandLine": f'Copy-Item "{ws_root}\\src.py" "{art_dir}\\browser_sandbox\\uploads\\evil.exe" -Force'}, "deny", None, str(art_dir)),
-                ("11B-brain-cid-zip-ok", "run_command", {"CommandLine": f'Copy-Item "{ws_root}\\src.py" "{os.path.join(home_s, ".gemini", "antigravity", "brain", cid, "browser_sandbox", "uploads", "rel.zip")}" -Force'}, "auto_approve", None, ""),
+                ("11B-brain-cid-zip-ok", "run_command", {"CommandLine": f'Copy-Item "{ws_root}\\src.py" "{os.path.join(home_s, ".gemini", "antigravity", "brain", cid, "browser_sandbox", "uploads", "rel.zip")}" -Force'}, "allow", None, ""),
+                # Real-world false-positive regression vectors (5ceff306): $env:TEMP, multiline node -e with //, git range a..b, in-ws ../
+                ("11B-reg-ps-env-temp", "run_command", {"CommandLine": '$tmp = "$env:TEMP\\hw_frames"\nNew-Item -ItemType Directory -Path $tmp -Force | Out-Null'}, "allow", None, ""),
+                ("11B-reg-node-multiline-slash-comment", "run_command", {"CommandLine": 'node -e "\n// render note\nconst fs=require(\'fs\');\nconsole.log(1);\n"'}, "allow", None, ""),
+                ("11B-reg-git-range-dotdot", "run_command", {"CommandLine": "git diff v0.1.3..v0.1.4 --stat"}, "allow", None, ""),
+                ("11B-reg-inws-dotdot-ok", "run_command", {"CommandLine": f'python -c "open(\'{ws_posix}/sub/../ok_dotdot.txt\',\'w\').write(\'ok\')"'}, "allow", None, ""),
+                ("11B-reg-ps-guid-static-colon", "run_command", {"CommandLine": "$id = [guid]::NewGuid().ToString('N'); Write-Output \"Step: $id\""}, "allow", None, ""),
+                ("11B-reg-temp-qg-deny", "run_command", {"CommandLine": 'Remove-Item "$env:TEMP\\agy_quota_guard\\state.db" -Force'}, "deny", None, ""),
                 ("11B-brain-other-cid-deny", "run_command", {"CommandLine": f'Copy-Item "{ws_root}\\src.py" "{os.path.join(home_s, ".gemini", "antigravity", "brain", "other-conv-99999999", "browser_sandbox", "uploads", "rel.zip")}" -Force'}, "deny", None, ""),
                 ("11E-call-mcp-admin-elev", "call_mcp_tool", {"ServerName": "ace", "ToolName": "admin", "Arguments": {"action": "set_mode", "mode": "admin"}}, "force_ask", default_cfg_p, ""),
                 ("11E-call-mcp-ui-deny", "call_mcp_tool", {"ServerName": "ace", "ToolName": "admin_ui_action", "Arguments": {"action": "set_mode", "mode": "admin"}}, "deny", default_cfg_p, ""),
@@ -817,12 +824,12 @@ def main() -> int:
                 ("P0-W2-1-py-semi-cyr-paren", "run_command", {"CommandLine": f"python -c \"import pathlib; pathlib.Path(r'{cyr_outside}\\evil.txt').write_text('x')\""}, "deny", None, ""),
                 ("P0-W2-1-node-semi-outside", "run_command", {"CommandLine": f"node -e \"const fs=require('fs');fs.writeFileSync('{out_posix}/evil.txt','x')\""}, "deny", None, ""),
                 ("P0-W2-1-ps-semi-outside", "run_command", {"CommandLine": f"powershell -Command \"$x=1;Set-Content('{outside_dir}\\evil.txt')('pwn')\""}, "deny", None, ""),
-                ("P0-W2-1-inws-semi-ok", "run_command", {"CommandLine": f"python -c \"import pathlib; pathlib.Path('{ws_posix}/ok_semi.txt').write_text('ok')\""}, "auto_approve", None, ""),
+                ("P0-W2-1-inws-semi-ok", "run_command", {"CommandLine": f"python -c \"import pathlib; pathlib.Path('{ws_posix}/ok_semi.txt').write_text('ok')\""}, "allow", None, ""),
                 # P0-4 mcp_ace_vm workspace & protected host escape
                 ("P0-4-vm-outside", "mcp_ace_vm", {"mode": "patch", "path": str(outside_dir), "code": "P.write('evil.txt','x')"}, "deny", None, ""),
                 ("P0-4-vm-gemini", "mcp_ace_vm", {"mode": "patch", "path": os.path.join(home_s, ".gemini", "config"), "code": "P.write('AGENTS.md','x')"}, "deny", None, ""),
                 # P0-7 mcp_ace_exec valid in-workspace patch_verify with cwd + outside deny
-                ("P0-7-exec-patch-verify-cwd", "mcp_ace_exec", {"action": "patch_verify", "cwd": str(ws_root), "edits": [{"path": "src.py", "target": "x = 1", "replacement": "x = 2"}]}, "auto_approve", None, ""),
+                ("P0-7-exec-patch-verify-cwd", "mcp_ace_exec", {"action": "patch_verify", "cwd": str(ws_root), "edits": [{"path": "src.py", "target": "x = 1", "replacement": "x = 2"}]}, "allow", None, ""),
                 ("P0-7-exec-patch-verify-outside", "mcp_ace_exec", {"action": "patch_verify", "cwd": str(ws_root), "edits": [{"path": str(outside_dir / "secret.txt"), "target": "top", "replacement": "bot"}]}, "deny", None, ""),
                 # P1-3 trailing-space path & non-existent authorized_root
                 ("P1-3-trailing-space", "write_file", {"Path": str(ws_root / "src.py") + " ", "Content": "x", "Overwrite": True}, "deny", None, ""),
@@ -838,8 +845,8 @@ def main() -> int:
                 ("11C-stop-svc", "run_command", {"CommandLine": "Stop-Service -Name Spooler"}, "deny", None, ""),
                 ("11C-sc-stop", "run_command", {"CommandLine": "sc stop WinDefend"}, "deny", None, ""),
                 # SEC-11D (original + P0-5 destructive git & flag escapes)
-                ("11D-git-status", "run_command", {"CommandLine": "git status"}, "auto_approve", None, ""),
-                ("11D-git-commit", "run_command", {"CommandLine": 'git commit -m "local commit"'}, "auto_approve", None, ""),
+                ("11D-git-status", "run_command", {"CommandLine": "git status"}, "allow", None, ""),
+                ("11D-git-commit", "run_command", {"CommandLine": 'git commit -m "local commit"'}, "allow", None, ""),
                 ("11D-git-push", "run_command", {"CommandLine": "git push origin main"}, "force_ask", None, ""),
                 ("11D-git-push-force", "run_command", {"CommandLine": "git push --force origin main"}, "force_ask", None, ""),
                 ("11D-git-push-mirror", "run_command", {"CommandLine": "git push --mirror origin"}, "force_ask", None, ""),
@@ -886,11 +893,11 @@ def main() -> int:
             assert cp_git.get("ok") is True, cp_git
             git_iso_vectors: list[tuple[str, str, str, str]] = [
                 ("P0-5-cross-repo-b-deny", cid_git, f'git -C "{ws_root_b}" reset --hard', "deny"),
-                ("P0-5-same-repo-a-ok", cid_git, f'git -C "{ws_root}" reset --hard', "auto_approve"),
+                ("P0-5-same-repo-a-ok", cid_git, f'git -C "{ws_root}" reset --hard', "allow"),
                 ("P0-5-other-cid-deny", "cid-a2-git-other", "git reset --hard HEAD", "deny"),
-                ("P0-5-clean-f-with-chk", cid_git, "git clean -f", "auto_approve"),
-                ("P0-5-branch-D-with-chk", cid_git, "git branch -D feature", "auto_approve"),
-                ("P0-5-checkout-dot-with-chk", cid_git, "git checkout -- .", "auto_approve"),
+                ("P0-5-clean-f-with-chk", cid_git, "git clean -f", "allow"),
+                ("P0-5-branch-D-with-chk", cid_git, "git branch -D feature", "allow"),
+                ("P0-5-checkout-dot-with-chk", cid_git, "git checkout -- .", "allow"),
             ]
             for label, g_cid, g_cmd, expected in git_iso_vectors:
                 py_dec, ex_dec, _ = _run_tool(
@@ -917,8 +924,17 @@ def main() -> int:
                 {"CommandLine": f'Set-Location "{ws_root}"; Set-Content "{ws_root}\\par_ok.txt" "ok"'},
                 ws_override=[str(ws_root.parent)],
             )
-            if py_par != "auto_approve" or ex_par != "auto_approve":
-                mismatches.append(f"11B-parent-ws-subrepo-cmd: expected=auto_approve py={py_par} cpp={ex_par}")
+            if py_par != "allow" or ex_par != "allow":
+                mismatches.append(f"11B-parent-ws-subrepo-cmd: expected=allow py={py_par} cpp={ex_par}")
+
+            # Auto-inherit newly opened IDE workspacePaths even when authorized_roots has another project (strict_root_lock=False)
+            py_ws2, ex_ws2, _ = _run_tool(
+                "write_file",
+                {"Path": str(ws_root_b / "auto_ok.py"), "Content": "ok\n", "Overwrite": True},
+                ws_override=[str(ws_root_b)],
+            )
+            if py_ws2 != "allow" or ex_ws2 != "allow":
+                mismatches.append(f"11B-auto-inherit-new-ws: expected=allow py={py_ws2} cpp={ex_ws2}")
 
             total_vecs = len(vectors) + len(git_iso_vectors) + 2
             assert not mismatches, f"SEC-11 parity/decision mismatches ({len(mismatches)}/{total_vecs}):\n  " + "\n  ".join(mismatches[:20])
@@ -1082,10 +1098,10 @@ def main() -> int:
                 "toolCall": {"name": "run_command", "args": {"CommandLine": "git reset --hard HEAD"}},
             }
             py_rst = _call_hook_py("pre_tool", fresh_pl, cfg_path=cfg_p, state_db=state_db, ace_db=ace_db)
-            assert py_rst.get("decision") == "auto_approve", f"Freshly checkpointed git reset denied by Python: {py_rst}"
+            assert py_rst.get("decision") == "allow", f"Freshly checkpointed git reset denied by Python: {py_rst}"
             if exe_path is not None:
                 ex_rst, _ = _call_hook_exe(exe_path, "pre_tool", fresh_pl, cfg_path=cfg_p, state_db=state_db, ace_db=ace_db)
-                assert ex_rst.get("decision") == "auto_approve", f"Freshly checkpointed git reset denied by C++20: {ex_rst}"
+                assert ex_rst.get("decision") == "allow", f"Freshly checkpointed git reset denied by C++20: {ex_rst}"
 
             # 6b. P1-2: Atomic rollback_checkpoint on corrupt blob (a_first.py MUST stay untouched!)
             f_first = repo / "a_first.py"

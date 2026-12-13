@@ -1415,7 +1415,7 @@ $hooksRoot["quota-guard"] = [ordered]@{
             )
         },
         [ordered]@{
-            matcher = "mcp_ace_read|mcp_ace_grep|mcp_ace_graph|mcp_ace_vm|mcp_ace_exec|mcp_ace_media|mcp_ace_memory|mcp_ace_admin|mcp_ace_admin_ui_action|mcp_ace_ultracode|mcp_ace_ultracode_ui_action|call_mcp_tool|read_file|write_file|run_command|search_web|manage_task|send_message|define_subagent"
+            matcher = "mcp_ace_read|mcp_ace_grep|mcp_ace_graph|mcp_ace_vm|mcp_ace_exec|mcp_ace_media|mcp_ace_memory|mcp_ace_admin|mcp_ace_admin_ui_action|mcp_ace_ultracode|mcp_ace_ultracode_ui_action|call_mcp_tool|read_file|write_file|run_command|search_web|manage_task|send_message|define_subagent|list_dir|find_by_name|grep_search|view_file|view_file_outline|view_code_item|replace_file_content|multi_replace_file_content|command_status|send_command_input|read_terminal|list_resources|read_resource|manage_subagents|schedule"
             hooks = @(
                 [ordered]@{ type = "command"; command = $preFastAceCmd; timeout = 10 }
             )

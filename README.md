@@ -51,11 +51,22 @@
 ## Benchmarks
 
 <div align="center">
-  <img src="docs/assets/benchmarks.svg" alt="AntiLimity v0.1.2 verified benchmarks vs v0.1.1 and Default Antigravity" width="100%">
+  <img src="docs/assets/benchmarks.svg" alt="AntiLimity v0.1.2 full progression benchmarks: Default Antigravity to v0.1.0, v0.1.1, and v0.1.2" width="100%">
 </div>
 
+<br>
+
+### Full Release Progression (`Default Antigravity -> v0.1.0 -> v0.1.1 -> v0.1.2`)
+
+| Version | Core Leap | Quota, Speed & Quality vs. Default Antigravity & Prior Releases | Eager Schema |
+| :--- | :--- | :--- | :---: |
+| **Default Antigravity** | Unmodified IDE baseline | 614-file Task A+B suite: `2.62M` W1 · `4.44M` W2 · `6.78M` CR · `15` `>200k` cliffs · `883s` · `84.00/90` (`1` severe hallucination). Task B alone: `2.12M` W1 · `3.70M` W2 · `5.43M` CR · `15` cliffs. | — |
+| **[`v0.1.0`](https://github.com/Fitals/AntiLimity/releases/tag/v0.1.0)** | Initial ACE + QuotaGuard | **Live native vs. Default (A+B):** **`-66.5%` W1 (`2.99x`)**, **`-74.0%` W2 (`3.85x`)**, **`-82.1%` CR (`5.58x`)**, **`15 -> 0` cliffs**, **`-22.8%` time (`-201s`)**, `84.30/90` (`0` hallucinations). | `3,319 B` |
+| **[`v0.1.1`](https://github.com/Fitals/AntiLimity/releases/tag/v0.1.1)** | Precision, polyglot & C++20 wave | **Over `v0.1.0`:** `-89.5%` scoped `mode="contract"`, `15.4x–20.6x` warm `grep`/`manifest`, `6.6x–13.25x` 5 newly-native hooks, `7.8x` 16-way WAL p50, `100%` stdlib fallback; same-day Task A A/B **`-22.2%` turns · `-24.7%` CR · `-7.3%` W2 · `-7.5%` wall · `+0.30` blind win** (`29.45/30` vs `29.15/30`). | `3,316 B` |
+| **[`v0.1.2`](https://github.com/Fitals/AntiLimity/releases/tag/v0.1.2)** *(Latest)* | Win32 watcher, WAL v10, AST-snap, Graph/Verifier 2.5, 3-way CoW | **Over Default (Task B, CLI bridge):** **`-60.3%` W1**, **`-68.1%` W2**, **`-73.6%` CR**, **`15 -> 1` cliffs**, `55.00/60` (`0` hall., `99.5%` explicit cites). **Over `v0.1.1` (same-day Task B A/B):** **`-26.7%` W1 (`1.36x`)**, **`-31.7%` W2 (`1.46x`)**, **`-30.7%` CR**, **`-80.0%` cliffs**, **`-13.1%` wall**, **`-95.1%` raw cuts**. **Engine:** `1,073x` 5k fp, `84.5x–170x` warm `manifest`, `16.8x–20.5x` warm `dossier`, `19.8x` 2 MB `PreInv`, `8.8x` 32w WAL p95 (`0` drops), `0` spawns on 6 Tier-0 formats. | **`3,294 B`** |
+
 <details>
-<summary><strong>Full benchmark tables: v0.1.2 vs. v0.1.1 Same-Day Task B A/B, 5k Monorepo, Native Hooks, Live Baselines &amp; W1/W2 formulas</strong></summary>
+<summary><strong>Detailed raw tables: v0.1.2 vs. v0.1.1 Same-Day Task B A/B, 5k Monorepo, Native Hooks, Live Baselines &amp; W1/W2 formulas</strong></summary>
 
 <br>
 

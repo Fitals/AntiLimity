@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""AntiLimity v0.1.3 (ACE) Production Semantic Contracts 2.5, Breadcrumbs,
+"""AntiLimity v0.1.4 (ACE) Production Semantic Contracts 2.5, Breadcrumbs,
 AST-Boundary-Snapped Adaptive Batch Read/Grep, and Generic Manifest 2.5 + Shader DAG.
 
 Key invariants:
@@ -9,7 +9,7 @@ Key invariants:
     TSX, Rust, Go, GLSL, Kotlin, Lua, JSON, WGSL) with first-class stdlib fallback.
   - Per-symbol normalized `body_sha256` alongside `body_sha1`, guard-enriched contracts
     (`guards` <= 3/method, <= 180 B/file at level=0 only), and literal/sysprop/env `const_val`.
-  - Internally thread-safe per-conn RLock WAL `ContractCache` (`contract_cache_v2`, `0.1.3`)
+  - Internally thread-safe per-conn RLock WAL `ContractCache` (`contract_cache_v2`, `0.1.4`)
     with dead-thread pruning, `get_hot_contract_cache()`, bounded 2,048-card `os.stat`-verified
     LRU, and watcher-backed `get_fast_repo_fingerprint`.
   - AST-boundary-snapped `snap_lines_to_ast_boundary()` truncation + capped batch headers
@@ -42,7 +42,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 import ace_common
 import ace_outliner
 
-ACE_CONTRACTS_VERSION = "0.1.3"
+ACE_CONTRACTS_VERSION = "0.1.4"
 CONTRACT_SCHEMA_VERSION = ACE_CONTRACTS_VERSION
 CONTRACT_CACHE_TAG = "contract_cache_v2"
 MAX_BATCH_BYTES = 9_200
@@ -4018,14 +4018,14 @@ def format_contract_card(
 
 
 class ContractCache:
-    """Internally thread-safe zero-staleness SQLite Contract Card cache (`contract_cache_v2`, `0.1.3`).
+    """Internally thread-safe zero-staleness SQLite Contract Card cache (`contract_cache_v2`, `0.1.4`).
 
     Architecture:
       - Per-thread read-only WAL connections (`_ro_conns: dict[int, (Connection, RLock)]`) with
         per-conn RLock + dead-thread pruning (> 16) and serialized writer (`_writer_lock` +
         `ace_common.sqlite_write_immediate`) — zero cross-thread `sqlite3_close()` SIGSEGV.
       - Bounded 2,048-card `OrderedDict` LRU `mem_cache`, always `os.stat`-verified on every read.
-      - Auto-invalidates stale pre-0.1.3 contract rows via `contract_meta(schema_version='0.1.3')`.
+      - Auto-invalidates stale pre-0.1.4 contract rows via `contract_meta(schema_version='0.1.4')`.
       - Releases every writer + reader handle cleanly under lock on `close()` (`0 WinError 32`).
     """
 
@@ -4072,7 +4072,7 @@ class ContractCache:
         self._ensure_schema_version()
 
     def _ensure_schema_version(self) -> None:
-        """Auto-invalidate stale pre-0.1.3 cache rows cleanly on upgrade."""
+        """Auto-invalidate stale pre-0.1.4 cache rows cleanly on upgrade."""
         with self._writer_lock:
             if self._closed:
                 return

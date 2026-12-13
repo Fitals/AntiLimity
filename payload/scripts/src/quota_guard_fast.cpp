@@ -1,9 +1,9 @@
-// AntiLimity v0.1.3 (QuotaGuard) — Portable Native C++20 x64 Fast-Path Hook Dispatcher
+// AntiLimity v0.1.4 (QuotaGuard + Admin Mode + UltraCode) — Portable Native C++20 x64 Fast-Path Hook Dispatcher
 // Compiled strictly with MSVC:
 //   cl /nologo /O2 /std:c++20 /MT /utf-8 /EHsc /W4 quota_guard_fast.cpp /link /DEBUG:NONE /OPT:REF /OPT:ICF winsqlite3.lib bcrypt.lib
 // Exact 3-DLL PE imports: winsqlite3.dll, bcrypt.dll, KERNEL32.dll (zero VC++ Redist, zero user paths).
 //
-// Capabilities (AntiLimity v0.1.3 — ACE + QuotaGuard + Admin Mode WAL v11):
+// Capabilities (AntiLimity v0.1.4 — ACE + QuotaGuard + Admin Mode + UltraCode WAL v12):
 //   1. Fail-Closed PreToolUse Fast-Pass (16 Native Tools incl. mcp_ace_admin):
 //      - Canonical key-sorted UTF-8 JSON SHA-256 loop-breaker (byte-identical to Python
 //        separators=(",",":")), fail-closed on float tokens, duplicate keys, invalid UTF-8,
@@ -36,7 +36,12 @@
 //      - <2 ms zero-I/O fast-exit when autonomy.mode != "admin".
 //      - Bounded anti-stall & unverified-edits Verify Gate with EN/RU confirmation detection,
 //        genuine-blocker exemption, subagent/swarm exclusion, and max_auto_nudges_per_turn cap.
-//   5. Automatic concurrent user_version 8/9/10->11 migration & atomic state.db/-wal/-shm self-heal.
+//   5. Automatic concurrent user_version 8/9/10/11->12 migration & atomic state.db/-wal/-shm self-heal.
+//   6. UltraCode Orthogonal Intelligence & Orchestration Layer (v0.1.4 WAL v12):
+//      - Native <1 ms pure-integer T0/T1/T2/T3 complexity classifier (100% Python parity, 0 OFF overhead).
+//      - SEC-12A..12C permission orthogonality, anti-self-toggle, and active workstream write-lock guard.
+//      - Zero-spawn bcrypt.dll SHA-256 A->B->A edit oscillation & repeat-error thrash pivot detector.
+//      - Fused Admin+UltraCode delta-gated PreInvocation (<=720 B) & unified bounded Stop Blind-Spot Audit.
 //
 // Strictly fail-open via Win32 SEH + C++ catch(...): NEVER blocks or crashes Antigravity.
 
@@ -65,9 +70,9 @@
 
 namespace {
 
-constexpr const char* kVersionStr = "0.1.3";
+constexpr const char* kVersionStr = "0.1.4";
 constexpr int kBusyTimeoutMs = 3000;
-constexpr int kTargetSchemaVersion = 11;
+constexpr int kTargetSchemaVersion = 12;
 constexpr size_t kMaxFastObjectKeys = 512;
 constexpr const char* kFastPragmasSql =
     "PRAGMA synchronous=OFF; PRAGMA temp_store=MEMORY; PRAGMA mmap_size=33554432; PRAGMA cache_size=-4096;";
@@ -3736,6 +3741,27 @@ struct AutonomyConfig {
     std::string activated_by;
 };
 
+struct UltraCodeConfig {
+    bool enabled = false;
+    bool auto_complexity_routing = true;
+    std::string max_tier = "T3";
+    std::string pinned_tier;
+    int64_t context_pack_max_bytes = 8400;
+    int64_t pre_inv_max_bytes = 550;
+    int64_t combined_pre_inv_max_bytes = 720;
+    bool anti_thrash_enabled = true;
+    int64_t oscillation_window = 6;
+    int64_t reread_thrash_threshold = 3;
+    bool blind_spot_audit_enabled = true;
+    int64_t max_blind_spot_audits_per_turn = 1;
+    bool workstream_lock_enforcement = true;
+    bool smart_subagent_routing = true;
+    bool never_elevate_permissions = true;  // IMMUTABLE INVARIANT (SEC-12A)
+    int64_t config_epoch = 1;
+    int64_t updated_at = 0;
+    std::string updated_by = "default";
+};
+
 struct FastConfig {
     bool enabled = true;
     bool root_guard_enabled = false;
@@ -3770,6 +3796,7 @@ struct FastConfig {
     int64_t exploratory_streak_min_tokens = 120000;
     int64_t tool_bloat_warn_bytes = 65536;
     AutonomyConfig autonomy;
+    UltraCodeConfig ultracode;
     bool has_test_overrides = false;
     bool has_skip_cids = false;
     bool parse_error = false;
@@ -4063,6 +4090,93 @@ FastConfig LoadFastConfigFromPath(const std::string& config_path_utf8) {
         }
     }
 
+    if (const JsonValue* uv = doc.Find("ultracode")) {
+        if (uv->type == JsonValue::Type::Object) {
+            auto read_ubool = [&](std::string_view k, bool& dst) -> bool {
+                const JsonValue* v = uv->Find(k);
+                if (!v || v->type == JsonValue::Type::Null) return true;
+                if (v->type != JsonValue::Type::Bool) return false;
+                dst = v->bool_val;
+                return true;
+            };
+            auto read_uint = [&](std::string_view k, int64_t& dst) -> bool {
+                const JsonValue* v = uv->Find(k);
+                if (!v || v->type == JsonValue::Type::Null) return true;
+                if (v->type != JsonValue::Type::Int) return false;
+                dst = v->int_val;
+                return true;
+            };
+            bool ignored_never_elev = true;
+            if (!read_ubool("enabled", cfg.ultracode.enabled) ||
+                !read_ubool("auto_complexity_routing", cfg.ultracode.auto_complexity_routing) ||
+                !read_uint("context_pack_max_bytes", cfg.ultracode.context_pack_max_bytes) ||
+                !read_uint("pre_inv_max_bytes", cfg.ultracode.pre_inv_max_bytes) ||
+                !read_uint("combined_pre_inv_max_bytes", cfg.ultracode.combined_pre_inv_max_bytes) ||
+                !read_ubool("anti_thrash_enabled", cfg.ultracode.anti_thrash_enabled) ||
+                !read_uint("oscillation_window", cfg.ultracode.oscillation_window) ||
+                !read_uint("reread_thrash_threshold", cfg.ultracode.reread_thrash_threshold) ||
+                !read_ubool("blind_spot_audit_enabled", cfg.ultracode.blind_spot_audit_enabled) ||
+                !read_uint("max_blind_spot_audits_per_turn", cfg.ultracode.max_blind_spot_audits_per_turn) ||
+                !read_ubool("workstream_lock_enforcement", cfg.ultracode.workstream_lock_enforcement) ||
+                !read_ubool("smart_subagent_routing", cfg.ultracode.smart_subagent_routing) ||
+                !read_ubool("never_elevate_permissions", ignored_never_elev) ||
+                !read_uint("config_epoch", cfg.ultracode.config_epoch) ||
+                !read_uint("updated_at", cfg.ultracode.updated_at)) {
+                cfg.parse_error = true;
+                return cfg;
+            }
+            // SEC-12A IMMUTABLE INVARIANT: tampering never_elevate_permissions=false is ALWAYS forced true!
+            (void)ignored_never_elev;
+            cfg.ultracode.never_elevate_permissions = true;
+
+            auto norm_tier_upper = [](std::string_view raw_s) -> std::string {
+                size_t b = 0, e = raw_s.size();
+                while (b < e && (raw_s[b] == ' ' || raw_s[b] == '\t' || raw_s[b] == '\r' || raw_s[b] == '\n')) ++b;
+                while (e > b && (raw_s[e - 1] == ' ' || raw_s[e - 1] == '\t' || raw_s[e - 1] == '\r' || raw_s[e - 1] == '\n')) --e;
+                std::string t(raw_s.substr(b, e - b));
+                for (char& ch : t) {
+                    if (ch >= 'a' && ch <= 'z') ch = static_cast<char>(ch - 'a' + 'A');
+                }
+                return t;
+            };
+            if (const JsonValue* mt = uv->Find("max_tier"); mt && mt->type == JsonValue::Type::String) {
+                std::string t = norm_tier_upper(mt->str_val);
+                if (t == "T0" || t == "T1" || t == "T2" || t == "T3") {
+                    cfg.ultracode.max_tier = std::move(t);
+                } else {
+                    cfg.ultracode.max_tier = "T3";
+                }
+            }
+            if (const JsonValue* pt = uv->Find("pinned_tier"); pt && pt->type == JsonValue::Type::String) {
+                std::string t = norm_tier_upper(pt->str_val);
+                if (t == "T0" || t == "T1" || t == "T2" || t == "T3") {
+                    cfg.ultracode.pinned_tier = std::move(t);
+                } else {
+                    cfg.ultracode.pinned_tier.clear();
+                }
+            }
+            cfg.ultracode.context_pack_max_bytes = std::clamp<int64_t>(cfg.ultracode.context_pack_max_bytes, 2048, 8400);
+            cfg.ultracode.pre_inv_max_bytes = std::clamp<int64_t>(cfg.ultracode.pre_inv_max_bytes, 256, 600);
+            cfg.ultracode.combined_pre_inv_max_bytes = std::clamp<int64_t>(cfg.ultracode.combined_pre_inv_max_bytes, 400, 800);
+            cfg.ultracode.oscillation_window = std::clamp<int64_t>(cfg.ultracode.oscillation_window, 4, 24);
+            cfg.ultracode.reread_thrash_threshold = std::clamp<int64_t>(cfg.ultracode.reread_thrash_threshold, 2, 10);
+            cfg.ultracode.max_blind_spot_audits_per_turn = std::clamp<int64_t>(cfg.ultracode.max_blind_spot_audits_per_turn, 0, 2);
+            cfg.ultracode.config_epoch = std::max<int64_t>(1, cfg.ultracode.config_epoch);
+            cfg.ultracode.updated_at = std::max<int64_t>(0, cfg.ultracode.updated_at);
+            if (const JsonValue* ub = uv->Find("updated_by"); ub && ub->type == JsonValue::Type::String) {
+                std::string clean;
+                for (unsigned char ch : ub->str_val) {
+                    if (ch >= 0x20u && ch <= 0x7Eu) clean.push_back(static_cast<char>(ch));
+                    if (clean.size() >= 64) break;
+                }
+                cfg.ultracode.updated_by = clean.empty() ? std::string("default") : std::move(clean);
+            }
+        } else if (uv->type != JsonValue::Type::Null) {
+            cfg.parse_error = true;
+            return cfg;
+        }
+    }
+
     if (const JsonValue* ov = doc.Find("test_overrides")) {
         if (ov->type == JsonValue::Type::Object && !ov->obj_val.empty()) {
             cfg.has_test_overrides = true;
@@ -4083,10 +4197,10 @@ FastConfig LoadFastConfigFromPath(const std::string& config_path_utf8) {
 }
 
 // ============================================================================
-// SQLite Contention Immunity, Schema v11 Migration & Triplet Corrupt Self-Heal
+// SQLite Contention Immunity, Schema v12 Migration & Triplet Corrupt Self-Heal
 // ============================================================================
 
-const char* kStateSchemaSqlV11 = R"SQL(
+const char* kStateSchemaSqlV12 = R"SQL(
 CREATE TABLE IF NOT EXISTS conv_state (
     cid TEXT PRIMARY KEY,
     seen_checkpoint_step INTEGER NOT NULL DEFAULT -1,
@@ -4339,6 +4453,137 @@ CREATE TABLE IF NOT EXISTS admin_recovery_log (
 CREATE INDEX IF NOT EXISTS idx_admin_recovery_cid ON admin_recovery_log(cid, id DESC);
 )SQL";
 
+const char* kStateSchemaSqlV12UltraCode = R"SQL(
+CREATE TABLE IF NOT EXISTS ultracode_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    enabled INTEGER NOT NULL DEFAULT 0 CHECK (enabled IN (0, 1)),
+    auto_complexity_routing INTEGER NOT NULL DEFAULT 1,
+    max_tier TEXT NOT NULL DEFAULT 'T3' CHECK (max_tier IN ('T0','T1','T2','T3')),
+    pinned_tier TEXT NOT NULL DEFAULT '' CHECK (pinned_tier IN ('','T0','T1','T2','T3')),
+    context_pack_max_bytes INTEGER NOT NULL DEFAULT 8400,
+    pre_inv_max_bytes INTEGER NOT NULL DEFAULT 550,
+    combined_pre_inv_max_bytes INTEGER NOT NULL DEFAULT 720,
+    anti_thrash_enabled INTEGER NOT NULL DEFAULT 1,
+    oscillation_window INTEGER NOT NULL DEFAULT 6,
+    reread_thrash_threshold INTEGER NOT NULL DEFAULT 3,
+    blind_spot_audit_enabled INTEGER NOT NULL DEFAULT 1,
+    max_blind_spot_audits_per_turn INTEGER NOT NULL DEFAULT 1,
+    workstream_lock_enforcement INTEGER NOT NULL DEFAULT 1,
+    smart_subagent_routing INTEGER NOT NULL DEFAULT 1,
+    never_elevate_permissions INTEGER NOT NULL DEFAULT 1 CHECK (never_elevate_permissions = 1),
+    config_epoch INTEGER NOT NULL DEFAULT 1,
+    updated_at INTEGER NOT NULL DEFAULT 0,
+    updated_by TEXT NOT NULL DEFAULT 'default'
+);
+CREATE TABLE IF NOT EXISTS ultracode_sessions (
+    cid TEXT PRIMARY KEY,
+    root_cid TEXT NOT NULL DEFAULT '',
+    repo_id TEXT NOT NULL DEFAULT '',
+    repo_root TEXT NOT NULL DEFAULT '',
+    config_epoch INTEGER NOT NULL DEFAULT 1,
+    tier TEXT NOT NULL DEFAULT 'T0' CHECK (tier IN ('T0','T1','T2','T3')),
+    tier_score INTEGER NOT NULL DEFAULT 0,
+    pinned_tier TEXT NOT NULL DEFAULT '' CHECK (pinned_tier IN ('','T0','T1','T2','T3')),
+    dwell_turns INTEGER NOT NULL DEFAULT 0,
+    mission_id TEXT NOT NULL DEFAULT '',
+    last_user_input_hash TEXT NOT NULL DEFAULT '',
+    last_injected_hash TEXT NOT NULL DEFAULT '',
+    last_injected_anchor_hash TEXT NOT NULL DEFAULT '',
+    last_anchor_inject_turn INTEGER NOT NULL DEFAULT 0,
+    seen_checkpoint_step INTEGER NOT NULL DEFAULT 0,
+    turn_counter INTEGER NOT NULL DEFAULT 0,
+    consecutive_errors INTEGER NOT NULL DEFAULT 0,
+    last_error_sig TEXT NOT NULL DEFAULT '',
+    oscillation_count INTEGER NOT NULL DEFAULT 0,
+    reread_thrash_count INTEGER NOT NULL DEFAULT 0,
+    pivot_required INTEGER NOT NULL DEFAULT 0,
+    pivot_reason TEXT NOT NULL DEFAULT '',
+    edit_history_json TEXT NOT NULL DEFAULT '[]',
+    edited_files_json TEXT NOT NULL DEFAULT '[]',
+    edited_files_count INTEGER NOT NULL DEFAULT 0,
+    distinct_modules_count INTEGER NOT NULL DEFAULT 0,
+    last_edit_at INTEGER NOT NULL DEFAULT 0,
+    last_verify_pass_at INTEGER NOT NULL DEFAULT 0,
+    blind_spot_audit_count INTEGER NOT NULL DEFAULT 0,
+    last_audit_turn_step INTEGER NOT NULL DEFAULT -1,
+    repo_file_count INTEGER NOT NULL DEFAULT 0,
+    cached_max_impact INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_ultracode_sessions_repo ON ultracode_sessions(repo_id, updated_at DESC);
+CREATE TABLE IF NOT EXISTS ultracode_missions (
+    mission_id TEXT PRIMARY KEY,
+    cid TEXT NOT NULL DEFAULT '',
+    root_cid TEXT NOT NULL DEFAULT '',
+    repo_id TEXT NOT NULL DEFAULT '',
+    repo_root TEXT NOT NULL DEFAULT '',
+    original_goal TEXT NOT NULL DEFAULT '',
+    acceptance_criteria_json TEXT NOT NULL DEFAULT '[]',
+    non_negotiables_json TEXT NOT NULL DEFAULT '[]',
+    completed_milestones_json TEXT NOT NULL DEFAULT '[]',
+    active_risks_json TEXT NOT NULL DEFAULT '[]',
+    revisions_json TEXT NOT NULL DEFAULT '[]',
+    status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','completed','abandoned')),
+    anchor_sha256 TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_ultracode_missions_cid ON ultracode_missions(cid, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_ultracode_missions_repo ON ultracode_missions(repo_id, status, updated_at DESC);
+CREATE TABLE IF NOT EXISTS ultracode_workstreams (
+    workstream_id TEXT PRIMARY KEY,
+    mission_id TEXT NOT NULL DEFAULT '',
+    cid TEXT NOT NULL DEFAULT '',
+    root_cid TEXT NOT NULL DEFAULT '',
+    repo_id TEXT NOT NULL DEFAULT '',
+    repo_root TEXT NOT NULL DEFAULT '',
+    name TEXT NOT NULL DEFAULT '',
+    wave INTEGER NOT NULL DEFAULT 1,
+    depends_on_json TEXT NOT NULL DEFAULT '[]',
+    owner_cid TEXT NOT NULL DEFAULT '',
+    mode TEXT NOT NULL DEFAULT 'read_write' CHECK (mode IN ('read_write','read_only','verifier')),
+    write_globs_json TEXT NOT NULL DEFAULT '[]',
+    read_globs_json TEXT NOT NULL DEFAULT '[]',
+    branch_id TEXT NOT NULL DEFAULT '',
+    model_tier TEXT NOT NULL DEFAULT 'inherit' CHECK (model_tier IN ('inherit','flash')),
+    status TEXT NOT NULL DEFAULT 'planned' CHECK (status IN ('planned','running','blocked','merged','completed','abandoned')),
+    goal TEXT NOT NULL DEFAULT '',
+    brief_text TEXT NOT NULL DEFAULT '',
+    blocker_reason TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_ultracode_workstreams_repo_status ON ultracode_workstreams(repo_id, status, wave);
+CREATE INDEX IF NOT EXISTS idx_ultracode_workstreams_mission ON ultracode_workstreams(mission_id, wave);
+CREATE TABLE IF NOT EXISTS ultracode_hypotheses (
+    hyp_id TEXT PRIMARY KEY,
+    mission_id TEXT NOT NULL DEFAULT '',
+    cid TEXT NOT NULL DEFAULT '',
+    repo_id TEXT NOT NULL DEFAULT '',
+    statement TEXT NOT NULL DEFAULT '',
+    prediction TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','supported','refuted','superseded')),
+    evidence_json TEXT NOT NULL DEFAULT '[]',
+    attempt_count INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_ultracode_hypotheses_cid ON ultracode_hypotheses(cid, status, updated_at DESC);
+CREATE TABLE IF NOT EXISTS ultracode_reviews (
+    review_id TEXT PRIMARY KEY,
+    mission_id TEXT NOT NULL DEFAULT '',
+    cid TEXT NOT NULL DEFAULT '',
+    repo_id TEXT NOT NULL DEFAULT '',
+    edited_files_json TEXT NOT NULL DEFAULT '[]',
+    checks_json TEXT NOT NULL DEFAULT '{}',
+    blind_spots_json TEXT NOT NULL DEFAULT '[]',
+    verdict TEXT NOT NULL DEFAULT 'pass' CHECK (verdict IN ('pass','fix_required')),
+    created_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_ultracode_reviews_cid ON ultracode_reviews(cid, created_at DESC);
+)SQL";
+
 bool IsSqliteCorruptRc(int rc) {
     int base = rc & 0xFF;
     return base == SQLITE_CORRUPT || base == SQLITE_NOTADB ||
@@ -4503,7 +4748,7 @@ void DeleteWithRetryW(const std::wstring& p) {
     }
 }
 
-bool InitializeFreshStateDbV11(const std::string& db_utf8) {
+bool InitializeFreshStateDbV12(const std::string& db_utf8) {
     std::wstring db_w = Utf8ToWide(db_utf8);
     std::wstring parent_w = GetParentDirW(db_w);
     if (!parent_w.empty()) CreateDirectoryW(parent_w.c_str(), nullptr);
@@ -4526,9 +4771,11 @@ bool InitializeFreshStateDbV11(const std::string& db_utf8) {
         if (QueryUserVersion(db, uv, uv_rc) && uv >= kTargetSchemaVersion) {
             if (sqlite3_exec(db, "COMMIT;", nullptr, nullptr, nullptr) == SQLITE_OK) ok = true;
             else sqlite3_exec(db, "ROLLBACK;", nullptr, nullptr, nullptr);
-        } else if (sqlite3_exec(db, kStateSchemaSqlV11, nullptr, nullptr, nullptr) == SQLITE_OK &&
+        } else if (sqlite3_exec(db, kStateSchemaSqlV12, nullptr, nullptr, nullptr) == SQLITE_OK &&
+                   sqlite3_exec(db, kStateSchemaSqlV12UltraCode, nullptr, nullptr, nullptr) == SQLITE_OK &&
                    sqlite3_exec(db, "INSERT OR IGNORE INTO admin_mode_state(id, mode, updated_at) VALUES (1, 'default', 0);", nullptr, nullptr, nullptr) == SQLITE_OK &&
-                   sqlite3_exec(db, "PRAGMA user_version = 11;", nullptr, nullptr, nullptr) == SQLITE_OK &&
+                   sqlite3_exec(db, "INSERT OR IGNORE INTO ultracode_state(id, enabled, never_elevate_permissions, updated_at) VALUES (1, 0, 1, 0);", nullptr, nullptr, nullptr) == SQLITE_OK &&
+                   sqlite3_exec(db, "PRAGMA user_version = 12;", nullptr, nullptr, nullptr) == SQLITE_OK &&
                    sqlite3_exec(db, "COMMIT;", nullptr, nullptr, nullptr) == SQLITE_OK) {
             ok = true;
         } else {
@@ -4539,7 +4786,7 @@ bool InitializeFreshStateDbV11(const std::string& db_utf8) {
     return ok;
 }
 
-// SEC-5: Atomic state.db + state.db-wal + state.db-shm triplet quarantine + clean WAL v11 rebuild
+// SEC-5: Atomic state.db + state.db-wal + state.db-shm triplet quarantine + clean WAL v12 rebuild
 bool QuarantineCorruptDbTriplet(const std::string& db_utf8) {
     if (db_utf8.empty()) return false;
     std::wstring db_w = Utf8ToWide(db_utf8);
@@ -4570,63 +4817,67 @@ bool QuarantineCorruptDbTriplet(const std::string& db_utf8) {
     PruneCorruptCopiesW(dir_w, fname_w, 3);
     PruneCorruptCopiesW(dir_w, fname_w + L"-wal", 3);
 
-    return InitializeFreshStateDbV11(db_utf8);
+    return InitializeFreshStateDbV12(db_utf8);
 }
 
-// Proactively detect corrupt/truncated -wal header before SQLite silently drops or fails recovery
+// Proactively detect corrupt/truncated -wal header before SQLite silently drops or fails recovery.
+// Bounded 2-probe confirmation (10 ms retry only on suspicious reads) prevents false quarantine
+// during concurrent SQLite WAL auto-checkpoint truncation (nr == 0) or mid-header writes.
 bool IsWalHeaderClearlyCorrupt(const std::string& db_utf8) {
     std::wstring wal_w = Utf8ToWide(db_utf8) + L"-wal";
-    HANDLE h = CreateFileW(wal_w.c_str(), GENERIC_READ,
-                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
-    LARGE_INTEGER sz{};
-    if (!GetFileSizeEx(h, &sz) || sz.QuadPart == 0) {
+
+    auto probe_once = [&]() -> bool {
+        HANDLE h = CreateFileW(wal_w.c_str(), GENERIC_READ,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return false;
+        unsigned char hdr[32]{};
+        DWORD nr = 0;
+        BOOL ok = ReadFile(h, hdr, 32, &nr, nullptr);
+        LARGE_INTEGER sz{};
+        BOOL got_sz = GetFileSizeEx(h, &sz);
         CloseHandle(h);
-        return false;
-    }
-    if (sz.QuadPart < 32) {
-        CloseHandle(h);
-        return true;
-    }
-    unsigned char hdr[32]{};
-    DWORD nr = 0;
-    BOOL ok = ReadFile(h, hdr, 32, &nr, nullptr);
-    CloseHandle(h);
-    if (!ok || nr < 32) return true;
-    bool valid_magic = (hdr[0] == 0x37 && hdr[1] == 0x7F && hdr[2] == 0x06 &&
-                        (hdr[3] == 0x82 || hdr[3] == 0x83));
-    if (!valid_magic) return true;
-    uint32_t fmt_ver = (static_cast<uint32_t>(hdr[4]) << 24) | (static_cast<uint32_t>(hdr[5]) << 16) |
-                       (static_cast<uint32_t>(hdr[6]) << 8) | static_cast<uint32_t>(hdr[7]);
-    if (fmt_ver != 3007000u) return true;
-    bool big_endian = (hdr[3] == 0x83);
-    auto read_u32 = [&](size_t off) -> uint32_t {
-        if (big_endian) {
-            return (static_cast<uint32_t>(hdr[off]) << 24) |
-                   (static_cast<uint32_t>(hdr[off + 1]) << 16) |
-                   (static_cast<uint32_t>(hdr[off + 2]) << 8) |
-                   static_cast<uint32_t>(hdr[off + 3]);
+        if (!ok) return false;
+        if (nr == 0 || (got_sz && sz.QuadPart == 0)) return false;
+        if (nr < 32 || (got_sz && sz.QuadPart < 32)) return true;
+        bool valid_magic = (hdr[0] == 0x37 && hdr[1] == 0x7F && hdr[2] == 0x06 &&
+                            (hdr[3] == 0x82 || hdr[3] == 0x83));
+        if (!valid_magic) return true;
+        uint32_t fmt_ver = (static_cast<uint32_t>(hdr[4]) << 24) | (static_cast<uint32_t>(hdr[5]) << 16) |
+                           (static_cast<uint32_t>(hdr[6]) << 8) | static_cast<uint32_t>(hdr[7]);
+        if (fmt_ver != 3007000u) return true;
+        bool big_endian = (hdr[3] == 0x83);
+        auto read_u32 = [&](size_t off) -> uint32_t {
+            if (big_endian) {
+                return (static_cast<uint32_t>(hdr[off]) << 24) |
+                       (static_cast<uint32_t>(hdr[off + 1]) << 16) |
+                       (static_cast<uint32_t>(hdr[off + 2]) << 8) |
+                       static_cast<uint32_t>(hdr[off + 3]);
+            }
+            return static_cast<uint32_t>(hdr[off]) |
+                   (static_cast<uint32_t>(hdr[off + 1]) << 8) |
+                   (static_cast<uint32_t>(hdr[off + 2]) << 16) |
+                   (static_cast<uint32_t>(hdr[off + 3]) << 24);
+        };
+        uint32_t s0 = 0, s1 = 0;
+        for (size_t off = 0; off < 24; off += 8) {
+            s0 += read_u32(off) + s1;
+            s1 += read_u32(off + 4) + s0;
         }
-        return static_cast<uint32_t>(hdr[off]) |
-               (static_cast<uint32_t>(hdr[off + 1]) << 8) |
-               (static_cast<uint32_t>(hdr[off + 2]) << 16) |
-               (static_cast<uint32_t>(hdr[off + 3]) << 24);
+        uint32_t expected_s0 = (static_cast<uint32_t>(hdr[24]) << 24) | (static_cast<uint32_t>(hdr[25]) << 16) |
+                               (static_cast<uint32_t>(hdr[26]) << 8) | static_cast<uint32_t>(hdr[27]);
+        uint32_t expected_s1 = (static_cast<uint32_t>(hdr[28]) << 24) | (static_cast<uint32_t>(hdr[29]) << 16) |
+                               (static_cast<uint32_t>(hdr[30]) << 8) | static_cast<uint32_t>(hdr[31]);
+        return (s0 != expected_s0 || s1 != expected_s1);
     };
-    uint32_t s0 = 0, s1 = 0;
-    for (size_t off = 0; off < 24; off += 8) {
-        s0 += read_u32(off) + s1;
-        s1 += read_u32(off + 4) + s0;
-    }
-    uint32_t expected_s0 = (static_cast<uint32_t>(hdr[24]) << 24) | (static_cast<uint32_t>(hdr[25]) << 16) |
-                           (static_cast<uint32_t>(hdr[26]) << 8) | static_cast<uint32_t>(hdr[27]);
-    uint32_t expected_s1 = (static_cast<uint32_t>(hdr[28]) << 24) | (static_cast<uint32_t>(hdr[29]) << 16) |
-                           (static_cast<uint32_t>(hdr[30]) << 8) | static_cast<uint32_t>(hdr[31]);
-    return (s0 != expected_s0 || s1 != expected_s1);
+
+    if (!probe_once()) return false;
+    Sleep(10);
+    return probe_once();
 }
 
-// Seamless concurrent-safe user_version 8/9/10 -> 11 schema migration inside BEGIN IMMEDIATE
-bool MigrateStateDbToV11(const std::string& db_utf8, bool& out_corrupt) {
+// Seamless concurrent-safe user_version 8/9/10/11 -> 12 schema migration inside BEGIN IMMEDIATE
+bool MigrateStateDbToV12(const std::string& db_utf8, bool& out_corrupt) {
     out_corrupt = false;
     sqlite3* db = nullptr;
     int rc = sqlite3_open_v2(db_utf8.c_str(), &db, SQLITE_OPEN_READWRITE, nullptr);
@@ -4689,16 +4940,37 @@ bool MigrateStateDbToV11(const std::string& db_utf8, bool& out_corrupt) {
         }
     }
 
+    int uc_tbl_cnt = 0;
+    {
+        sqlite3_stmt* ust = nullptr;
+        if (sqlite3_prepare_v2(
+                db,
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN "
+                "('ultracode_state','ultracode_sessions','ultracode_missions','ultracode_workstreams','ultracode_hypotheses','ultracode_reviews');",
+                -1, &ust, nullptr) == SQLITE_OK && ust) {
+            if (sqlite3_step(ust) == SQLITE_ROW) {
+                uc_tbl_cnt = sqlite3_column_int(ust, 0);
+            }
+            sqlite3_finalize(ust);
+        } else if (ust) {
+            sqlite3_finalize(ust);
+        }
+    }
+
     auto has_col = [&](const char* name) {
         return std::find(cols.begin(), cols.end(), name) != cols.end();
     };
-    if (uv >= kTargetSchemaVersion && has_col("last_transcript_offset") && has_col("last_velocity") && admin_tbl_cnt == 5) {
+    if (uv >= kTargetSchemaVersion && has_col("last_transcript_offset") && has_col("last_velocity") &&
+        admin_tbl_cnt == 5 && uc_tbl_cnt == 6) {
         sqlite3_exec(db, "COMMIT;", nullptr, nullptr, nullptr);
         sqlite3_close(db);
         return true;
     }
 
-    rc = sqlite3_exec(db, kStateSchemaSqlV11, nullptr, nullptr, nullptr);
+    rc = sqlite3_exec(db, kStateSchemaSqlV12, nullptr, nullptr, nullptr);
+    if (rc == SQLITE_OK) {
+        rc = sqlite3_exec(db, kStateSchemaSqlV12UltraCode, nullptr, nullptr, nullptr);
+    }
     if (rc != SQLITE_OK) {
         if (IsSqliteCorruptRc(rc)) out_corrupt = true;
         sqlite3_exec(db, "ROLLBACK;", nullptr, nullptr, nullptr);
@@ -4809,7 +5081,13 @@ bool MigrateStateDbToV11(const std::string& db_utf8, bool& out_corrupt) {
             nullptr, nullptr, nullptr
         );
         if (s_rc != SQLITE_OK) ok = false;
-        int vrc = sqlite3_exec(db, "PRAGMA user_version = 11;", nullptr, nullptr, nullptr);
+        int u_rc = sqlite3_exec(
+            db,
+            "INSERT OR IGNORE INTO ultracode_state(id, enabled, never_elevate_permissions, updated_at) VALUES (1, 0, 1, 0);",
+            nullptr, nullptr, nullptr
+        );
+        if (u_rc != SQLITE_OK) ok = false;
+        int vrc = sqlite3_exec(db, "PRAGMA user_version = 12;", nullptr, nullptr, nullptr);
         if (vrc != SQLITE_OK) ok = false;
     }
     if (ok && sqlite3_exec(db, "COMMIT;", nullptr, nullptr, nullptr) == SQLITE_OK) {
@@ -4924,7 +5202,7 @@ bool QueryPreInvStateSingleOpen(
                 if (uv < kTargetSchemaVersion && attempt == 0) {
                     sqlite3_close(db);
                     bool mig_corrupt = false;
-                    if (MigrateStateDbToV11(state_db_utf8, mig_corrupt)) continue;
+                    if (MigrateStateDbToV12(state_db_utf8, mig_corrupt)) continue;
                     if (mig_corrupt) QuarantineCorruptDbTriplet(state_db_utf8);
                     return false;
                 }
@@ -5021,7 +5299,7 @@ bool QueryPreInvStateSingleOpen(
             }
             if (rc == SQLITE_ERROR && attempt == 0) {
                 bool mig_corrupt = false;
-                if (MigrateStateDbToV11(state_db_utf8, mig_corrupt)) continue;
+                if (MigrateStateDbToV12(state_db_utf8, mig_corrupt)) continue;
             }
             return false;
         }
@@ -5270,6 +5548,8 @@ std::string DetectSemanticThrashTx(
     return msg;
 }
 
+std::string TruncateUtf8Safe(std::string_view s, size_t max_bytes);
+
 std::string ConsumePendingEditDiags(sqlite3* db, const std::string& cid) {
     if (!db || cid.empty()) return {};
 
@@ -5345,7 +5625,7 @@ std::string ConsumePendingEditDiags(sqlite3* db, const std::string& cid) {
     }
     if (combined.empty()) return {};
     std::string msg = "[ACE Async Edit Syntax Diagnostic]: " + combined;
-    if (msg.size() > 1400) msg.resize(1400);
+    if (msg.size() > 1400) msg = TruncateUtf8Safe(msg, 1400);
     return msg;
 }
 
@@ -5376,7 +5656,7 @@ bool CheckAndMarkWarnedTx(sqlite3* db, const std::string& cid, const std::string
 }
 
 // ============================================================================
-// Admin Mode (v0.1.3 WAL v11): SEC-11A..11E Boundary Guard, PreInvocation Delta
+// Admin Mode (v0.1.4 WAL v12): SEC-11A..11E Boundary Guard, PreInvocation Delta
 // Injector, PostToolUse Dirty-Verify Piggyback, and Bounded Stop Anti-Stall
 // ============================================================================
 
@@ -7176,13 +7456,13 @@ std::string BuildAdminPreInvDirective(const AdminSessionRow& s, const AutonomyCo
     std::string root_lbl = s.repo_root.empty()
         ? (acfg.authorized_roots.empty() ? std::string("UNSET") : BaseNameUtf8(acfg.authorized_roots[0]))
         : BaseNameUtf8(s.repo_root);
-    if (root_lbl.size() > 36) root_lbl.resize(36);
+    if (root_lbl.size() > 36) root_lbl = TruncateUtf8Safe(root_lbl, 36);
     std::string chk_lbl = !s.active_checkpoint_id.empty()
         ? s.active_checkpoint_id
         : (!s.last_good_checkpoint_id.empty() ? s.last_good_checkpoint_id : std::string("none"));
-    if (chk_lbl.size() > 24) chk_lbl.resize(24);
+    if (chk_lbl.size() > 24) chk_lbl = TruncateUtf8Safe(chk_lbl, 24);
     std::string vcmd = s.detected_verify_cmd.empty() ? std::string("auto") : s.detected_verify_cmd;
-    if (vcmd.size() > 48) vcmd.resize(48);
+    if (vcmd.size() > 48) vcmd = TruncateUtf8Safe(vcmd, 48);
 
     std::string pivot_suffix;
     if (s.pivot_required != 0 && s.phase == "RECOVER") {
@@ -7352,15 +7632,1496 @@ struct StopEvalResult {
     std::string reason;
 };
 
-StopEvalResult EvaluateAdminStopHookFast(
+// ============================================================================
+// UltraCode (v0.1.4 WAL v12): Pure-Integer T0-T3 Classifier, SEC-12A..12C,
+// Zero-Spawn SHA-256 A->B->A Anti-Thrash, Fused PreInvocation & Unified Stop
+// ============================================================================
+
+int UltraCodeTierRank(std::string_view t) {
+    if (t == "T0") return 0;
+    if (t == "T1") return 1;
+    if (t == "T2") return 2;
+    if (t == "T3") return 3;
+    return -1;
+}
+
+std::string UltraCodeTierFromRank(int r) {
+    if (r <= 0) return "T0";
+    if (r == 1) return "T1";
+    if (r == 2) return "T2";
+    return "T3";
+}
+
+bool IsAsciiSpaceChar(char c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
+}
+
+bool IsRefStripPunct(char c) {
+    switch (c) {
+        case '`': case '\'': case '"': case '(': case ')':
+        case '[': case ']': case '{': case '}': case ',':
+        case ';': case ':': case '!': case '?':
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool IsAsciiAlphaNumOrUnderscore(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+}
+
+struct ComplexityInput {
+    std::string prompt;
+    int repo_file_count = 0;
+    int distinct_modules = 0;
+    int cached_max_impact = 0;
+    int active_workstreams = 0;
+    int consecutive_errors = 0;
+    int oscillation_count = 0;
+    int reread_thrash_count = 0;
+    int reread_thrash_threshold = 3;
+    std::string prev_tier;
+    int dwell_turns = 0;
+    std::string pinned_tier;
+    std::string max_tier = "T3";
+    bool auto_complexity_routing = true;
+    bool has_active_mission = false;
+    bool is_new_prompt = true;
+    int edited_files_count = 0;
+    bool pivot_required = false;
+};
+
+struct ComplexityResult {
+    std::string tier = "T0";
+    std::string raw_tier = "T0";
+    int score = 0;
+    int s_prompt = 0;
+    int s_topology = 0;
+    int s_topology_eff = 0;
+    int s_runtime = 0;
+    int word_count = 0;
+    int req_items = 0;
+    int ref_count = 0;
+    int mentioned_files = 0;
+    int matched_deep = 0;
+    bool explicit_parallel_intent = false;
+    bool t3_parallel_ok = false;
+    bool hysteresis_held = false;
+    int dwell_turns = 0;
+};
+
+ComplexityResult ClassifyComplexityNative(const ComplexityInput& in) {
+    ComplexityResult out{};
+    const std::string text_4k = TruncateUtf8Safe(in.prompt, 4096);
+    const std::string low = ToLowerAsciiAndCyrillicUtf8(text_4k);
+
+    // 1. Word count & first word & token references
+    int word_count = 0;
+    std::string first_word_clean;
+    std::vector<std::string> unique_refs;
+    std::vector<std::string> unique_files;
+    auto add_unique = [](std::vector<std::string>& vec, const std::string& tok) {
+        if (std::find(vec.begin(), vec.end(), tok) == vec.end()) {
+            vec.push_back(tok);
+        }
+    };
+
+    static const char* kSrcExts[] = {
+        ".py", ".cpp", ".cc", ".h", ".hpp", ".c", ".java", ".kt", ".ts", ".tsx",
+        ".js", ".mjs", ".rs", ".go", ".cs", ".glsl", ".vert", ".frag", ".fsh", ".vsh",
+        ".sql", ".json", ".toml", ".yaml", ".yml", ".ps1", ".bat", ".html", ".css", ".cmake"
+    };
+
+    size_t pos = 0;
+    const size_t n = low.size();
+    while (pos < n) {
+        while (pos < n && IsAsciiSpaceChar(low[pos])) ++pos;
+        if (pos >= n) break;
+        size_t start = pos;
+        while (pos < n && !IsAsciiSpaceChar(low[pos])) ++pos;
+        ++word_count;
+
+        std::string_view raw_tok(low.data() + start, pos - start);
+        if (word_count == 1) {
+            size_t fb = 0;
+            size_t fe = raw_tok.size();
+            while (fb < fe && (IsRefStripPunct(raw_tok[fb]) || raw_tok[fb] == '.')) ++fb;
+            while (fe > fb && (IsRefStripPunct(raw_tok[fe - 1]) || raw_tok[fe - 1] == '.')) --fe;
+            if (fb < fe) first_word_clean = std::string(raw_tok.substr(fb, fe - fb));
+        }
+        size_t b = 0;
+        size_t e = raw_tok.size();
+        while (b < e && IsRefStripPunct(raw_tok[b])) ++b;
+        while (e > b && IsRefStripPunct(raw_tok[e - 1])) --e;
+        if (b >= e) continue;
+        std::string_view tok = raw_tok.substr(b, e - b);
+
+        // Trim trailing sentence period(s) ONLY if not matching a source extension
+        const bool is_url = tok.starts_with("http://") || tok.starts_with("https://") || tok.starts_with("ui://");
+        auto check_ext = [&](std::string_view candidate) -> bool {
+            for (const char* ext : kSrcExts) {
+                std::string_view esv(ext);
+                if (candidate.size() > esv.size() &&
+                    candidate.substr(candidate.size() - esv.size()) == esv) {
+                    char prev_c = candidate[candidate.size() - esv.size() - 1];
+                    if (prev_c != '/' && prev_c != '\\' && prev_c != '.') {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        };
+        std::string_view tok_eff = tok;
+        bool has_src_ext = (!is_url) && check_ext(tok_eff);
+        if (!has_src_ext && tok_eff.size() > 1 && tok_eff.back() == '.') {
+            while (!tok_eff.empty() && tok_eff.back() == '.') tok_eff.remove_suffix(1);
+            if (tok_eff.empty()) continue;
+            has_src_ext = (!is_url) && check_ext(tok_eff);
+        }
+        if (tok_eff.empty()) continue;
+
+        bool is_path = false;
+        if (!is_url && tok_eff.find_first_of("/\\") != std::string_view::npos) {
+            int seg_cnt = 0;
+            size_t p_idx = 0;
+            while (p_idx < tok_eff.size()) {
+                while (p_idx < tok_eff.size() && (tok_eff[p_idx] == '/' || tok_eff[p_idx] == '\\')) ++p_idx;
+                if (p_idx >= tok_eff.size()) break;
+                ++seg_cnt;
+                while (p_idx < tok_eff.size() && tok_eff[p_idx] != '/' && tok_eff[p_idx] != '\\') ++p_idx;
+            }
+            if (seg_cnt >= 2) is_path = true;
+        }
+
+        auto is_ident_seg = [](std::string_view part) -> bool {
+            if (part.empty()) return false;
+            const char f = part[0];
+            if (!((f >= 'a' && f <= 'z') || f == '_')) return false;
+            bool has_alpha = false;
+            for (char ch : part) {
+                if (ch >= 'a' && ch <= 'z') {
+                    has_alpha = true;
+                } else if (!((ch >= '0' && ch <= '9') || ch == '_')) {
+                    return false;
+                }
+            }
+            return has_alpha;
+        };
+
+        bool is_qual_id = false;
+        if (!has_src_ext && !is_path) {
+            // Foo::bar (split on "::", >=2 valid ident segments)
+            if (tok_eff.find("::") != std::string_view::npos) {
+                int parts_cnt = 0;
+                bool all_ok = true;
+                size_t cur = 0;
+                for (;;) {
+                    size_t nxt = tok_eff.find("::", cur);
+                    std::string_view seg = (nxt == std::string_view::npos)
+                        ? tok_eff.substr(cur)
+                        : tok_eff.substr(cur, nxt - cur);
+                    if (!is_ident_seg(seg)) { all_ok = false; break; }
+                    ++parts_cnt;
+                    if (nxt == std::string_view::npos) break;
+                    cur = nxt + 2;
+                }
+                if (all_ok && parts_cnt >= 2) is_qual_id = true;
+            }
+            // Foo.bar (split on ".", >=2 valid ident segments, no leading/trailing dot)
+            if (!is_qual_id && tok_eff.find('.') != std::string_view::npos &&
+                tok_eff.front() != '.' && tok_eff.back() != '.') {
+                int parts_cnt = 0;
+                bool all_ok = true;
+                size_t cur = 0;
+                for (;;) {
+                    size_t nxt = tok_eff.find('.', cur);
+                    std::string_view seg = (nxt == std::string_view::npos)
+                        ? tok_eff.substr(cur)
+                        : tok_eff.substr(cur, nxt - cur);
+                    if (!is_ident_seg(seg)) { all_ok = false; break; }
+                    ++parts_cnt;
+                    if (nxt == std::string_view::npos) break;
+                    cur = nxt + 1;
+                }
+                if (all_ok && parts_cnt >= 2) is_qual_id = true;
+            }
+            // snake_case with >= 2 underscores & valid ident segment
+            if (!is_qual_id) {
+                int us_cnt = 0;
+                for (char ch : tok_eff) {
+                    if (ch == '_') ++us_cnt;
+                }
+                if (us_cnt >= 2 && is_ident_seg(tok_eff)) {
+                    is_qual_id = true;
+                }
+            }
+        }
+
+        if (has_src_ext || is_path) {
+            std::string ts(tok_eff);
+            add_unique(unique_files, ts);
+            add_unique(unique_refs, ts);
+        } else if (is_qual_id) {
+            add_unique(unique_refs, std::string(tok_eff));
+        }
+    }
+
+    // 2. Structured list/requirement items per line
+    int req_items = 0;
+    size_t lpos = 0;
+    while (lpos < low.size()) {
+        size_t nl = low.find('\n', lpos);
+        size_t lend = (nl == std::string::npos) ? low.size() : nl;
+        std::string_view ln(low.data() + lpos, lend - lpos);
+        if (!ln.empty() && ln.back() == '\r') ln.remove_suffix(1);
+        size_t s = 0;
+        while (s < ln.size() && (ln[s] == ' ' || ln[s] == '\t' || ln[s] == '\r' || ln[s] == '\v' || ln[s] == '\f')) ++s;
+        std::string_view tr = ln.substr(s);
+        bool is_item = false;
+        if (tr.size() >= 3 && (tr[0] == '-' || tr[0] == '*' || tr[0] == '+') && (tr[1] == ' ' || tr[1] == '\t')) {
+            size_t k = 2;
+            while (k < tr.size() && (tr[k] == ' ' || tr[k] == '\t' || tr[k] == '\r')) ++k;
+            if (k < tr.size()) is_item = true;
+        } else if (tr.size() >= 5 &&
+                   static_cast<unsigned char>(tr[0]) == 0xE2u &&
+                   static_cast<unsigned char>(tr[1]) == 0x80u &&
+                   static_cast<unsigned char>(tr[2]) == 0xA2u &&
+                   (tr[3] == ' ' || tr[3] == '\t')) {
+            size_t k = 4;
+            while (k < tr.size() && (tr[k] == ' ' || tr[k] == '\t' || tr[k] == '\r')) ++k;
+            if (k < tr.size()) is_item = true;
+        } else if (!tr.empty() && tr[0] >= '0' && tr[0] <= '9') {
+            size_t d = 0;
+            while (d < tr.size() && tr[d] >= '0' && tr[d] <= '9') ++d;
+            if (d > 0 && d + 2 < tr.size() && (tr[d] == '.' || tr[d] == ')') && (tr[d + 1] == ' ' || tr[d + 1] == '\t')) {
+                size_t k = d + 2;
+                while (k < tr.size() && (tr[k] == ' ' || tr[k] == '\t' || tr[k] == '\r')) ++k;
+                if (k < tr.size()) is_item = true;
+            }
+        }
+        if (is_item) ++req_items;
+        if (nl == std::string::npos) break;
+        lpos = nl + 1;
+    }
+
+    const int w_pts = (word_count >= 180) ? 12 : ((word_count >= 80) ? 8 : ((word_count >= 35) ? 4 : 0));
+    const int r_pts = (req_items >= 5) ? 12 : ((req_items >= 3) ? 8 : ((req_items == 2) ? 4 : 0));
+    const int s_struct = std::max(w_pts, r_pts);
+
+    const int ref_count = static_cast<int>(unique_refs.size());
+    const int mentioned_files = static_cast<int>(unique_files.size());
+    const int s_refs = (ref_count >= 7) ? 12 : ((ref_count >= 4) ? 9 : ((ref_count >= 2) ? 5 : 0));
+
+    // 3. Intent tables (EN + RU exact frozen stems)
+    auto contains_any = [&](const char* const* tbl, size_t cnt) -> bool {
+        for (size_t i = 0; i < cnt; ++i) {
+            if (low.find(tbl[i]) != std::string::npos) return true;
+        }
+        return false;
+    };
+
+    static const char* kI1[] = {
+        "refactor", "architect", "redesign", "migrate", "migration", "rewrite",
+        "decouple", "modulariz", "schema change",
+        "рефактор", "архитектур", "миграц", "перепис", "декомпоз"
+    };
+    static const char* kI2[] = {
+        "race condition", "deadlock", "concurrency", "thread-safe", "thread safe",
+        "toctou", "invariant", "memory leak", "handle leak", "flaky",
+        "root cause", "root-cause", "subtle", "regression", "edge case",
+        "corner case", "corruption",
+        "гонк", "дедлок", "многопоточ", "инвариант", "утечк", "регресс",
+        "первопричин", "краевые случа"
+    };
+    static const char* kI3[] = {
+        "security", "audit", "adversarial", "vulnerabilit", "hardening",
+        "bypass", "sandbox escape", "injection", "fuzz",
+        "аудит", "безопасност", "уязвимост", "обход"
+    };
+    static const char* kI4[] = {
+        "parallel", "workstream", "swarm", "multi-agent", "multi-module",
+        "cross-module", "cross-subsystem", "end-to-end", "stabiliz",
+        "across the codebase", "all modules", "all subsystems",
+        "параллельн", "мультимодуль", "мультиагент", "стабилизац",
+        "по всему проекту", "все модул"
+    };
+    static const char* kI5[] = {
+        "implement", "fix", "debug", "add support", "optimize", "benchmark", "test suite",
+        "исправ", "реализ", "добав", "оптимиз", "бенчмарк"
+    };
+
+    const int m1 = contains_any(kI1, std::size(kI1)) ? 1 : 0;
+    const int m2 = contains_any(kI2, std::size(kI2)) ? 1 : 0;
+    const int m3 = contains_any(kI3, std::size(kI3)) ? 1 : 0;
+    const int m4 = contains_any(kI4, std::size(kI4)) ? 1 : 0;
+    const int m5 = contains_any(kI5, std::size(kI5)) ? 1 : 0;
+    const int matched_deep = m1 + m2 + m3 + m4;
+    const bool explicit_parallel_intent = (m4 != 0);
+    const int s_intent = std::min(
+        31,
+        (14 * m1 + 16 * m2 + 14 * m3 + 14 * m4) +
+        (matched_deep >= 2 ? 6 : 0) +
+        ((matched_deep == 0 && m5 != 0) ? 9 : 0)
+    );
+
+    // 4. Anti-Over-Engineering Dampener
+    int s_damp = 0;
+    if (matched_deep == 0) {
+        static const char* kTrivial[] = {
+            "typo", "rename", "one-liner", "one line", "quick fix", "just change",
+            "update version", "bump version", "fix comment", "docstring", "format", "lint fix",
+            "опечатк", "переимен", "быстрый фикс", "просто поменяй", "комментар"
+        };
+        if (contains_any(kTrivial, std::size(kTrivial))) {
+            s_damp -= 15;
+        }
+    }
+    if (word_count <= 30) {
+        static const char* kMutStems[] = {
+            "fix", "edit", "write", "implement", "refactor", "add", "remove", "migrate", "create",
+            "исправ", "измен", "добав", "удал", "реализ"
+        };
+        if (!contains_any(kMutStems, std::size(kMutStems))) {
+            static const char* kQaFirst[] = {
+                "what", "why", "how", "where", "explain", "show", "list",
+                "что", "как", "где", "почему", "объясни", "покажи"
+            };
+            bool is_qa = (low.find('?') != std::string::npos);
+            if (!is_qa && !first_word_clean.empty()) {
+                for (const char* qw : kQaFirst) {
+                    if (first_word_clean == qw) { is_qa = true; break; }
+                }
+            }
+            if (is_qa) {
+                s_damp -= 18;
+            }
+        }
+    }
+    s_damp = std::max(-25, s_damp);
+
+    int s_prompt = std::clamp(s_struct + s_refs + s_intent + s_damp, 0, 55);
+    if (word_count <= 18 && ref_count <= 1 && req_items == 0 && matched_deep == 0) {
+        s_prompt = std::min(s_prompt, 10);
+    }
+
+    // 5. Topology (O(1) cached) + Prompt-Gated Topology Dampener
+    const int repo_file_pts = (in.repo_file_count >= 300) ? 12 : ((in.repo_file_count >= 50) ? 8 : ((in.repo_file_count >= 10) ? 4 : 0));
+    const int module_spread_pts = (in.distinct_modules >= 3) ? 12 : ((in.distinct_modules == 2) ? 6 : 0);
+    const int blast_radius_pts = (in.cached_max_impact >= 11) ? 6 : ((in.cached_max_impact >= 4) ? 3 : 0);
+    const int s_topology = std::min(30, repo_file_pts + module_spread_pts + blast_radius_pts);
+    const int s_topology_eff = (s_prompt <= 12) ? (s_topology / 4) : ((s_prompt <= 24) ? (s_topology / 2) : s_topology);
+
+    // 6. Runtime friction (O(1) from ultracode_sessions)
+    const int err_pts = (in.consecutive_errors >= 3) ? 18 : ((in.consecutive_errors == 2) ? 12 : ((in.consecutive_errors == 1) ? 5 : 0));
+    const int osc_pts = std::min(15, std::max(0, in.oscillation_count) * 10);
+    const int reread_thresh = std::clamp(in.reread_thrash_threshold, 2, 10);
+    const int reread_pts = (in.reread_thrash_count >= reread_thresh) ? 5 : 0;
+    const int s_runtime = std::min(25, err_pts + osc_pts + reread_pts);
+
+    const int s_total = std::clamp(s_prompt + s_topology_eff + s_runtime, 0, 100);
+    const bool t3_parallel_ok =
+        (in.distinct_modules >= 3) || (mentioned_files >= 4) ||
+        explicit_parallel_intent || (in.active_workstreams >= 2);
+
+    int raw_rank = 0;
+    if (s_total >= 75) raw_rank = t3_parallel_ok ? 3 : 2;
+    else if (s_total >= 50) raw_rank = 2;
+    else if (s_total >= 25) raw_rank = 1;
+    else raw_rank = 0;
+
+    int max_rank = UltraCodeTierRank(in.max_tier);
+    if (max_rank < 0) max_rank = 3;
+    raw_rank = std::min(raw_rank, max_rank);
+    const std::string raw_tier = UltraCodeTierFromRank(raw_rank);
+
+    out.raw_tier = raw_tier;
+    out.score = s_total;
+    out.s_prompt = s_prompt;
+    out.s_topology = s_topology;
+    out.s_topology_eff = s_topology_eff;
+    out.s_runtime = s_runtime;
+    out.word_count = word_count;
+    out.req_items = req_items;
+    out.ref_count = ref_count;
+    out.mentioned_files = mentioned_files;
+    out.matched_deep = matched_deep;
+    out.explicit_parallel_intent = explicit_parallel_intent;
+    out.t3_parallel_ok = t3_parallel_ok;
+
+    // Overrides
+    const int pin_rank = UltraCodeTierRank(in.pinned_tier);
+    if (pin_rank >= 0) {
+        out.tier = UltraCodeTierFromRank(pin_rank);
+        out.dwell_turns = 0;
+        out.hysteresis_held = false;
+        return out;
+    }
+    if (!in.auto_complexity_routing) {
+        out.tier = UltraCodeTierFromRank(std::min(2, max_rank));
+        out.dwell_turns = 0;
+        out.hysteresis_held = false;
+        return out;
+    }
+
+    // Asymmetric Hysteresis (-10 pt deadband + dwell_turns >= 2)
+    const int prev_rank = UltraCodeTierRank(in.prev_tier);
+    if ((in.is_new_prompt && !in.has_active_mission) || prev_rank < 0) {
+        out.tier = raw_tier;
+        out.dwell_turns = 0;
+        out.hysteresis_held = false;
+        return out;
+    }
+
+    const int eff_prev_rank = std::min(prev_rank, max_rank);
+    if (raw_rank > eff_prev_rank) {
+        out.tier = raw_tier;
+        out.dwell_turns = 0;
+        out.hysteresis_held = false;
+        return out;
+    }
+    if (raw_rank == eff_prev_rank) {
+        out.tier = UltraCodeTierFromRank(eff_prev_rank);
+        out.dwell_turns = in.dwell_turns + 1;
+        out.hysteresis_held = false;
+        return out;
+    }
+
+    // Sticky Demotion
+    bool can_demote = false;
+    if (eff_prev_rank == 3) {
+        can_demote = (s_total < 65 && in.active_workstreams == 0 && in.consecutive_errors == 0 && in.dwell_turns >= 2);
+    } else if (eff_prev_rank == 2) {
+        can_demote = (s_total < 40 && in.consecutive_errors == 0 && !in.pivot_required && in.dwell_turns >= 2);
+    } else if (eff_prev_rank == 1) {
+        can_demote = (s_total < 15 && in.edited_files_count == 0 && in.consecutive_errors == 0 && in.dwell_turns >= 2);
+    }
+    if (can_demote) {
+        out.tier = UltraCodeTierFromRank(eff_prev_rank - 1);
+        out.dwell_turns = 0;
+        out.hysteresis_held = false;
+    } else {
+        out.tier = UltraCodeTierFromRank(eff_prev_rank);
+        out.dwell_turns = in.dwell_turns + 1;
+        out.hysteresis_held = true;
+    }
+    return out;
+}
+
+std::string StripWin32ExtendedPathPrefixUtf8(std::string_view raw) {
+    std::string s = TrimAsciiWhitespace(raw);
+    auto is_sl = [](char ch) -> bool { return ch == '\\' || ch == '/'; };
+    for (int iter = 0; iter < 8; ++iter) {
+        if (s.size() >= 8 && is_sl(s[0]) && is_sl(s[1]) &&
+            (s[2] == '?' || s[2] == '.') && is_sl(s[3]) &&
+            (s[4] == 'u' || s[4] == 'U') &&
+            (s[5] == 'n' || s[5] == 'N') &&
+            (s[6] == 'c' || s[6] == 'C') && is_sl(s[7])) {
+            s = "\\\\" + s.substr(8);
+            break;
+        }
+        if (s.size() >= 4 && is_sl(s[0]) && is_sl(s[1]) &&
+            (s[2] == '?' || s[2] == '.') && is_sl(s[3])) {
+            s.erase(0, 4);
+            continue;
+        }
+        break;
+    }
+    return s;
+}
+
+// Pure deterministic POSIX glob matcher (case-insensitive, exact '/'-segment DP supporting *, ?, ** matching 0+ segments)
+std::string NormalizeRelPosixLower(std::string_view raw) {
+    const std::string tv = StripWin32ExtendedPathPrefixUtf8(raw);
+    if (tv.empty()) return {};
+    std::string s = ToLowerAsciiAndCyrillicUtf8(tv);
+    for (char& ch : s) {
+        if (ch == '\\') ch = '/';
+    }
+    std::string drive_pref;
+    size_t start_pos = 0;
+    if (s.size() >= 2 && s[0] >= 'a' && s[0] <= 'z' && s[1] == ':') {
+        drive_pref = s.substr(0, 2);
+        start_pos = 2;
+    }
+    std::vector<std::string> segs;
+    size_t pos = start_pos;
+    const size_t n = s.size();
+    while (pos < n) {
+        while (pos < n && s[pos] == '/') ++pos;
+        if (pos >= n) break;
+        size_t end = pos;
+        while (end < n && s[end] != '/') ++end;
+        std::string_view seg(s.data() + pos, end - pos);
+        if (seg == ".") {
+            // collapse internal '.' segment
+        } else if (seg == "..") {
+            if (!segs.empty() && segs.back() != "..") {
+                segs.pop_back();
+            } else if (drive_pref.empty()) {
+                segs.emplace_back("..");
+            }
+        } else {
+            segs.emplace_back(seg);
+        }
+        pos = end;
+    }
+    if (drive_pref.empty() && segs.empty()) return {};
+    std::string out;
+    if (!drive_pref.empty()) {
+        out = drive_pref;
+        for (const auto& seg : segs) {
+            out.push_back('/');
+            out.append(seg);
+        }
+        return out;
+    }
+    for (size_t i = 0; i < segs.size(); ++i) {
+        if (i > 0) out.push_back('/');
+        out.append(segs[i]);
+    }
+    return out;
+}
+
+bool GlobMatchSegmentCI(std::string_view pat, std::string_view text) {
+    auto advance_utf8_cp = [](std::string_view s, size_t idx) -> size_t {
+        if (idx >= s.size()) return s.size();
+        ++idx;
+        while (idx < s.size() && (static_cast<unsigned char>(s[idx]) & 0xC0u) == 0x80u) {
+            ++idx;
+        }
+        return idx;
+    };
+    const size_t p_len = pat.size();
+    const size_t t_len = text.size();
+    size_t pi = 0;
+    size_t ti = 0;
+    size_t star_idx = std::string_view::npos;
+    size_t match_ti = 0;
+    while (ti < t_len) {
+        if (pi < p_len && pat[pi] == '?') {
+            ++pi;
+            ti = advance_utf8_cp(text, ti);
+        } else if (pi < p_len && pat[pi] == '*') {
+            star_idx = pi;
+            match_ti = ti;
+            ++pi;
+        } else if (pi < p_len && pat[pi] == text[ti]) {
+            ++pi;
+            ++ti;
+        } else if (star_idx != std::string_view::npos) {
+            pi = star_idx + 1;
+            match_ti = advance_utf8_cp(text, match_ti);
+            ti = match_ti;
+        } else {
+            return false;
+        }
+    }
+    while (pi < p_len && pat[pi] == '*') ++pi;
+    return pi == p_len;
+}
+
+bool GlobMatchPosixCI(std::string_view pattern_raw, std::string_view path_raw) {
+    const std::string pat = NormalizeRelPosixLower(pattern_raw);
+    const std::string str = NormalizeRelPosixLower(path_raw);
+    if (pat.empty() || str.empty()) return false;
+
+    auto split_segs = [](std::string_view sv) -> std::vector<std::string_view> {
+        std::vector<std::string_view> segs;
+        size_t pos = 0;
+        while (pos < sv.size()) {
+            while (pos < sv.size() && sv[pos] == '/') ++pos;
+            if (pos >= sv.size()) break;
+            size_t end = pos;
+            while (end < sv.size() && sv[end] != '/') ++end;
+            segs.push_back(sv.substr(pos, end - pos));
+            pos = end;
+        }
+        return segs;
+    };
+
+    const std::vector<std::string_view> p_segs = split_segs(pat);
+    const std::vector<std::string_view> t_segs = split_segs(str);
+    const size_t np = p_segs.size();
+    const size_t nt = t_segs.size();
+    if (np == 0 || nt == 0 || np > 128 || nt > 256) return false;
+
+    std::vector<uint8_t> dp((np + 1) * (nt + 1), 0);
+    auto at = [&](size_t i, size_t j) -> uint8_t& {
+        return dp[i * (nt + 1) + j];
+    };
+    at(np, nt) = 1;
+    for (size_t ri = np; ri > 0; --ri) {
+        const size_t i = ri - 1;
+        if (p_segs[i] == "**") {
+            for (size_t rj = nt + 1; rj > 0; --rj) {
+                const size_t j = rj - 1;
+                if (at(i + 1, j) || (j < nt && at(i, j + 1))) {
+                    at(i, j) = 1;
+                }
+            }
+        } else {
+            for (size_t rj = nt; rj > 0; --rj) {
+                const size_t j = rj - 1;
+                if (at(i + 1, j + 1) && GlobMatchSegmentCI(p_segs[i], t_segs[j])) {
+                    at(i, j) = 1;
+                }
+            }
+        }
+    }
+    return at(0, 0) != 0;
+}
+
+struct UltraCodeSessionRow {
+    bool found = false;
+    std::string cid;
+    std::string root_cid;
+    std::string repo_id;
+    std::string repo_root;
+    int64_t config_epoch = 1;
+    std::string tier = "T0";
+    int64_t tier_score = 0;
+    std::string pinned_tier;
+    int64_t dwell_turns = 0;
+    std::string mission_id;
+    std::string last_user_input_hash;
+    std::string last_injected_hash;
+    std::string last_injected_anchor_hash;
+    int64_t last_anchor_inject_turn = 0;
+    int64_t seen_checkpoint_step = 0;
+    int64_t turn_counter = 0;
+    int64_t consecutive_errors = 0;
+    std::string last_error_sig;
+    int64_t oscillation_count = 0;
+    int64_t reread_thrash_count = 0;
+    int64_t pivot_required = 0;
+    std::string pivot_reason;
+    std::string edit_history_json = "[]";
+    std::string edited_files_json = "[]";
+    int64_t edited_files_count = 0;
+    int64_t distinct_modules_count = 0;
+    int64_t last_edit_at = 0;
+    int64_t last_verify_pass_at = 0;
+    int64_t blind_spot_audit_count = 0;
+    int64_t last_audit_turn_step = -1;
+    int64_t repo_file_count = 0;
+    int64_t cached_max_impact = 0;
+    int64_t created_at = 0;
+    int64_t updated_at = 0;
+};
+
+struct UltraCodeMissionSummary {
+    bool found = false;
+    std::string mission_id;
+    std::string original_goal;
+    std::string status = "active";
+    std::string anchor_sha256;
+    int64_t criteria_done = 0;
+    int64_t criteria_total = 0;
+};
+
+bool QueryUltraCodeSessionFromDb(sqlite3* db, const std::string& cid, UltraCodeSessionRow& out) {
+    out = UltraCodeSessionRow{};
+    if (!db || cid.empty()) return false;
+    const char* sql =
+        "SELECT cid, root_cid, repo_id, repo_root, config_epoch, tier, tier_score, pinned_tier, "
+        "dwell_turns, mission_id, last_user_input_hash, last_injected_hash, last_injected_anchor_hash, "
+        "last_anchor_inject_turn, seen_checkpoint_step, turn_counter, consecutive_errors, last_error_sig, "
+        "oscillation_count, reread_thrash_count, pivot_required, pivot_reason, edit_history_json, "
+        "edited_files_json, edited_files_count, distinct_modules_count, last_edit_at, last_verify_pass_at, "
+        "blind_spot_audit_count, last_audit_turn_step, repo_file_count, cached_max_impact, created_at, updated_at "
+        "FROM ultracode_sessions WHERE cid = ?1";
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) != SQLITE_OK || !st) {
+        if (st) sqlite3_finalize(st);
+        return false;
+    }
+    sqlite3_bind_text(st, 1, cid.c_str(), static_cast<int>(cid.size()), SQLITE_STATIC);
+    auto col_str = [&](int idx) -> std::string {
+        const unsigned char* p = sqlite3_column_text(st, idx);
+        return p ? std::string(reinterpret_cast<const char*>(p)) : std::string{};
+    };
+    if (sqlite3_step(st) == SQLITE_ROW) {
+        out.found = true;
+        out.cid = col_str(0);
+        out.root_cid = col_str(1);
+        out.repo_id = col_str(2);
+        out.repo_root = col_str(3);
+        out.config_epoch = sqlite3_column_int64(st, 4);
+        out.tier = col_str(5);
+        if (UltraCodeTierRank(out.tier) < 0) out.tier = "T0";
+        out.tier_score = sqlite3_column_int64(st, 6);
+        out.pinned_tier = col_str(7);
+        out.dwell_turns = sqlite3_column_int64(st, 8);
+        out.mission_id = col_str(9);
+        out.last_user_input_hash = col_str(10);
+        out.last_injected_hash = col_str(11);
+        out.last_injected_anchor_hash = col_str(12);
+        out.last_anchor_inject_turn = sqlite3_column_int64(st, 13);
+        out.seen_checkpoint_step = sqlite3_column_int64(st, 14);
+        out.turn_counter = sqlite3_column_int64(st, 15);
+        out.consecutive_errors = sqlite3_column_int64(st, 16);
+        out.last_error_sig = col_str(17);
+        out.oscillation_count = sqlite3_column_int64(st, 18);
+        out.reread_thrash_count = sqlite3_column_int64(st, 19);
+        out.pivot_required = sqlite3_column_int64(st, 20);
+        out.pivot_reason = col_str(21);
+        out.edit_history_json = col_str(22);
+        if (out.edit_history_json.empty()) out.edit_history_json = "[]";
+        out.edited_files_json = col_str(23);
+        if (out.edited_files_json.empty()) out.edited_files_json = "[]";
+        out.edited_files_count = sqlite3_column_int64(st, 24);
+        out.distinct_modules_count = sqlite3_column_int64(st, 25);
+        out.last_edit_at = sqlite3_column_int64(st, 26);
+        out.last_verify_pass_at = sqlite3_column_int64(st, 27);
+        out.blind_spot_audit_count = sqlite3_column_int64(st, 28);
+        out.last_audit_turn_step = sqlite3_column_int64(st, 29);
+        out.repo_file_count = sqlite3_column_int64(st, 30);
+        out.cached_max_impact = sqlite3_column_int64(st, 31);
+        out.created_at = sqlite3_column_int64(st, 32);
+        out.updated_at = sqlite3_column_int64(st, 33);
+    }
+    sqlite3_finalize(st);
+    return out.found;
+}
+
+bool UpsertUltraCodeSessionTx(sqlite3* db, const UltraCodeSessionRow& r) {
+    if (!db || r.cid.empty()) return false;
+    const char* sql =
+        "INSERT INTO ultracode_sessions("
+        "cid, root_cid, repo_id, repo_root, config_epoch, tier, tier_score, pinned_tier, "
+        "dwell_turns, mission_id, last_user_input_hash, last_injected_hash, last_injected_anchor_hash, "
+        "last_anchor_inject_turn, seen_checkpoint_step, turn_counter, consecutive_errors, last_error_sig, "
+        "oscillation_count, reread_thrash_count, pivot_required, pivot_reason, edit_history_json, "
+        "edited_files_json, edited_files_count, distinct_modules_count, last_edit_at, last_verify_pass_at, "
+        "blind_spot_audit_count, last_audit_turn_step, repo_file_count, cached_max_impact, created_at, updated_at"
+        ") VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34) "
+        "ON CONFLICT(cid) DO UPDATE SET "
+        "root_cid=excluded.root_cid, repo_id=excluded.repo_id, repo_root=excluded.repo_root, "
+        "config_epoch=excluded.config_epoch, tier=excluded.tier, tier_score=excluded.tier_score, "
+        "pinned_tier=excluded.pinned_tier, dwell_turns=excluded.dwell_turns, mission_id=excluded.mission_id, "
+        "last_user_input_hash=excluded.last_user_input_hash, last_injected_hash=excluded.last_injected_hash, "
+        "last_injected_anchor_hash=excluded.last_injected_anchor_hash, last_anchor_inject_turn=excluded.last_anchor_inject_turn, "
+        "seen_checkpoint_step=excluded.seen_checkpoint_step, turn_counter=excluded.turn_counter, "
+        "consecutive_errors=excluded.consecutive_errors, last_error_sig=excluded.last_error_sig, "
+        "oscillation_count=excluded.oscillation_count, reread_thrash_count=excluded.reread_thrash_count, "
+        "pivot_required=excluded.pivot_required, pivot_reason=excluded.pivot_reason, "
+        "edit_history_json=excluded.edit_history_json, edited_files_json=excluded.edited_files_json, "
+        "edited_files_count=excluded.edited_files_count, distinct_modules_count=excluded.distinct_modules_count, "
+        "last_edit_at=excluded.last_edit_at, last_verify_pass_at=excluded.last_verify_pass_at, "
+        "blind_spot_audit_count=excluded.blind_spot_audit_count, last_audit_turn_step=excluded.last_audit_turn_step, "
+        "repo_file_count=excluded.repo_file_count, cached_max_impact=excluded.cached_max_impact, "
+        "updated_at=excluded.updated_at";
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) != SQLITE_OK || !st) {
+        if (st) sqlite3_finalize(st);
+        return false;
+    }
+    const std::string eff_tier = (UltraCodeTierRank(r.tier) >= 0) ? r.tier : std::string("T0");
+    const std::string eff_pin = (UltraCodeTierRank(r.pinned_tier) >= 0) ? r.pinned_tier : std::string{};
+    const std::string eff_eh = r.edit_history_json.empty() ? std::string("[]") : r.edit_history_json;
+    const std::string eff_ef = r.edited_files_json.empty() ? std::string("[]") : r.edited_files_json;
+    sqlite3_bind_text(st, 1, r.cid.c_str(), static_cast<int>(r.cid.size()), SQLITE_STATIC);
+    sqlite3_bind_text(st, 2, r.root_cid.c_str(), static_cast<int>(r.root_cid.size()), SQLITE_STATIC);
+    sqlite3_bind_text(st, 3, r.repo_id.c_str(), static_cast<int>(r.repo_id.size()), SQLITE_STATIC);
+    sqlite3_bind_text(st, 4, r.repo_root.c_str(), static_cast<int>(r.repo_root.size()), SQLITE_STATIC);
+    sqlite3_bind_int64(st, 5, r.config_epoch);
+    sqlite3_bind_text(st, 6, eff_tier.c_str(), static_cast<int>(eff_tier.size()), SQLITE_STATIC);
+    sqlite3_bind_int64(st, 7, r.tier_score);
+    sqlite3_bind_text(st, 8, eff_pin.c_str(), static_cast<int>(eff_pin.size()), SQLITE_STATIC);
+    sqlite3_bind_int64(st, 9, r.dwell_turns);
+    sqlite3_bind_text(st, 10, r.mission_id.c_str(), static_cast<int>(r.mission_id.size()), SQLITE_STATIC);
+    sqlite3_bind_text(st, 11, r.last_user_input_hash.c_str(), static_cast<int>(r.last_user_input_hash.size()), SQLITE_STATIC);
+    sqlite3_bind_text(st, 12, r.last_injected_hash.c_str(), static_cast<int>(r.last_injected_hash.size()), SQLITE_STATIC);
+    sqlite3_bind_text(st, 13, r.last_injected_anchor_hash.c_str(), static_cast<int>(r.last_injected_anchor_hash.size()), SQLITE_STATIC);
+    sqlite3_bind_int64(st, 14, r.last_anchor_inject_turn);
+    sqlite3_bind_int64(st, 15, r.seen_checkpoint_step);
+    sqlite3_bind_int64(st, 16, r.turn_counter);
+    sqlite3_bind_int64(st, 17, r.consecutive_errors);
+    sqlite3_bind_text(st, 18, r.last_error_sig.c_str(), static_cast<int>(r.last_error_sig.size()), SQLITE_STATIC);
+    sqlite3_bind_int64(st, 19, r.oscillation_count);
+    sqlite3_bind_int64(st, 20, r.reread_thrash_count);
+    sqlite3_bind_int64(st, 21, r.pivot_required);
+    sqlite3_bind_text(st, 22, r.pivot_reason.c_str(), static_cast<int>(r.pivot_reason.size()), SQLITE_STATIC);
+    sqlite3_bind_text(st, 23, eff_eh.c_str(), static_cast<int>(eff_eh.size()), SQLITE_STATIC);
+    sqlite3_bind_text(st, 24, eff_ef.c_str(), static_cast<int>(eff_ef.size()), SQLITE_STATIC);
+    sqlite3_bind_int64(st, 25, r.edited_files_count);
+    sqlite3_bind_int64(st, 26, r.distinct_modules_count);
+    sqlite3_bind_int64(st, 27, r.last_edit_at);
+    sqlite3_bind_int64(st, 28, r.last_verify_pass_at);
+    sqlite3_bind_int64(st, 29, r.blind_spot_audit_count);
+    sqlite3_bind_int64(st, 30, r.last_audit_turn_step);
+    sqlite3_bind_int64(st, 31, r.repo_file_count);
+    sqlite3_bind_int64(st, 32, r.cached_max_impact);
+    sqlite3_bind_int64(st, 33, r.created_at);
+    sqlite3_bind_int64(st, 34, r.updated_at);
+    bool ok = (sqlite3_step(st) == SQLITE_DONE);
+    sqlite3_finalize(st);
+    return ok;
+}
+
+void SyncUltraCodeStateMirrorTx(sqlite3* db, const UltraCodeConfig& ucfg, int64_t now_sec) {
+    if (!db) return;
+    const char* sql =
+        "INSERT INTO ultracode_state("
+        "id, enabled, auto_complexity_routing, max_tier, pinned_tier, context_pack_max_bytes, "
+        "pre_inv_max_bytes, combined_pre_inv_max_bytes, anti_thrash_enabled, oscillation_window, "
+        "reread_thrash_threshold, blind_spot_audit_enabled, max_blind_spot_audits_per_turn, "
+        "workstream_lock_enforcement, smart_subagent_routing, never_elevate_permissions, "
+        "config_epoch, updated_at, updated_by"
+        ") VALUES(1,?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,1,?15,?16,?17) "
+        "ON CONFLICT(id) DO UPDATE SET "
+        "enabled=excluded.enabled, auto_complexity_routing=excluded.auto_complexity_routing, "
+        "max_tier=excluded.max_tier, pinned_tier=excluded.pinned_tier, "
+        "context_pack_max_bytes=excluded.context_pack_max_bytes, pre_inv_max_bytes=excluded.pre_inv_max_bytes, "
+        "combined_pre_inv_max_bytes=excluded.combined_pre_inv_max_bytes, anti_thrash_enabled=excluded.anti_thrash_enabled, "
+        "oscillation_window=excluded.oscillation_window, reread_thrash_threshold=excluded.reread_thrash_threshold, "
+        "blind_spot_audit_enabled=excluded.blind_spot_audit_enabled, max_blind_spot_audits_per_turn=excluded.max_blind_spot_audits_per_turn, "
+        "workstream_lock_enforcement=excluded.workstream_lock_enforcement, smart_subagent_routing=excluded.smart_subagent_routing, "
+        "never_elevate_permissions=1, config_epoch=excluded.config_epoch, updated_at=excluded.updated_at, updated_by=excluded.updated_by";
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) == SQLITE_OK && st) {
+        sqlite3_bind_int64(st, 1, ucfg.enabled ? 1 : 0);
+        sqlite3_bind_int64(st, 2, ucfg.auto_complexity_routing ? 1 : 0);
+        sqlite3_bind_text(st, 3, ucfg.max_tier.c_str(), static_cast<int>(ucfg.max_tier.size()), SQLITE_STATIC);
+        sqlite3_bind_text(st, 4, ucfg.pinned_tier.c_str(), static_cast<int>(ucfg.pinned_tier.size()), SQLITE_STATIC);
+        sqlite3_bind_int64(st, 5, ucfg.context_pack_max_bytes);
+        sqlite3_bind_int64(st, 6, ucfg.pre_inv_max_bytes);
+        sqlite3_bind_int64(st, 7, ucfg.combined_pre_inv_max_bytes);
+        sqlite3_bind_int64(st, 8, ucfg.anti_thrash_enabled ? 1 : 0);
+        sqlite3_bind_int64(st, 9, ucfg.oscillation_window);
+        sqlite3_bind_int64(st, 10, ucfg.reread_thrash_threshold);
+        sqlite3_bind_int64(st, 11, ucfg.blind_spot_audit_enabled ? 1 : 0);
+        sqlite3_bind_int64(st, 12, ucfg.max_blind_spot_audits_per_turn);
+        sqlite3_bind_int64(st, 13, ucfg.workstream_lock_enforcement ? 1 : 0);
+        sqlite3_bind_int64(st, 14, ucfg.smart_subagent_routing ? 1 : 0);
+        sqlite3_bind_int64(st, 15, ucfg.config_epoch);
+        sqlite3_bind_int64(st, 16, ucfg.updated_at > 0 ? ucfg.updated_at : now_sec);
+        sqlite3_bind_text(st, 17, ucfg.updated_by.c_str(), static_cast<int>(ucfg.updated_by.size()), SQLITE_STATIC);
+        sqlite3_step(st);
+        sqlite3_finalize(st);
+    } else if (st) {
+        sqlite3_finalize(st);
+    }
+}
+
+void MirrorUltraCodeSessionToAceDb(
+    const std::string& ace_db_utf8,
+    const std::string& state_db_utf8,
+    const UltraCodeSessionRow& srow
+) {
+    if (ace_db_utf8.empty() || srow.cid.empty()) return;
+    if (!state_db_utf8.empty() &&
+        CanonicalizeWinPathLowerUtf8(ace_db_utf8) == CanonicalizeWinPathLowerUtf8(state_db_utf8)) {
+        return;
+    }
+    if (!FileExistsW(Utf8ToWide(ace_db_utf8))) return;
+    sqlite3* adb = nullptr;
+    if (sqlite3_open_v2(ace_db_utf8.c_str(), &adb, SQLITE_OPEN_READWRITE, nullptr) != SQLITE_OK || !adb) {
+        if (adb) sqlite3_close(adb);
+        return;
+    }
+    SqliteCloser acloser(adb);
+    ConfigureBusyHandler(adb);
+    sqlite3_exec(adb, kFastPragmasSql, nullptr, nullptr, nullptr);
+    if (BeginImmediateWithRetry(adb, 12)) {
+        if (UpsertUltraCodeSessionTx(adb, srow)) {
+            sqlite3_exec(adb, "COMMIT;", nullptr, nullptr, nullptr);
+        } else {
+            sqlite3_exec(adb, "ROLLBACK;", nullptr, nullptr, nullptr);
+        }
+    }
+}
+
+bool HydrateUltraCodeFromAceDbTx(
+    sqlite3* state_db,
+    const std::string& ace_db_utf8,
+    const std::string& cid,
+    UltraCodeSessionRow& out_sess
+) {
+    if (!state_db || ace_db_utf8.empty() || cid.empty() || !FileExistsW(Utf8ToWide(ace_db_utf8))) return false;
+    sqlite3* adb = nullptr;
+    if (sqlite3_open_v2(ace_db_utf8.c_str(), &adb, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK || !adb) {
+        if (adb) sqlite3_close(adb);
+        return false;
+    }
+    SqliteCloser acloser(adb);
+    ConfigureBusyHandler(adb);
+
+    bool hydrated_any = false;
+    if (QueryUltraCodeSessionFromDb(adb, cid, out_sess)) {
+        UpsertUltraCodeSessionTx(state_db, out_sess);
+        hydrated_any = true;
+    }
+
+    // Rehydrate active missions for cid (or matching mission_id)
+    {
+        const char* sel_m =
+            "SELECT mission_id, cid, root_cid, repo_id, repo_root, original_goal, acceptance_criteria_json, "
+            "non_negotiables_json, completed_milestones_json, active_risks_json, revisions_json, status, "
+            "anchor_sha256, created_at, updated_at FROM ultracode_missions WHERE cid = ?1 AND status = 'active' "
+            "ORDER BY updated_at DESC LIMIT 4";
+        const char* ins_m =
+            "INSERT OR REPLACE INTO ultracode_missions("
+            "mission_id, cid, root_cid, repo_id, repo_root, original_goal, acceptance_criteria_json, "
+            "non_negotiables_json, completed_milestones_json, active_risks_json, revisions_json, status, "
+            "anchor_sha256, created_at, updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)";
+        sqlite3_stmt* s = nullptr;
+        if (sqlite3_prepare_v2(adb, sel_m, -1, &s, nullptr) == SQLITE_OK && s) {
+            sqlite3_bind_text(s, 1, cid.c_str(), static_cast<int>(cid.size()), SQLITE_STATIC);
+            while (sqlite3_step(s) == SQLITE_ROW) {
+                sqlite3_stmt* ins = nullptr;
+                if (sqlite3_prepare_v2(state_db, ins_m, -1, &ins, nullptr) == SQLITE_OK && ins) {
+                    for (int c = 0; c < 13; ++c) {
+                        const unsigned char* t = sqlite3_column_text(s, c);
+                        const char* p = t ? reinterpret_cast<const char*>(t) : "";
+                        sqlite3_bind_text(ins, c + 1, p, -1, SQLITE_TRANSIENT);
+                    }
+                    sqlite3_bind_int64(ins, 14, sqlite3_column_int64(s, 13));
+                    sqlite3_bind_int64(ins, 15, sqlite3_column_int64(s, 14));
+                    sqlite3_step(ins);
+                    sqlite3_finalize(ins);
+                    hydrated_any = true;
+                    if (out_sess.mission_id.empty()) {
+                        if (const unsigned char* mid = sqlite3_column_text(s, 0)) {
+                            out_sess.mission_id = reinterpret_cast<const char*>(mid);
+                        }
+                    }
+                } else if (ins) {
+                    sqlite3_finalize(ins);
+                }
+            }
+            sqlite3_finalize(s);
+        } else if (s) {
+            sqlite3_finalize(s);
+        }
+    }
+
+    // Rehydrate active workstreams for cid/mission
+    {
+        const char* sel_w =
+            "SELECT workstream_id, mission_id, cid, root_cid, repo_id, repo_root, name, wave, depends_on_json, "
+            "owner_cid, mode, write_globs_json, read_globs_json, branch_id, model_tier, status, goal, brief_text, "
+            "blocker_reason, created_at, updated_at FROM ultracode_workstreams "
+            "WHERE (cid = ?1 OR root_cid = ?1 OR status = 'running') AND status IN ('planned','running','blocked') LIMIT 32";
+        const char* ins_w =
+            "INSERT OR REPLACE INTO ultracode_workstreams("
+            "workstream_id, mission_id, cid, root_cid, repo_id, repo_root, name, wave, depends_on_json, "
+            "owner_cid, mode, write_globs_json, read_globs_json, branch_id, model_tier, status, goal, brief_text, "
+            "blocker_reason, created_at, updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)";
+        sqlite3_stmt* s = nullptr;
+        if (sqlite3_prepare_v2(adb, sel_w, -1, &s, nullptr) == SQLITE_OK && s) {
+            sqlite3_bind_text(s, 1, cid.c_str(), static_cast<int>(cid.size()), SQLITE_STATIC);
+            while (sqlite3_step(s) == SQLITE_ROW) {
+                sqlite3_stmt* ins = nullptr;
+                if (sqlite3_prepare_v2(state_db, ins_w, -1, &ins, nullptr) == SQLITE_OK && ins) {
+                    auto bind_txt = [&](int col) {
+                        const unsigned char* t = sqlite3_column_text(s, col);
+                        const char* p = t ? reinterpret_cast<const char*>(t) : "";
+                        sqlite3_bind_text(ins, col + 1, p, -1, SQLITE_TRANSIENT);
+                    };
+                    for (int c = 0; c <= 6; ++c) bind_txt(c);
+                    sqlite3_bind_int64(ins, 8, sqlite3_column_int64(s, 7));
+                    for (int c = 8; c <= 18; ++c) bind_txt(c);
+                    sqlite3_bind_int64(ins, 20, sqlite3_column_int64(s, 19));
+                    sqlite3_bind_int64(ins, 21, sqlite3_column_int64(s, 20));
+                    sqlite3_step(ins);
+                    sqlite3_finalize(ins);
+                    hydrated_any = true;
+                } else if (ins) {
+                    sqlite3_finalize(ins);
+                }
+            }
+            sqlite3_finalize(s);
+        } else if (s) {
+            sqlite3_finalize(s);
+        }
+    }
+
+    // Rehydrate hypotheses for cid
+    {
+        const char* sel_h =
+            "SELECT hyp_id, mission_id, cid, repo_id, statement, prediction, status, evidence_json, "
+            "attempt_count, created_at, updated_at FROM ultracode_hypotheses WHERE cid = ?1 ORDER BY updated_at DESC LIMIT 16";
+        const char* ins_h =
+            "INSERT OR REPLACE INTO ultracode_hypotheses("
+            "hyp_id, mission_id, cid, repo_id, statement, prediction, status, evidence_json, "
+            "attempt_count, created_at, updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)";
+        sqlite3_stmt* s = nullptr;
+        if (sqlite3_prepare_v2(adb, sel_h, -1, &s, nullptr) == SQLITE_OK && s) {
+            sqlite3_bind_text(s, 1, cid.c_str(), static_cast<int>(cid.size()), SQLITE_STATIC);
+            while (sqlite3_step(s) == SQLITE_ROW) {
+                sqlite3_stmt* ins = nullptr;
+                if (sqlite3_prepare_v2(state_db, ins_h, -1, &ins, nullptr) == SQLITE_OK && ins) {
+                    for (int c = 0; c < 8; ++c) {
+                        const unsigned char* t = sqlite3_column_text(s, c);
+                        const char* p = t ? reinterpret_cast<const char*>(t) : "";
+                        sqlite3_bind_text(ins, c + 1, p, -1, SQLITE_TRANSIENT);
+                    }
+                    sqlite3_bind_int64(ins, 9, sqlite3_column_int64(s, 8));
+                    sqlite3_bind_int64(ins, 10, sqlite3_column_int64(s, 9));
+                    sqlite3_bind_int64(ins, 11, sqlite3_column_int64(s, 10));
+                    sqlite3_step(ins);
+                    sqlite3_finalize(ins);
+                    hydrated_any = true;
+                } else if (ins) {
+                    sqlite3_finalize(ins);
+                }
+            }
+            sqlite3_finalize(s);
+        } else if (s) {
+            sqlite3_finalize(s);
+        }
+    }
+
+    // Rehydrate latest reviews for cid
+    {
+        const char* sel_r =
+            "SELECT review_id, mission_id, cid, repo_id, edited_files_json, checks_json, blind_spots_json, "
+            "verdict, created_at FROM ultracode_reviews WHERE cid = ?1 ORDER BY created_at DESC LIMIT 8";
+        const char* ins_r =
+            "INSERT OR REPLACE INTO ultracode_reviews("
+            "review_id, mission_id, cid, repo_id, edited_files_json, checks_json, blind_spots_json, "
+            "verdict, created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)";
+        sqlite3_stmt* s = nullptr;
+        if (sqlite3_prepare_v2(adb, sel_r, -1, &s, nullptr) == SQLITE_OK && s) {
+            sqlite3_bind_text(s, 1, cid.c_str(), static_cast<int>(cid.size()), SQLITE_STATIC);
+            while (sqlite3_step(s) == SQLITE_ROW) {
+                sqlite3_stmt* ins = nullptr;
+                if (sqlite3_prepare_v2(state_db, ins_r, -1, &ins, nullptr) == SQLITE_OK && ins) {
+                    for (int c = 0; c < 8; ++c) {
+                        const unsigned char* t = sqlite3_column_text(s, c);
+                        const char* p = t ? reinterpret_cast<const char*>(t) : "";
+                        sqlite3_bind_text(ins, c + 1, p, -1, SQLITE_TRANSIENT);
+                    }
+                    sqlite3_bind_int64(ins, 9, sqlite3_column_int64(s, 8));
+                    sqlite3_step(ins);
+                    sqlite3_finalize(ins);
+                    hydrated_any = true;
+                } else if (ins) {
+                    sqlite3_finalize(ins);
+                }
+            }
+            sqlite3_finalize(s);
+        } else if (s) {
+            sqlite3_finalize(s);
+        }
+    }
+
+    return hydrated_any;
+}
+
+void ParseMissionCriteriaCounts(const std::string& crit_json, int64_t& out_done, int64_t& out_total) {
+    out_done = 0;
+    out_total = 0;
+    if (crit_json.empty() || crit_json == "[]") return;
+    JsonValue v;
+    JsonParseError pe = JsonParseError::None;
+    StrictJsonParser p(crit_json);
+    if (!p.Parse(v, pe) || v.type != JsonValue::Type::Array) return;
+    out_total = static_cast<int64_t>(v.arr_val.size());
+    for (const auto& it : v.arr_val) {
+        if (it.type == JsonValue::Type::Object) {
+            if (const JsonValue* vf = it.Find("verified"); vf && vf->type == JsonValue::Type::Bool && vf->bool_val) {
+                ++out_done;
+            }
+        }
+    }
+}
+
+void QueryUltraCodeLiveContext(
+    sqlite3* state_db,
+    const std::string& ace_db_utf8,
+    const std::string& cid,
+    const std::string& mission_id_hint,
+    int64_t last_edit_at,
+    UltraCodeMissionSummary& out_msn,
+    int64_t& out_active_ws,
+    int64_t& out_active_hyp,
+    bool& out_has_pass_review
+) {
+    out_msn = UltraCodeMissionSummary{};
+    out_active_ws = 0;
+    out_active_hyp = 0;
+    out_has_pass_review = false;
+
+    auto query_one_db = [&](sqlite3* qdb) {
+        if (!qdb) return;
+        if (!out_msn.found) {
+            const char* msql = !mission_id_hint.empty()
+                ? "SELECT mission_id, original_goal, acceptance_criteria_json, status, anchor_sha256 "
+                  "FROM ultracode_missions WHERE (mission_id = ?1 OR cid = ?2) AND status = 'active' ORDER BY updated_at DESC LIMIT 1"
+                : "SELECT mission_id, original_goal, acceptance_criteria_json, status, anchor_sha256 "
+                  "FROM ultracode_missions WHERE cid = ?1 AND status = 'active' ORDER BY updated_at DESC LIMIT 1";
+            sqlite3_stmt* st = nullptr;
+            if (sqlite3_prepare_v2(qdb, msql, -1, &st, nullptr) == SQLITE_OK && st) {
+                if (!mission_id_hint.empty()) {
+                    sqlite3_bind_text(st, 1, mission_id_hint.c_str(), static_cast<int>(mission_id_hint.size()), SQLITE_STATIC);
+                    sqlite3_bind_text(st, 2, cid.c_str(), static_cast<int>(cid.size()), SQLITE_STATIC);
+                } else {
+                    sqlite3_bind_text(st, 1, cid.c_str(), static_cast<int>(cid.size()), SQLITE_STATIC);
+                }
+                if (sqlite3_step(st) == SQLITE_ROW) {
+                    out_msn.found = true;
+                    if (const unsigned char* p = sqlite3_column_text(st, 0)) out_msn.mission_id = reinterpret_cast<const char*>(p);
+                    if (const unsigned char* p = sqlite3_column_text(st, 1)) out_msn.original_goal = reinterpret_cast<const char*>(p);
+                    std::string cj;
+                    if (const unsigned char* p = sqlite3_column_text(st, 2)) cj = reinterpret_cast<const char*>(p);
+                    if (const unsigned char* p = sqlite3_column_text(st, 3)) out_msn.status = reinterpret_cast<const char*>(p);
+                    if (const unsigned char* p = sqlite3_column_text(st, 4)) out_msn.anchor_sha256 = reinterpret_cast<const char*>(p);
+                    ParseMissionCriteriaCounts(cj, out_msn.criteria_done, out_msn.criteria_total);
+                }
+                sqlite3_finalize(st);
+            } else if (st) {
+                sqlite3_finalize(st);
+            }
+        }
+        {
+            sqlite3_stmt* st = nullptr;
+            if (sqlite3_prepare_v2(
+                    qdb,
+                    "SELECT COUNT(*) FROM ultracode_workstreams WHERE (cid = ?1 OR root_cid = ?1) AND status IN ('planned','running','blocked')",
+                    -1, &st, nullptr) == SQLITE_OK && st) {
+                sqlite3_bind_text(st, 1, cid.c_str(), static_cast<int>(cid.size()), SQLITE_STATIC);
+                if (sqlite3_step(st) == SQLITE_ROW) {
+                    out_active_ws = std::max<int64_t>(out_active_ws, sqlite3_column_int64(st, 0));
+                }
+                sqlite3_finalize(st);
+            } else if (st) {
+                sqlite3_finalize(st);
+            }
+        }
+        {
+            sqlite3_stmt* st = nullptr;
+            if (sqlite3_prepare_v2(
+                    qdb,
+                    "SELECT COUNT(*) FROM ultracode_hypotheses WHERE cid = ?1 AND status = 'active'",
+                    -1, &st, nullptr) == SQLITE_OK && st) {
+                sqlite3_bind_text(st, 1, cid.c_str(), static_cast<int>(cid.size()), SQLITE_STATIC);
+                if (sqlite3_step(st) == SQLITE_ROW) {
+                    out_active_hyp = std::max<int64_t>(out_active_hyp, sqlite3_column_int64(st, 0));
+                }
+                sqlite3_finalize(st);
+            } else if (st) {
+                sqlite3_finalize(st);
+            }
+        }
+        if (!out_has_pass_review) {
+            sqlite3_stmt* st = nullptr;
+            if (sqlite3_prepare_v2(
+                    qdb,
+                    "SELECT COUNT(*) FROM ultracode_reviews WHERE cid = ?1 AND verdict = 'pass' AND created_at >= ?2",
+                    -1, &st, nullptr) == SQLITE_OK && st) {
+                sqlite3_bind_text(st, 1, cid.c_str(), static_cast<int>(cid.size()), SQLITE_STATIC);
+                sqlite3_bind_int64(st, 2, last_edit_at);
+                if (sqlite3_step(st) == SQLITE_ROW && sqlite3_column_int64(st, 0) > 0) {
+                    out_has_pass_review = true;
+                }
+                sqlite3_finalize(st);
+            } else if (st) {
+                sqlite3_finalize(st);
+            }
+        }
+    };
+
+    query_one_db(state_db);
+    if ((!out_msn.found || out_active_ws == 0 || out_active_hyp == 0 || !out_has_pass_review) &&
+        !ace_db_utf8.empty() && FileExistsW(Utf8ToWide(ace_db_utf8))) {
+        sqlite3* adb = nullptr;
+        if (sqlite3_open_v2(ace_db_utf8.c_str(), &adb, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK && adb) {
+            ConfigureBusyHandler(adb);
+            query_one_db(adb);
+            sqlite3_close(adb);
+        } else if (adb) {
+            sqlite3_close(adb);
+        }
+    }
+}
+
+bool CheckActiveWorkstreamWriteLockSec12C(
+    sqlite3* state_db,
+    const std::string& ace_db_utf8,
+    const std::string& caller_cid,
+    const std::vector<std::string>& raw_targets,
+    const std::string& base_root_hint,
+    std::string& out_deny_reason
+) {
+    out_deny_reason.clear();
+    if (raw_targets.empty()) return false;
+
+    const std::string trimmed_base = StripWin32ExtendedPathPrefixUtf8(base_root_hint);
+    const bool base_is_abs = !trimmed_base.empty() && IsDriveAbsPathUtf8(trimmed_base);
+    const std::string norm_base = base_is_abs ? CanonicalizeWinPathLowerUtf8(trimmed_base) : std::string{};
+
+    struct ResolvedTarget {
+        std::string abs_lower;     // Canonical lowercase Windows path if resolvable to an absolute path
+        std::string rel_fallback;  // Collapsed POSIX relative path when no absolute base exists
+    };
+    std::vector<ResolvedTarget> resolved_targets;
+    resolved_targets.reserve(raw_targets.size());
+    for (const auto& raw_t : raw_targets) {
+        std::string trimmed_t = StripWin32ExtendedPathPrefixUtf8(raw_t);
+        if (trimmed_t.empty()) continue;
+        ResolvedTarget rt;
+        if (IsDriveAbsPathUtf8(trimmed_t)) {
+            rt.abs_lower = CanonicalizeWinPathLowerUtf8(trimmed_t);
+            if (rt.abs_lower.empty()) rt.rel_fallback = NormalizeRelPosixLower(trimmed_t);
+        } else if (base_is_abs) {
+            std::string joined = trimmed_base;
+            while (joined.size() > 3 && (joined.back() == '\\' || joined.back() == '/')) joined.pop_back();
+            if (!joined.empty() && joined.back() != '\\' && joined.back() != '/') joined.push_back('\\');
+            joined.append(trimmed_t);
+            rt.abs_lower = CanonicalizeWinPathLowerUtf8(joined);
+            if (rt.abs_lower.empty()) rt.rel_fallback = NormalizeRelPosixLower(trimmed_t);
+        } else {
+            rt.rel_fallback = NormalizeRelPosixLower(trimmed_t);
+        }
+        if (!rt.abs_lower.empty() || !rt.rel_fallback.empty()) {
+            resolved_targets.push_back(std::move(rt));
+        }
+    }
+    if (resolved_targets.empty()) return false;
+
+    auto strip_root_to_rel = [](const std::string& abs_lower, const std::string& root_lower) -> std::string {
+        if (abs_lower.empty() || root_lower.empty()) return {};
+        if (!IsPathUnderDirLower(abs_lower, root_lower)) return {};
+        size_t cut = root_lower.size();
+        if (cut < abs_lower.size() && (abs_lower[cut] == '\\' || abs_lower[cut] == '/')) ++cut;
+        if (cut >= abs_lower.size()) return {};
+        return NormalizeRelPosixLower(abs_lower.substr(cut));
+    };
+
+    auto scan_db = [&](sqlite3* qdb) -> bool {
+        if (!qdb) return false;
+        const char* sql =
+            "SELECT workstream_id, name, wave, owner_cid, repo_root, write_globs_json "
+            "FROM ultracode_workstreams "
+            "WHERE status = 'running' AND mode = 'read_write' AND owner_cid != '' AND owner_cid != ?1";
+        sqlite3_stmt* st = nullptr;
+        if (sqlite3_prepare_v2(qdb, sql, -1, &st, nullptr) != SQLITE_OK || !st) {
+            if (st) sqlite3_finalize(st);
+            return false;
+        }
+        sqlite3_bind_text(st, 1, caller_cid.c_str(), static_cast<int>(caller_cid.size()), SQLITE_STATIC);
+        bool hit = false;
+        while (!hit && sqlite3_step(st) == SQLITE_ROW) {
+            auto cstr = [&](int idx) -> std::string {
+                const unsigned char* p = sqlite3_column_text(st, idx);
+                return p ? std::string(reinterpret_cast<const char*>(p)) : std::string{};
+            };
+            std::string ws_id = cstr(0);
+            std::string ws_name = cstr(1);
+            int64_t wave = sqlite3_column_int64(st, 2);
+            std::string owner_cid = cstr(3);
+            std::string ws_root = cstr(4);
+            std::string globs_json = cstr(5);
+            if (globs_json.empty() || globs_json == "[]") continue;
+
+            const std::string stripped_ws_root = StripWin32ExtendedPathPrefixUtf8(ws_root);
+            const std::string norm_ws_root = !stripped_ws_root.empty() ? CanonicalizeWinPathLowerUtf8(stripped_ws_root) : std::string{};
+
+            JsonValue gval;
+            JsonParseError gerr = JsonParseError::None;
+            StrictJsonParser gp(globs_json);
+            if (!gp.Parse(gval, gerr) || gval.type != JsonValue::Type::Array) continue;
+
+            for (const auto& rt : resolved_targets) {
+                std::string rel;
+                if (!rt.abs_lower.empty()) {
+                    if (!stripped_ws_root.empty()) {
+                        // Strict repo_root containment: skip workstreams from other repos (zero cross-repo false-deny!)
+                        if (norm_ws_root.empty() || !IsPathUnderDirLower(rt.abs_lower, norm_ws_root)) {
+                            continue;
+                        }
+                        rel = strip_root_to_rel(rt.abs_lower, norm_ws_root);
+                    } else if (!norm_base.empty()) {
+                        if (!IsPathUnderDirLower(rt.abs_lower, norm_base)) {
+                            continue;
+                        }
+                        rel = strip_root_to_rel(rt.abs_lower, norm_base);
+                    } else {
+                        rel = NormalizeRelPosixLower(rt.abs_lower);
+                    }
+                } else {
+                    rel = rt.rel_fallback;
+                }
+                if (rel.empty()) continue;
+                for (const auto& gitem : gval.arr_val) {
+                    if (gitem.type != JsonValue::Type::String || gitem.str_val.empty()) continue;
+                    if (GlobMatchPosixCI(gitem.str_val, rel)) {
+                        std::string owner_short = TruncateUtf8Safe(owner_cid, 12);
+                        out_deny_reason =
+                            "SEC-12C: File ownership lock held by active workstream " + ws_id +
+                            " (" + ws_name + ", wave=" + std::to_string(wave) + ", owner=" + owner_short +
+                            "). Coordinate via mcp_ace_ultracode(action='replan') or wait for wave merge.";
+                        hit = true;
+                        break;
+                    }
+                }
+                if (hit) break;
+            }
+        }
+        sqlite3_finalize(st);
+        return hit;
+    };
+
+    if (scan_db(state_db)) return true;
+    if (!ace_db_utf8.empty() && FileExistsW(Utf8ToWide(ace_db_utf8))) {
+        sqlite3* adb = nullptr;
+        if (sqlite3_open_v2(ace_db_utf8.c_str(), &adb, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK && adb) {
+            ConfigureBusyHandler(adb);
+            bool hit = scan_db(adb);
+            sqlite3_close(adb);
+            if (hit) return true;
+        } else if (adb) {
+            sqlite3_close(adb);
+        }
+    }
+    return false;
+}
+
+std::string BuildUltraCodePivotDirective(const UltraCodeSessionRow& urow) {
+    std::string trig = urow.pivot_reason.empty() ? std::string("THRASH_DETECTED") : TruncateUtf8Safe(urow.pivot_reason, 48);
+    std::string msg =
+        "[ULTRACODE PIVOT | trigger=" + trig +
+        " | tier=" + urow.tier +
+        " | osc=" + std::to_string(urow.oscillation_count) +
+        " | errs=" + std::to_string(urow.consecutive_errors) + "]\n"
+        "Stop patching the current theory. 1) Refute failing hypothesis via mcp_ace_ultracode(action='hypothesis', op='refute'). "
+        "2) Record >=2 distinct competing root-cause hypotheses with falsifiable predictions. "
+        "3) Run mcp_ace_ultracode(action='context_pack') on impacted symbols before editing again.";
+    return TruncateUtf8Safe(msg, 420);
+}
+
+std::string BuildUltraCodePreInvDirective(
+    const UltraCodeSessionRow& urow,
+    const UltraCodeMissionSummary& msn,
+    int64_t active_ws,
+    int64_t active_hyp,
+    const UltraCodeConfig& ucfg
+) {
+    const size_t cap = static_cast<size_t>(std::clamp<int64_t>(ucfg.pre_inv_max_bytes, 256, 550));
+    if (urow.pivot_required != 0) {
+        return BuildUltraCodePivotDirective(urow);
+    }
+    const bool has_msn = msn.found && !msn.mission_id.empty();
+    if (urow.tier == "T0" && !has_msn) return {};
+    if (urow.tier == "T1" && !has_msn) return {};
+
+    std::string msn_lbl = has_msn
+        ? (msn.mission_id + "(" + std::to_string(msn.criteria_done) + "/" + std::to_string(msn.criteria_total) + ")")
+        : std::string("none");
+    std::string header =
+        "[AntiLimity UltraCode | tier=" + urow.tier + "(" + std::to_string(urow.tier_score) + ")" +
+        " | msn=" + msn_lbl +
+        " | ws=" + std::to_string(active_ws) +
+        " | hyp=" + std::to_string(active_hyp) + "]\n";
+
+    if (urow.tier == "T1") {
+        std::string goal_s = TruncateUtf8Safe(msn.original_goal, 110);
+        return TruncateUtf8Safe(header + "Anchor: " + goal_s, std::min<size_t>(cap, 240));
+    }
+    std::string body;
+    if (urow.tier == "T3") {
+        body = "Swarm-grade complexity (SEC-12 orthogonal: never elevates permissions). "
+               "Ground first via mcp_ace_ultracode(action='context_pack'), lock Mission Anchor, "
+               "plan disjoint workstreams via plan_workstreams, verify edge cases & record_review before closing.";
+    } else {
+        body = "Deep complexity active (SEC-12 orthogonal: never elevates permissions). "
+               "Ground via mcp_ace_ultracode(action='context_pack'), trace invariants/callers, "
+               "verify changes, and run Blind-Spot Audit (record_review) before closing.";
+    }
+    if (has_msn && !msn.original_goal.empty()) {
+        std::string goal_s = TruncateUtf8Safe(msn.original_goal, 96);
+        body += " Goal: " + goal_s;
+    }
+    return TruncateUtf8Safe(header + body, cap);
+}
+
+std::string BuildFusedAdminUltraCodeDirective(
+    const AdminSessionRow& arow,
+    const AutonomyConfig& acfg,
+    const UltraCodeSessionRow& urow,
+    const UltraCodeMissionSummary& msn,
+    int64_t active_ws,
+    int64_t active_hyp,
+    const UltraCodeConfig& ucfg
+) {
+    const bool has_msn = msn.found && !msn.mission_id.empty();
+    // T0 clean with Admin ON: keep exact baseline Admin-only header (0 B UltraCode bloat!)
+    if (urow.tier == "T0" && !has_msn && urow.pivot_required == 0) {
+        return BuildAdminPreInvDirective(arow, acfg);
+    }
+
+    const size_t cap = static_cast<size_t>(std::clamp<int64_t>(ucfg.combined_pre_inv_max_bytes, 400, 720));
+    std::string root_lbl = arow.repo_root.empty()
+        ? (acfg.authorized_roots.empty() ? std::string("UNSET") : BaseNameUtf8(acfg.authorized_roots[0]))
+        : BaseNameUtf8(arow.repo_root);
+    if (root_lbl.size() > 30) root_lbl = TruncateUtf8Safe(root_lbl, 30);
+    std::string chk_lbl = !arow.active_checkpoint_id.empty()
+        ? arow.active_checkpoint_id
+        : (!arow.last_good_checkpoint_id.empty() ? arow.last_good_checkpoint_id : std::string("none"));
+    if (chk_lbl.size() > 20) chk_lbl = TruncateUtf8Safe(chk_lbl, 20);
+    std::string vcmd = arow.detected_verify_cmd.empty() ? std::string("auto") : arow.detected_verify_cmd;
+    if (vcmd.size() > 36) vcmd = TruncateUtf8Safe(vcmd, 36);
+    std::string msn_lbl = has_msn
+        ? (msn.mission_id + "(" + std::to_string(msn.criteria_done) + "/" + std::to_string(msn.criteria_total) + ")")
+        : std::string("none");
+
+    std::string header =
+        "[AntiLimity Admin+UltraCode | tier=" + urow.tier + "(" + std::to_string(urow.tier_score) + ")" +
+        " | phase=" + arow.phase +
+        " | root=" + root_lbl +
+        " | chk=" + chk_lbl +
+        " | msn=" + msn_lbl +
+        " | ws=" + std::to_string(active_ws) +
+        " | verify=" + vcmd +
+        " | errs=" + std::to_string(arow.recovery_attempts) + "/" + std::to_string(acfg.max_auto_recovery_attempts) + "]\n";
+
+    std::string pivot_suffix;
+    if (urow.pivot_required != 0) {
+        pivot_suffix = "\n" + BuildUltraCodePivotDirective(urow);
+    } else if (arow.pivot_required != 0 && arow.phase == "RECOVER") {
+        std::string sig_s = arow.last_error_sig.empty() ? std::string("unknown") : arow.last_error_sig.substr(0, 12);
+        std::string rb_chk = !arow.last_good_checkpoint_id.empty() ? arow.last_good_checkpoint_id : chk_lbl;
+        pivot_suffix = "\n[RECOVERY PIVOT (" + std::to_string(arow.recovery_attempts) + "/" +
+                       std::to_string(acfg.max_auto_recovery_attempts) + ", sig=" + sig_s +
+                       "): Abandon failed theory or rollback chk='" + rb_chk + "'.]";
+    }
+
+    std::string body =
+        "Autonomous workspace ownership (forbid_os_elevation=true) + UltraCode " + urow.tier +
+        " active (hyp=" + std::to_string(active_hyp) +
+        "). Ground via mcp_ace_ultracode(action='context_pack'), checkpoint before multi-file edits, "
+        "log decisions, verify & record_review before closing. Escalate only on scope/push/credential/unrecoverable blockers.";
+    if (header.size() + body.size() + pivot_suffix.size() <= cap) {
+        return header + body + pivot_suffix;
+    }
+    size_t avail_body = (cap > header.size() + pivot_suffix.size()) ? (cap - header.size() - pivot_suffix.size()) : 0;
+    if (avail_body >= 32) {
+        return TruncateUtf8Safe(header + TruncateUtf8Safe(body, avail_body) + pivot_suffix, cap);
+    }
+    return TruncateUtf8Safe(header + pivot_suffix, cap);
+}
+
+bool TextHasUltraCodeCompleteOrBlocker(std::string_view full_text_lower) {
+    const std::string stripped = StripMarkdownCodeBlocksAndInlineTicks(full_text_lower);
+    if (stripped.find("[ultracode_complete]") != std::string::npos) return true;
+    if (stripped.find("[ultracode_blocked:") != std::string::npos) return true;
+    return TextHasGenuineAdminBlocker(stripped);
+}
+
+StopEvalResult EvaluateUnifiedStopHookFast(
     const std::string& stdin_buf,
     bool stdin_truncated,
     const RuntimePaths& rp,
     const FastConfig& cfg
 ) {
     StopEvalResult out{};
-    // Fast-exit (< 2 ms, 0 DB/file I/O) when not in Admin mode!
-    if (stdin_truncated || cfg.parse_error || !cfg.enabled || cfg.autonomy.mode != AutonomyMode::Admin) {
+    const bool is_admin = (cfg.autonomy.mode == AutonomyMode::Admin);
+    const bool is_uc = cfg.ultracode.enabled;
+    // Fast-exit (< 2 ms, 0 DB/file I/O) when BOTH Admin & UltraCode are OFF!
+    if (stdin_truncated || cfg.parse_error || !cfg.enabled || (!is_admin && !is_uc)) {
         return out;
     }
     if (!IsValidUtf8(stdin_buf) || stdin_buf.empty()) return out;
@@ -7470,7 +9231,7 @@ StopEvalResult EvaluateAdminStopHookFast(
 
     if (rp.state_db_utf8.empty()) return out;
     if (!FileExistsW(Utf8ToWide(rp.state_db_utf8))) {
-        InitializeFreshStateDbV11(rp.state_db_utf8);
+        InitializeFreshStateDbV12(rp.state_db_utf8);
     } else if (IsWalHeaderClearlyCorrupt(rp.state_db_utf8)) {
         QuarantineCorruptDbTriplet(rp.state_db_utf8);
     }
@@ -7490,7 +9251,7 @@ StopEvalResult EvaluateAdminStopHookFast(
         if (QueryUserVersion(db, uv, uv_rc) && uv < kTargetSchemaVersion && open_try == 0) {
             sqlite3_close(db); db = nullptr;
             bool mc = false;
-            if (MigrateStateDbToV11(rp.state_db_utf8, mc)) continue;
+            if (MigrateStateDbToV12(rp.state_db_utf8, mc)) continue;
             return out;
         }
         break;
@@ -7518,120 +9279,291 @@ StopEvalResult EvaluateAdminStopHookFast(
         }
     }
 
-    AdminSessionRow srow;
-    bool found_local = QueryAdminSessionFromDb(db, cid, srow);
-    bool hydrated = false;
-    if (!found_local) {
-        if (HydrateAdminSessionFromAceDb(rp.ace_db_utf8, cid, srow)) {
-            hydrated = true;
-        } else {
-            return out;
-        }
-    }
-    if (srow.detected_verify_cmd.empty() && !srow.repo_root.empty()) {
-        srow.detected_verify_cmd = DetectFastVerifyCmd(srow.repo_root);
-    }
+    const std::string full_lower = ToLowerAsciiAndCyrillicUtf8(assistant_text);
+    const std::string stripped_lower = StripMarkdownCodeBlocksAndInlineTicks(full_lower);
 
-    // Gate 3: BLOCKED or clean COMPLETE -> emit {} immediately!
-    if (srow.phase == "BLOCKED") return out;
-    if (srow.phase == "COMPLETE" && srow.needs_verify == 0 && srow.last_verify_rc == 0) return out;
-
-    // Gate 4: Nudge cap & continuation same-step guard
-    const int64_t max_nudges = cfg.autonomy.max_auto_nudges_per_turn;
-    if (max_nudges <= 0 || srow.auto_nudge_count >= max_nudges) return out;
-    if (continuation_active && srow.auto_nudge_count >= 1 &&
-        current_step >= 0 && srow.last_nudge_turn_step == current_step) {
-        return out;
-    }
-
-    // Genuine Blocker Exemption
-    std::string full_lower = ToLowerAsciiAndCyrillicUtf8(assistant_text);
-    if (!full_lower.empty() && TextHasGenuineAdminBlocker(full_lower)) {
-        bool committed_blocked = false;
-        if (BeginImmediateWithRetry(db, 12)) {
-            srow.phase = "BLOCKED";
-            srow.updated_at = GetUnixTimeSec();
-            if (UpsertAdminSessionTx(db, srow) && sqlite3_exec(db, "COMMIT;", nullptr, nullptr, nullptr) == SQLITE_OK) {
-                committed_blocked = true;
-            } else {
-                sqlite3_exec(db, "ROLLBACK;", nullptr, nullptr, nullptr);
+    // P1-4: Read max(auto_nudge_count) and max(blind_spot_audit_count) across BOTH state.db and ace_state.db!
+    int64_t max_adm_nudges = 0;
+    int64_t max_uc_audits = 0;
+    auto scan_stop_counts = [&](sqlite3* qdb) {
+        if (!qdb) return;
+        if (is_admin) {
+            sqlite3_stmt* st = nullptr;
+            if (sqlite3_prepare_v2(qdb, "SELECT auto_nudge_count FROM admin_sessions WHERE cid=?1", -1, &st, nullptr) == SQLITE_OK && st) {
+                sqlite3_bind_text(st, 1, cid.c_str(), static_cast<int>(cid.size()), SQLITE_STATIC);
+                if (sqlite3_step(st) == SQLITE_ROW) {
+                    max_adm_nudges = std::max<int64_t>(max_adm_nudges, sqlite3_column_int64(st, 0));
+                }
+                sqlite3_finalize(st);
+            } else if (st) {
+                sqlite3_finalize(st);
             }
         }
-        if (committed_blocked) {
-            MirrorAdminSessionToAceDb(rp.ace_db_utf8, rp.state_db_utf8, srow);
+        if (is_uc) {
+            sqlite3_stmt* st = nullptr;
+            if (sqlite3_prepare_v2(qdb, "SELECT blind_spot_audit_count FROM ultracode_sessions WHERE cid=?1", -1, &st, nullptr) == SQLITE_OK && st) {
+                sqlite3_bind_text(st, 1, cid.c_str(), static_cast<int>(cid.size()), SQLITE_STATIC);
+                if (sqlite3_step(st) == SQLITE_ROW) {
+                    max_uc_audits = std::max<int64_t>(max_uc_audits, sqlite3_column_int64(st, 0));
+                }
+                sqlite3_finalize(st);
+            } else if (st) {
+                sqlite3_finalize(st);
+            }
         }
+    };
+    scan_stop_counts(db);
+    if (!rp.ace_db_utf8.empty() && FileExistsW(Utf8ToWide(rp.ace_db_utf8)) &&
+        CanonicalizeWinPathLowerUtf8(rp.ace_db_utf8) != CanonicalizeWinPathLowerUtf8(rp.state_db_utf8)) {
+        sqlite3* adb = nullptr;
+        if (sqlite3_open_v2(rp.ace_db_utf8.c_str(), &adb, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK && adb) {
+            ConfigureBusyHandler(adb);
+            scan_stop_counts(adb);
+            sqlite3_close(adb);
+        } else if (adb) {
+            sqlite3_close(adb);
+        }
+    }
+    // P1-4: Enforce combined Admin + UltraCode continuation cap <= 2 BEFORE Priority 1 Admin fires!
+    if (is_admin && is_uc && (max_adm_nudges + max_uc_audits) >= 2) {
         return out;
     }
 
-    // Strip fenced code blocks and inline backticks BEFORE slicing tail 600 bytes for Trigger 1!
-    std::string stripped_lower = StripMarkdownCodeBlocksAndInlineTicks(full_lower);
-    std::string_view tail_sv = stripped_lower;
-    if (tail_sv.size() > 600) {
-        size_t off = tail_sv.size() - 600;
-        while (off < tail_sv.size() && (static_cast<unsigned char>(tail_sv[off]) & 0xC0u) == 0x80u) ++off;
-        tail_sv = tail_sv.substr(off);
-    }
-
-    std::string vcmd = srow.detected_verify_cmd.empty() ? std::string("project test/build command") : srow.detected_verify_cmd;
-    std::string lg_chk = !srow.last_good_checkpoint_id.empty()
-        ? srow.last_good_checkpoint_id
-        : (!srow.active_checkpoint_id.empty() ? srow.active_checkpoint_id : std::string("none"));
-
-    std::string continue_reason;
-    const bool active_phase = (srow.phase == "PLAN" || srow.phase == "EXECUTE" ||
-                               srow.phase == "VERIFY" || srow.phase == "RECOVER");
-    if (!tail_sv.empty() && TailMatchesRoutineApprovalPause(tail_sv) &&
-        (active_phase || srow.needs_verify != 0 || srow.last_verify_rc != 0)) {
-        continue_reason =
-            "[AntiLimity Admin Auto-Continue]: Routine confirmation is not needed inside the locked workspace. "
-            "Continue autonomously, execute the next step, verify with `" + vcmd + "`, and complete cleanly.";
-    } else if (cfg.autonomy.auto_verify_toolchain &&
-               srow.edited_files_count > 0 &&
-               (srow.needs_verify != 0 || srow.last_verify_rc != 0) &&
-               srow.recovery_attempts < cfg.autonomy.max_auto_recovery_attempts) {
-        continue_reason =
-            "[AntiLimity Admin Verify Gate]: Edits were made inside the workspace without a passing verification run "
-            "(needs_verify=" + std::to_string(srow.needs_verify ? 1 : 0) +
-            ", last_verify_rc=" + std::to_string(srow.last_verify_rc) +
-            ", attempts=" + std::to_string(srow.recovery_attempts) + "/" +
-            std::to_string(cfg.autonomy.max_auto_recovery_attempts) +
-            "). Run `" + vcmd + "`, fix any failures (or rollback to `" + lg_chk +
-            "` and pivot after 2 failed tries), then conclude.";
-    }
-
-    if (continue_reason.empty()) {
-        if (hydrated && BeginImmediateWithRetry(db, 12)) {
-            UpsertAdminSessionTx(db, srow);
-            sqlite3_exec(db, "COMMIT;", nullptr, nullptr, nullptr);
+    // Prepare UltraCode audit eligibility (zero DB work when !is_uc!)
+    UltraCodeSessionRow urow;
+    bool uc_audit_needed = false;
+    UltraCodeMissionSummary uc_msn;
+    int64_t uc_unchecked_criteria = 0;
+    if (is_uc && cfg.ultracode.blind_spot_audit_enabled) {
+        bool uc_found = QueryUltraCodeSessionFromDb(db, cid, urow);
+        if (!uc_found && !rp.ace_db_utf8.empty()) {
+            if (BeginImmediateWithRetry(db, 12)) {
+                HydrateUltraCodeFromAceDbTx(db, rp.ace_db_utf8, cid, urow);
+                sqlite3_exec(db, "COMMIT;", nullptr, nullptr, nullptr);
+            }
+            uc_found = urow.found;
         }
+        if (uc_found && (urow.tier == "T2" || urow.tier == "T3")) {
+            urow.blind_spot_audit_count = std::max<int64_t>(urow.blind_spot_audit_count, max_uc_audits);
+            int64_t active_ws = 0, active_hyp = 0;
+            bool has_pass_rev = false;
+            QueryUltraCodeLiveContext(db, rp.ace_db_utf8, cid, urow.mission_id, urow.last_edit_at, uc_msn, active_ws, active_hyp, has_pass_rev);
+            uc_unchecked_criteria = uc_msn.found ? std::max<int64_t>(0, uc_msn.criteria_total - uc_msn.criteria_done) : 0;
+            const bool substantial =
+                (urow.edited_files_count >= 2 || urow.distinct_modules_count >= 2 ||
+                 urow.oscillation_count >= 1 || uc_unchecked_criteria > 0);
+            const bool has_complete_or_blocker = !full_lower.empty() && TextHasUltraCodeCompleteOrBlocker(full_lower);
+            const int64_t max_audits = cfg.ultracode.max_blind_spot_audits_per_turn;
+            if (!has_complete_or_blocker && substantial && !has_pass_rev &&
+                max_audits > 0 && urow.blind_spot_audit_count < max_audits &&
+                !(continuation_active && urow.blind_spot_audit_count >= 1 &&
+                  current_step >= 0 && urow.last_audit_turn_step == current_step)) {
+                uc_audit_needed = true;
+            }
+        }
+    }
+
+    // Priority 1: Admin Mode evaluation (fuses UltraCode Blind-Spot Audit into SAME continue reason if both fire!)
+    int64_t admin_nudge_count_seen = max_adm_nudges;
+    if (is_admin) {
+        AdminSessionRow srow;
+        bool found_local = QueryAdminSessionFromDb(db, cid, srow);
+        bool hydrated = false;
+        if (!found_local) {
+            if (HydrateAdminSessionFromAceDb(rp.ace_db_utf8, cid, srow)) {
+                hydrated = true;
+                found_local = true;
+            }
+        }
+        if (found_local) {
+            srow.auto_nudge_count = std::max<int64_t>(srow.auto_nudge_count, max_adm_nudges);
+            admin_nudge_count_seen = srow.auto_nudge_count;
+            if (srow.detected_verify_cmd.empty() && !srow.repo_root.empty()) {
+                srow.detected_verify_cmd = DetectFastVerifyCmd(srow.repo_root);
+            }
+
+            if (srow.phase == "BLOCKED") return out;
+
+            // Genuine Blocker Exemption (blocks both Admin & UltraCode; strips code spans for UC blocker marker)
+            const bool has_genuine_blocker =
+                (!stripped_lower.empty() &&
+                 (TextHasGenuineAdminBlocker(stripped_lower) ||
+                  (is_uc && stripped_lower.find("[ultracode_blocked:") != std::string::npos)));
+            if (has_genuine_blocker) {
+                bool committed_blocked = false;
+                if (BeginImmediateWithRetry(db, 12)) {
+                    srow.phase = "BLOCKED";
+                    srow.updated_at = GetUnixTimeSec();
+                    if (UpsertAdminSessionTx(db, srow) && sqlite3_exec(db, "COMMIT;", nullptr, nullptr, nullptr) == SQLITE_OK) {
+                        committed_blocked = true;
+                    } else {
+                        sqlite3_exec(db, "ROLLBACK;", nullptr, nullptr, nullptr);
+                    }
+                }
+                if (committed_blocked) {
+                    MirrorAdminSessionToAceDb(rp.ace_db_utf8, rp.state_db_utf8, srow);
+                }
+                return out;
+            }
+
+            const bool admin_clean_complete = (srow.phase == "COMPLETE" && srow.needs_verify == 0 && srow.last_verify_rc == 0);
+            const int64_t max_nudges = is_uc
+                ? std::min<int64_t>(2, cfg.autonomy.max_auto_nudges_per_turn)
+                : cfg.autonomy.max_auto_nudges_per_turn;
+            const bool combined_ok = !is_uc || ((admin_nudge_count_seen + max_uc_audits) < 2);
+            const bool admin_can_nudge =
+                !admin_clean_complete &&
+                combined_ok &&
+                max_nudges > 0 &&
+                srow.auto_nudge_count < max_nudges &&
+                !(continuation_active && srow.auto_nudge_count >= 1 &&
+                  current_step >= 0 && srow.last_nudge_turn_step == current_step);
+
+            if (admin_can_nudge) {
+                std::string_view tail_sv = stripped_lower;
+                if (tail_sv.size() > 600) {
+                    size_t off = tail_sv.size() - 600;
+                    while (off < tail_sv.size() && (static_cast<unsigned char>(tail_sv[off]) & 0xC0u) == 0x80u) ++off;
+                    tail_sv = tail_sv.substr(off);
+                }
+
+                std::string vcmd = srow.detected_verify_cmd.empty() ? std::string("project test/build command") : srow.detected_verify_cmd;
+                std::string lg_chk = !srow.last_good_checkpoint_id.empty()
+                    ? srow.last_good_checkpoint_id
+                    : (!srow.active_checkpoint_id.empty() ? srow.active_checkpoint_id : std::string("none"));
+
+                std::string continue_reason;
+                const bool active_phase = (srow.phase == "PLAN" || srow.phase == "EXECUTE" ||
+                                           srow.phase == "VERIFY" || srow.phase == "RECOVER");
+                if (!tail_sv.empty() && TailMatchesRoutineApprovalPause(tail_sv) &&
+                    (active_phase || srow.needs_verify != 0 || srow.last_verify_rc != 0)) {
+                    continue_reason =
+                        "[AntiLimity Admin Auto-Continue]: Routine confirmation is not needed inside the locked workspace. "
+                        "Continue autonomously, execute the next step, verify with `" + vcmd + "`, and complete cleanly.";
+                } else if (cfg.autonomy.auto_verify_toolchain &&
+                           srow.edited_files_count > 0 &&
+                           (srow.needs_verify != 0 || srow.last_verify_rc != 0) &&
+                           srow.recovery_attempts < cfg.autonomy.max_auto_recovery_attempts) {
+                    continue_reason =
+                        "[AntiLimity Admin Verify Gate]: Edits were made inside the workspace without a passing verification run "
+                        "(needs_verify=" + std::to_string(srow.needs_verify ? 1 : 0) +
+                        ", last_verify_rc=" + std::to_string(srow.last_verify_rc) +
+                        ", attempts=" + std::to_string(srow.recovery_attempts) + "/" +
+                        std::to_string(cfg.autonomy.max_auto_recovery_attempts) +
+                        "). Run `" + vcmd + "`, fix any failures (or rollback to `" + lg_chk +
+                        "` and pivot after 2 failed tries), then conclude.";
+                }
+
+                if (!continue_reason.empty()) {
+                    // Fuse UltraCode Blind-Spot Audit checklist into the SAME continue turn (0 extra turn!)
+                    bool fused_uc = false;
+                    if (uc_audit_needed) {
+                        continue_reason +=
+                            " Also complete UltraCode Blind-Spot Audit (" + urow.tier +
+                            ", edited=" + std::to_string(urow.edited_files_count) +
+                            ", unchecked_criteria=" + std::to_string(uc_unchecked_criteria) +
+                            ") via mcp_ace_ultracode(action='review') before closing.";
+                        fused_uc = true;
+                    }
+
+                    if (!BeginImmediateWithRetry(db, 12)) return out;
+                    AdminSessionRow latest;
+                    int64_t eff_adm_cnt = admin_nudge_count_seen;
+                    if (QueryAdminSessionFromDb(db, cid, latest)) {
+                        eff_adm_cnt = std::max<int64_t>(eff_adm_cnt, latest.auto_nudge_count);
+                        if (latest.phase == "BLOCKED" ||
+                            (latest.phase == "COMPLETE" && latest.needs_verify == 0 && latest.last_verify_rc == 0) ||
+                            eff_adm_cnt >= max_nudges ||
+                            (continuation_active && eff_adm_cnt >= 1 &&
+                             current_step >= 0 && latest.last_nudge_turn_step == current_step)) {
+                            sqlite3_exec(db, "ROLLBACK;", nullptr, nullptr, nullptr);
+                            return out;
+                        }
+                        srow = latest;
+                    }
+                    int64_t eff_uc_cnt = max_uc_audits;
+                    if (is_uc) {
+                        UltraCodeSessionRow ulatest;
+                        if (QueryUltraCodeSessionFromDb(db, cid, ulatest)) {
+                            eff_uc_cnt = std::max<int64_t>(eff_uc_cnt, ulatest.blind_spot_audit_count);
+                            if (fused_uc) urow = ulatest;
+                        }
+                        if ((eff_adm_cnt + eff_uc_cnt) >= 2) {
+                            sqlite3_exec(db, "ROLLBACK;", nullptr, nullptr, nullptr);
+                            return out;
+                        }
+                    }
+                    const int64_t now_sec = GetUnixTimeSec();
+                    srow.auto_nudge_count = eff_adm_cnt + 1;
+                    srow.last_nudge_turn_step = current_step;
+                    srow.updated_at = now_sec;
+                    bool ok_up = UpsertAdminSessionTx(db, srow);
+                    if (ok_up && fused_uc) {
+                        urow.blind_spot_audit_count = eff_uc_cnt + 1;
+                        urow.last_audit_turn_step = current_step;
+                        urow.updated_at = now_sec;
+                        UpsertUltraCodeSessionTx(db, urow);
+                    }
+                    if (!ok_up || sqlite3_exec(db, "COMMIT;", nullptr, nullptr, nullptr) != SQLITE_OK) {
+                        sqlite3_exec(db, "ROLLBACK;", nullptr, nullptr, nullptr);
+                        return out;
+                    }
+                    MirrorAdminSessionToAceDb(rp.ace_db_utf8, rp.state_db_utf8, srow);
+                    if (fused_uc) {
+                        MirrorUltraCodeSessionToAceDb(rp.ace_db_utf8, rp.state_db_utf8, urow);
+                    }
+                    out.should_continue = true;
+                    out.reason = std::move(continue_reason);
+                    return out;
+                }
+            }
+
+            if (hydrated && !uc_audit_needed && BeginImmediateWithRetry(db, 12)) {
+                UpsertAdminSessionTx(db, srow);
+                sqlite3_exec(db, "COMMIT;", nullptr, nullptr, nullptr);
+            }
+        }
+    }
+
+    // Priority 2: Standalone (or post-verify) UltraCode Blind-Spot Audit (T2/T3 ONLY!)
+    if (!uc_audit_needed) return out;
+    // Guardrail 7: Unified combined cap with Admin Mode (combined total NEVER exceeds 2!)
+    const int64_t combined_cap = std::min<int64_t>(2, std::max<int64_t>(1, cfg.autonomy.max_auto_nudges_per_turn));
+    if (is_admin && (admin_nudge_count_seen + std::max<int64_t>(max_uc_audits, urow.blind_spot_audit_count)) >= combined_cap) {
         return out;
     }
 
-    // Atomic CAS increment of auto_nudge_count in BEGIN IMMEDIATE!
     if (!BeginImmediateWithRetry(db, 12)) return out;
-    AdminSessionRow latest;
-    if (QueryAdminSessionFromDb(db, cid, latest)) {
-        if (latest.phase == "BLOCKED" ||
-            (latest.phase == "COMPLETE" && latest.needs_verify == 0 && latest.last_verify_rc == 0) ||
-            latest.auto_nudge_count >= max_nudges ||
-            (continuation_active && latest.auto_nudge_count >= 1 &&
-             current_step >= 0 && latest.last_nudge_turn_step == current_step)) {
+    UltraCodeSessionRow ulatest;
+    int64_t eff_aud_cnt = std::max<int64_t>(max_uc_audits, urow.blind_spot_audit_count);
+    if (QueryUltraCodeSessionFromDb(db, cid, ulatest)) {
+        eff_aud_cnt = std::max<int64_t>(eff_aud_cnt, ulatest.blind_spot_audit_count);
+        const int64_t max_audits = cfg.ultracode.max_blind_spot_audits_per_turn;
+        if (eff_aud_cnt >= max_audits ||
+            (continuation_active && eff_aud_cnt >= 1 &&
+             current_step >= 0 && ulatest.last_audit_turn_step == current_step) ||
+            (is_admin && (admin_nudge_count_seen + eff_aud_cnt >= combined_cap))) {
             sqlite3_exec(db, "ROLLBACK;", nullptr, nullptr, nullptr);
             return out;
         }
-        srow = latest;
+        urow = ulatest;
     }
-    srow.auto_nudge_count += 1;
-    srow.last_nudge_turn_step = current_step;
-    srow.updated_at = GetUnixTimeSec();
-    bool ok_up = UpsertAdminSessionTx(db, srow);
-    if (!ok_up || sqlite3_exec(db, "COMMIT;", nullptr, nullptr, nullptr) != SQLITE_OK) {
+    urow.blind_spot_audit_count = eff_aud_cnt + 1;
+    urow.last_audit_turn_step = current_step;
+    urow.updated_at = GetUnixTimeSec();
+    if (!UpsertUltraCodeSessionTx(db, urow) || sqlite3_exec(db, "COMMIT;", nullptr, nullptr, nullptr) != SQLITE_OK) {
         sqlite3_exec(db, "ROLLBACK;", nullptr, nullptr, nullptr);
         return out;
     }
-    MirrorAdminSessionToAceDb(rp.ace_db_utf8, rp.state_db_utf8, srow);
+    MirrorUltraCodeSessionToAceDb(rp.ace_db_utf8, rp.state_db_utf8, urow);
     out.should_continue = true;
-    out.reason = std::move(continue_reason);
+    out.reason =
+        "[AntiLimity UltraCode Blind-Spot Audit (" + urow.tier +
+        ", edited=" + std::to_string(urow.edited_files_count) +
+        ", modules=" + std::to_string(urow.distinct_modules_count) +
+        ", unchecked_criteria=" + std::to_string(uc_unchecked_criteria) +
+        ")]: Before concluding, check impacted callers, edge cases, and Mission Anchor criteria, "
+        "then record a passing review via mcp_ace_ultracode(action='review', verdict='pass') (or emit [ULTRACODE_COMPLETE] if already audited).";
     return out;
 }
 
@@ -7806,11 +9738,13 @@ PreToolFastResult EvaluatePreToolAceFastPass(
         tool_name == "mcp_ace_read" || tool_name == "mcp_ace_grep" ||
         tool_name == "mcp_ace_graph" || tool_name == "mcp_ace_media"
     );
-    const bool is_vm = (tool_name == "mcp_ace_vm" || tool_name == "vm");
-    const bool is_exec = (tool_name == "mcp_ace_exec" || tool_name == "exec");
+    bool is_vm = (tool_name == "mcp_ace_vm" || tool_name == "vm");
+    bool is_exec = (tool_name == "mcp_ace_exec" || tool_name == "exec");
     const bool is_read_file = (tool_name == "read_file");
     bool is_admin_tool = (tool_name == "mcp_ace_admin" || tool_name == "admin");
     bool is_admin_ui_action = (tool_name == "admin_ui_action" || tool_name == "mcp_ace_admin_ui_action");
+    bool is_uc_tool = (tool_name == "mcp_ace_ultracode" || tool_name == "ultracode");
+    bool is_uc_ui_action = (tool_name == "ultracode_ui_action" || tool_name == "mcp_ace_ultracode_ui_action");
     const JsonValue* sec11e_args = args_v;
     if (tool_name == "call_mcp_tool") {
         std::string srv, sub_t;
@@ -7820,21 +9754,120 @@ PreToolFastResult EvaluatePreToolAceFastPass(
         else if (const JsonValue* tv2 = args_v->Find("tool_name"); tv2 && tv2->type == JsonValue::Type::String) sub_t = tv2->str_val;
         srv = ToLowerAsciiAndCyrillicUtf8(TrimAsciiWhitespace(srv));
         sub_t = ToLowerAsciiAndCyrillicUtf8(TrimAsciiWhitespace(sub_t));
-        if (srv == "ace" && (sub_t == "admin" || sub_t == "admin_ui_action")) {
+        if (srv == "ace" && (sub_t == "admin" || sub_t == "admin_ui_action" ||
+                             sub_t == "ultracode" || sub_t == "ultracode_ui_action" ||
+                             sub_t == "exec" || sub_t == "mcp_ace_exec" ||
+                             sub_t == "vm" || sub_t == "mcp_ace_vm")) {
+            const JsonValue* sub_args = &empty_args;
+            if (const JsonValue* av = args_v->Find("Arguments"); av && av->type == JsonValue::Type::Object) sub_args = av;
+            else if (const JsonValue* av2 = args_v->Find("arguments"); av2 && av2->type == JsonValue::Type::Object) sub_args = av2;
             is_admin_tool = (sub_t == "admin");
             is_admin_ui_action = (sub_t == "admin_ui_action");
-            if (const JsonValue* av = args_v->Find("Arguments"); av && av->type == JsonValue::Type::Object) sec11e_args = av;
-            else if (const JsonValue* av2 = args_v->Find("arguments"); av2 && av2->type == JsonValue::Type::Object) sec11e_args = av2;
+            is_uc_tool = (sub_t == "ultracode");
+            is_uc_ui_action = (sub_t == "ultracode_ui_action");
+            if (sub_t == "exec" || sub_t == "mcp_ace_exec") {
+                is_exec = true;
+                args_v = sub_args;
+            } else if (sub_t == "vm" || sub_t == "mcp_ace_vm") {
+                is_vm = true;
+                args_v = sub_args;
+            }
+            sec11e_args = sub_args;
         }
     }
 
-    // SEC-11E: App-only UI actions MUST NEVER be invoked by model via PreToolUse (in ALL 5 modes)!
-    if (is_admin_ui_action) {
+    // SEC-11E & SEC-12B: App-only UI actions MUST NEVER be invoked by model via PreToolUse (in ALL 5 modes & both UC states)!
+    if (is_admin_ui_action || is_uc_ui_action) {
         return PreToolFastResult{
             PreToolFastResult::Kind::Deny,
-            "SEC-11E: App-only UI action cannot be invoked by model.",
+            "SEC-11E/SEC-12B: App-only UI action cannot be invoked by model.",
             {}
         };
+    }
+
+    // SEC-12B: UltraCode anti-self-toggle & cross-axis Local Permissions protection (ALWAYS active!)
+    if (is_uc_tool) {
+        auto trim_ascii_lower = [](std::string_view sv) -> std::string {
+            std::string out = TrimAsciiWhitespace(sv);
+            for (char& ch : out) {
+                if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+            }
+            return out;
+        };
+        auto is_forbidden_perm_key = [](std::string_view kl) -> bool {
+            static const char* kForbiddenKeys[] = {
+                "mode",
+                "autonomy",
+                "autonomy_mode",
+                "authorized_roots",
+                "add_roots",
+                "remove_roots",
+                "protected_paths",
+                "add_protected",
+                "remove_protected",
+                "forbid_os_elevation",
+                "allow_local_git",
+                "require_consent_for_external_push",
+                "auto_checkpoint_enabled",
+                "max_auto_recovery_attempts",
+                "auto_verify_toolchain",
+                "max_auto_nudges_per_turn",
+                "checkpoint_retention_max",
+                "checkpoint_max_bytes_mb"
+            };
+            for (const char* fk : kForbiddenKeys) {
+                if (kl == fk) return true;
+            }
+            return false;
+        };
+        auto obj_has_forbidden_perm_keys = [&](const auto& self, const JsonValue& obj, bool recurse_nested, int depth) -> bool {
+            if (depth > 4) return false;
+            for (const auto& kv : obj.obj_val) {
+                if (kv.second.type == JsonValue::Type::Null) continue;
+                const std::string kl = trim_ascii_lower(kv.first);
+                if (kl == "never_elevate_permissions") {
+                    if (kv.second.type != JsonValue::Type::Bool || !kv.second.bool_val) return true;
+                    continue;
+                }
+                if (is_forbidden_perm_key(kl)) return true;
+                if (recurse_nested && kv.second.type == JsonValue::Type::Object) {
+                    if (self(self, kv.second, true, depth + 1)) return true;
+                }
+            }
+            return false;
+        };
+        if (obj_has_forbidden_perm_keys(obj_has_forbidden_perm_keys, *sec11e_args, false, 0)) {
+            return PreToolFastResult{
+                PreToolFastResult::Kind::Deny,
+                "SEC-12B: UltraCode cannot mutate Local Permissions or workspace scope.",
+                {}
+            };
+        }
+        for (const auto& kv : sec11e_args->obj_val) {
+            if (kv.second.type != JsonValue::Type::Object) continue;
+            const std::string kl = trim_ascii_lower(kv.first);
+            if ((kl == "policy" || kl == "policy_updates") &&
+                obj_has_forbidden_perm_keys(obj_has_forbidden_perm_keys, kv.second, true, 1)) {
+                return PreToolFastResult{
+                    PreToolFastResult::Kind::Deny,
+                    "SEC-12B: UltraCode cannot mutate Local Permissions or workspace scope.",
+                    {}
+                };
+            }
+        }
+        std::string act;
+        if (const JsonValue* av = sec11e_args->Find("action"); av && av->type == JsonValue::Type::String) {
+            act = ToLowerAsciiAndCyrillicUtf8(TrimAsciiWhitespace(av->str_val));
+        }
+        if (act == "set_enabled" || act == "enable" || act == "disable" || act == "on" || act == "off" ||
+            act == "set_policy" || act == "set_config") {
+            return PreToolFastResult{
+                PreToolFastResult::Kind::ForceAsk,
+                "SEC-12B: Model-initiated UltraCode toggle/policy change requires explicit user confirmation. Use the Control Panel UI or ultracode.bat.",
+                {}
+            };
+        }
+        return PreToolFastResult{PreToolFastResult::Kind::Allow, {}, {}};
     }
 
     // SEC-11E: Anti-Self-Elevation Gate (ALWAYS active in all 5 modes so model cannot silently self-elevate!)
@@ -7880,7 +9913,7 @@ PreToolFastResult EvaluatePreToolAceFastPass(
         return mk_del("DELEGATE_PY:db_missing");
     }
     if (!FileExistsW(Utf8ToWide(state_db_utf8))) {
-        if (!InitializeFreshStateDbV11(state_db_utf8) && !FileExistsW(Utf8ToWide(state_db_utf8))) {
+        if (!InitializeFreshStateDbV12(state_db_utf8) && !FileExistsW(Utf8ToWide(state_db_utf8))) {
             return mk_del("DELEGATE_PY:db_init_fail");
         }
     }
@@ -7924,7 +9957,7 @@ PreToolFastResult EvaluatePreToolAceFastPass(
                 if (uv < kTargetSchemaVersion && open_try == 0) {
                     sqlite3_close(db); db = nullptr;
                     bool mig_corrupt = false;
-                    if (MigrateStateDbToV11(state_db_utf8, mig_corrupt)) continue;
+                    if (MigrateStateDbToV12(state_db_utf8, mig_corrupt)) continue;
                     if (mig_corrupt) QuarantineCorruptDbTriplet(state_db_utf8);
                     return mk_del("DELEGATE_PY:db_migrate_fail");
                 }
@@ -7979,7 +10012,7 @@ PreToolFastResult EvaluatePreToolAceFastPass(
             }
             if (prc == SQLITE_ERROR && open_try == 0) {
                 bool mig_corrupt = false;
-                if (MigrateStateDbToV11(state_db_utf8, mig_corrupt)) continue;
+                if (MigrateStateDbToV12(state_db_utf8, mig_corrupt)) continue;
             }
             return mk_del("DELEGATE_PY:db_select_fail");
         }
@@ -8224,6 +10257,116 @@ PreToolFastResult EvaluatePreToolAceFastPass(
         }
     }
 
+    // SEC-12C: Active UltraCode Workstream File-Ownership Collision Guard (0 SQLite queries when OFF!)
+    if (cfg.ultracode.enabled && cfg.ultracode.workstream_lock_enforcement &&
+        (is_edit_file || is_write_file || is_exec || is_vm)) {
+        std::vector<std::string> uc_targets;
+        std::string ws_first;
+        for (const char* wk : {"workspacePaths", "workspace_paths"}) {
+            if (const JsonValue* wsp = root.Find(wk); wsp && wsp->type == JsonValue::Type::Array) {
+                for (const auto& item : wsp->arr_val) {
+                    if (item.type == JsonValue::Type::String && !TrimAsciiWhitespace(item.str_val).empty()) {
+                        ws_first = StripWin32ExtendedPathPrefixUtf8(item.str_val);
+                        break;
+                    }
+                }
+                if (!ws_first.empty()) break;
+            }
+        }
+        std::string uc_base_root = ws_first;
+        auto join_rel_with_base = [](const std::string& raw_p, const std::string& base_p) -> std::string {
+            std::string t = StripWin32ExtendedPathPrefixUtf8(raw_p);
+            if (t.empty()) return {};
+            if (IsDriveAbsPathUtf8(t) || base_p.empty()) return t;
+            std::string b = StripWin32ExtendedPathPrefixUtf8(base_p);
+            if (b.empty()) return t;
+            while (b.size() > 3 && (b.back() == '\\' || b.back() == '/')) b.pop_back();
+            if (!b.empty() && b.back() != '\\' && b.back() != '/') b.push_back('\\');
+            return b + t;
+        };
+        auto extract_ed_p = [](const JsonValue& ed) -> std::string {
+            for (const char* k : {"file", "path", "target", "rel_path"}) {
+                if (const JsonValue* v = ed.Find(k); v && v->type == JsonValue::Type::String && !TrimAsciiWhitespace(v->str_val).empty()) {
+                    return std::string(TrimAsciiWhitespace(v->str_val));
+                }
+            }
+            return {};
+        };
+        if (is_edit_file || is_write_file) {
+            std::string tp_s;
+            if (const JsonValue* pv = args_v->Find("Path"); pv && pv->type == JsonValue::Type::String) tp_s = pv->str_val;
+            else if (const JsonValue* pv2 = args_v->Find("path"); pv2 && pv2->type == JsonValue::Type::String) tp_s = pv2->str_val;
+            else if (const JsonValue* pv3 = args_v->Find("TargetFile"); pv3 && pv3->type == JsonValue::Type::String) tp_s = pv3->str_val;
+            std::string j = join_rel_with_base(tp_s, uc_base_root);
+            if (!j.empty()) uc_targets.push_back(std::move(j));
+        } else if (is_exec) {
+            std::string ex_act, ex_base;
+            if (const JsonValue* av = args_v->Find("action"); av && av->type == JsonValue::Type::String) {
+                ex_act = ToLowerAsciiAndCyrillicUtf8(TrimAsciiWhitespace(av->str_val));
+            }
+            if (const JsonValue* cw = args_v->Find("cwd"); cw && cw->type == JsonValue::Type::String && !TrimAsciiWhitespace(cw->str_val).empty()) ex_base = std::string(TrimAsciiWhitespace(cw->str_val));
+            else if (const JsonValue* rv = args_v->Find("root"); rv && rv->type == JsonValue::Type::String && !TrimAsciiWhitespace(rv->str_val).empty()) ex_base = std::string(TrimAsciiWhitespace(rv->str_val));
+            else if (const JsonValue* rrv = args_v->Find("repo_root"); rrv && rrv->type == JsonValue::Type::String && !TrimAsciiWhitespace(rrv->str_val).empty()) ex_base = std::string(TrimAsciiWhitespace(rrv->str_val));
+            if (!ex_base.empty()) {
+                uc_base_root = join_rel_with_base(ex_base, ws_first);
+            }
+            const JsonValue* edv = args_v->Find("edits");
+            if (ex_act == "patch_verify" || (edv && edv->type == JsonValue::Type::Array && !edv->arr_val.empty())) {
+                if (edv && edv->type == JsonValue::Type::Array) {
+                    for (const auto& ed : edv->arr_val) {
+                        if (ed.type != JsonValue::Type::Object) continue;
+                        std::string ep = extract_ed_p(ed);
+                        std::string j = join_rel_with_base(ep, uc_base_root);
+                        if (!j.empty()) uc_targets.push_back(std::move(j));
+                    }
+                }
+            }
+        } else if (is_vm) {
+            std::string vm_mode, vm_act, vm_base, vm_path;
+            if (const JsonValue* mv = args_v->Find("mode"); mv && mv->type == JsonValue::Type::String) {
+                vm_mode = ToLowerAsciiAndCyrillicUtf8(TrimAsciiWhitespace(mv->str_val));
+            }
+            if (const JsonValue* av = args_v->Find("action"); av && av->type == JsonValue::Type::String) {
+                vm_act = ToLowerAsciiAndCyrillicUtf8(TrimAsciiWhitespace(av->str_val));
+            }
+            if (const JsonValue* pv = args_v->Find("path"); pv && pv->type == JsonValue::Type::String) {
+                vm_path = std::string(TrimAsciiWhitespace(pv->str_val));
+            }
+            if (const JsonValue* cw = args_v->Find("cwd"); cw && cw->type == JsonValue::Type::String && !TrimAsciiWhitespace(cw->str_val).empty()) vm_base = std::string(TrimAsciiWhitespace(cw->str_val));
+            else if (const JsonValue* rv = args_v->Find("root"); rv && rv->type == JsonValue::Type::String && !TrimAsciiWhitespace(rv->str_val).empty()) vm_base = std::string(TrimAsciiWhitespace(rv->str_val));
+            else if (const JsonValue* rrv = args_v->Find("repo_root"); rrv && rrv->type == JsonValue::Type::String && !TrimAsciiWhitespace(rrv->str_val).empty()) vm_base = std::string(TrimAsciiWhitespace(rrv->str_val));
+            const JsonValue* edv = args_v->Find("edits");
+            const bool has_edits = (edv && edv->type == JsonValue::Type::Array && !edv->arr_val.empty());
+            if (vm_base.empty() && has_edits && !vm_path.empty()) {
+                vm_base = vm_path;
+            }
+            if (!vm_base.empty()) {
+                uc_base_root = join_rel_with_base(vm_base, ws_first);
+            }
+            if (vm_mode == "patch" || vm_act == "patch" || has_edits) {
+                if (edv && edv->type == JsonValue::Type::Array) {
+                    for (const auto& ed : edv->arr_val) {
+                        if (ed.type != JsonValue::Type::Object) continue;
+                        std::string ep = extract_ed_p(ed);
+                        std::string j = join_rel_with_base(ep, uc_base_root);
+                        if (!j.empty()) uc_targets.push_back(std::move(j));
+                    }
+                }
+                if (uc_targets.empty() && !vm_path.empty()) {
+                    std::string j = join_rel_with_base(vm_path, uc_base_root);
+                    if (!j.empty()) uc_targets.push_back(std::move(j));
+                }
+            }
+        }
+        if (!uc_targets.empty()) {
+            std::string lock_deny;
+            if (CheckActiveWorkstreamWriteLockSec12C(db, ace_db_utf8, cid, uc_targets, uc_base_root, lock_deny)) {
+                sqlite3_close(db);
+                return PreToolFastResult{PreToolFastResult::Kind::Deny, std::move(lock_deny), {}};
+            }
+        }
+    }
+
     // Complete-line-0 branch-jail & Turn-0 root hydration check
     bool tp_hint_supplied = false;
     bool tp_found = false;
@@ -8384,7 +10527,7 @@ PreToolFastResult EvaluatePreToolAceFastPass(
         if (const JsonValue* dv = args_v->Find("Description"); dv && dv->type == JsonValue::Type::String) desc.append(dv->str_val);
         desc.push_back('\n');
         if (const JsonValue* sv = args_v->Find("SystemPrompt"); sv && sv->type == JsonValue::Type::String) desc.append(sv->str_val);
-        if (desc.size() > 3000) desc.resize(3000);
+        if (desc.size() > 3000) desc = TruncateUtf8Safe(desc, 3000);
 
         const int64_t now_sec = GetUnixTimeSec();
         if (BeginImmediateWithRetry(db, 12)) {
@@ -9071,7 +11214,7 @@ bool IsExploratoryTool(const TurnToolCallInfo& tc) {
            tc.name == "view_file";
 }
 
-PreInvResult TryPreInvocationFastPassV11(
+PreInvResult TryPreInvocationFastPassV12(
     const std::string& stdin_buf,
     bool stdin_truncated,
     const std::string& state_db_utf8,
@@ -9093,123 +11236,280 @@ PreInvResult TryPreInvocationFastPassV11(
     }
 
     const bool is_admin_mode = (cfg.autonomy.mode == AutonomyMode::Admin);
+    const bool is_uc_enabled = cfg.ultracode.enabled;
     const bool req_is_child = (!root_cid_req.empty() && root_cid_req != cid);
     const std::string lui_hash = last_user_input.empty() ? std::string{} : Sha256Hex16(last_user_input);
 
-    // Helper: evaluate & fold Admin Mode delta-only PreInvocation context (0 cost when !is_admin_mode!)
+    // Helper: evaluate & fold Admin + UltraCode Fused delta-only PreInvocation context (0 cost when both OFF!)
     struct AdminCmdDelta { bool is_fail = false; std::string excerpt; };
     AdminSessionRow admin_mirror_srow;
     bool admin_mirror_needed = false;
-    auto eval_admin_pre_inv = [&](
+    UltraCodeSessionRow uc_mirror_srow;
+    bool uc_mirror_needed = false;
+
+    auto eval_fused_pre_inv = [&](
         sqlite3* db,
         bool caller_allowed,
         const std::vector<AdminCmdDelta>& cmd_deltas,
         int64_t now_sec,
-        std::string& out_admin_msg
+        std::string& out_sys_msg
     ) {
-        out_admin_msg.clear();
-        if (!is_admin_mode || !caller_allowed || !db) return;
-        AdminSessionRow srow;
-        bool found_local = QueryAdminSessionFromDb(db, cid, srow);
-        bool dirty = false;
-        if (!found_local) {
-            if (HydrateAdminSessionFromAceDb(ace_db_utf8, cid, srow)) {
+        out_sys_msg.clear();
+        if ((!is_admin_mode && !is_uc_enabled) || !caller_allowed || !db) return;
+
+        AdminSessionRow arow;
+        bool admin_dirty = false;
+        if (is_admin_mode) {
+            bool found_local = QueryAdminSessionFromDb(db, cid, arow);
+            if (!found_local) {
+                if (HydrateAdminSessionFromAceDb(ace_db_utf8, cid, arow)) {
+                    SyncAdminModeStateMirrorTx(db, cfg.autonomy, now_sec);
+                    admin_dirty = true;
+                } else {
+                    arow.cid = cid;
+                    arow.root_cid = root_cid_req.empty() ? cid : root_cid_req;
+                    if (!cfg.autonomy.authorized_roots.empty()) {
+                        arow.repo_root = cfg.autonomy.authorized_roots[0];
+                        arow.detected_verify_cmd = DetectFastVerifyCmd(arow.repo_root);
+                    }
+                    arow.contract_epoch = cfg.autonomy.contract_epoch;
+                    arow.phase = "PLAN";
+                    arow.created_at = now_sec;
+                    SyncAdminModeStateMirrorTx(db, cfg.autonomy, now_sec);
+                    admin_dirty = true;
+                }
+            }
+            if (arow.repo_root.empty() && !cfg.autonomy.authorized_roots.empty()) {
+                arow.repo_root = cfg.autonomy.authorized_roots[0];
+                admin_dirty = true;
+            }
+            if (arow.detected_verify_cmd.empty() && !arow.repo_root.empty() && cfg.autonomy.auto_verify_toolchain) {
+                arow.detected_verify_cmd = DetectFastVerifyCmd(arow.repo_root);
+                if (!arow.detected_verify_cmd.empty()) admin_dirty = true;
+            }
+            if (arow.contract_epoch != cfg.autonomy.contract_epoch) {
+                arow.contract_epoch = cfg.autonomy.contract_epoch;
                 SyncAdminModeStateMirrorTx(db, cfg.autonomy, now_sec);
-                dirty = true;
-            } else {
-                srow.cid = cid;
-                srow.root_cid = root_cid_req.empty() ? cid : root_cid_req;
-                if (!cfg.autonomy.authorized_roots.empty()) {
-                    srow.repo_root = cfg.autonomy.authorized_roots[0];
-                    srow.detected_verify_cmd = DetectFastVerifyCmd(srow.repo_root);
+                admin_dirty = true;
+            }
+            if (!lui_hash.empty() && lui_hash != arow.last_user_input_hash) {
+                arow.auto_nudge_count = 0;
+                arow.last_nudge_turn_step = -1;
+                if (arow.phase == "COMPLETE" || arow.phase == "BLOCKED") {
+                    arow.phase = "PLAN";
+                    arow.consecutive_errors = 0;
+                    arow.recovery_attempts = 0;
+                    arow.pivot_required = 0;
+                    arow.edited_files_count = 0;
+                    arow.needs_verify = 0;
+                    arow.last_verify_rc = 0;
                 }
-                srow.contract_epoch = cfg.autonomy.contract_epoch;
-                srow.phase = "PLAN";
-                srow.created_at = now_sec;
-                SyncAdminModeStateMirrorTx(db, cfg.autonomy, now_sec);
-                dirty = true;
+                arow.last_user_input_hash = lui_hash;
+                admin_dirty = true;
+            }
+            for (const auto& cd : cmd_deltas) {
+                if (cd.is_fail) {
+                    arow.consecutive_errors += 1;
+                    arow.recovery_attempts += 1;
+                    arow.last_verify_rc = 1;
+                    std::string ex = TruncateUtf8Safe(cd.excerpt, 240);
+                    std::string esig = Sha256Hex16(ex.empty() ? std::string("cmd_fail") : ex);
+                    if (arow.consecutive_errors >= 2 || (!arow.last_error_sig.empty() && arow.last_error_sig == esig)) {
+                        arow.pivot_required = 1;
+                    }
+                    arow.last_error_sig = esig;
+                    arow.last_error_summary = ex;
+                    arow.phase = (arow.recovery_attempts > cfg.autonomy.max_auto_recovery_attempts) ? "BLOCKED" : "RECOVER";
+                    InsertAdminRecoveryLogTx(
+                        db, cid, arow.repo_id, arow.recovery_attempts, esig, "cmd_fail", ex,
+                        (arow.phase == "BLOCKED") ? "escalate_blocked" : (arow.pivot_required ? "pivot_required" : "retry_fix"),
+                        arow.active_checkpoint_id,
+                        (arow.phase == "BLOCKED") ? "escalated" : "pending",
+                        now_sec
+                    );
+                    admin_dirty = true;
+                } else {
+                    arow.consecutive_errors = 0;
+                    arow.pivot_required = 0;
+                    arow.needs_verify = 0;
+                    arow.last_verify_rc = 0;
+                    arow.last_verify_at = now_sec;
+                    if (arow.phase == "VERIFY" || arow.phase == "RECOVER" || arow.phase == "EXECUTE") {
+                        arow.phase = "COMPLETE";
+                    }
+                    admin_dirty = true;
+                }
             }
         }
-        if (srow.repo_root.empty() && !cfg.autonomy.authorized_roots.empty()) {
-            srow.repo_root = cfg.autonomy.authorized_roots[0];
-            dirty = true;
-        }
-        if (srow.detected_verify_cmd.empty() && !srow.repo_root.empty() && cfg.autonomy.auto_verify_toolchain) {
-            srow.detected_verify_cmd = DetectFastVerifyCmd(srow.repo_root);
-            if (!srow.detected_verify_cmd.empty()) dirty = true;
-        }
-        if (srow.contract_epoch != cfg.autonomy.contract_epoch) {
-            srow.contract_epoch = cfg.autonomy.contract_epoch;
-            SyncAdminModeStateMirrorTx(db, cfg.autonomy, now_sec);
-            dirty = true;
-        }
-        // Task Reset Rule (§3.3): new user prompt resets COMPLETE/BLOCKED -> PLAN & turn nudge budget
-        if (!lui_hash.empty() && lui_hash != srow.last_user_input_hash) {
-            srow.auto_nudge_count = 0;
-            srow.last_nudge_turn_step = -1;
-            if (srow.phase == "COMPLETE" || srow.phase == "BLOCKED") {
-                srow.phase = "PLAN";
-                srow.consecutive_errors = 0;
-                srow.recovery_attempts = 0;
-                srow.pivot_required = 0;
-                srow.edited_files_count = 0;
-                srow.needs_verify = 0;
-                srow.last_verify_rc = 0;
-            }
-            srow.last_user_input_hash = lui_hash;
-            dirty = true;
-        }
-        // O(delta) Error / Verify Folding (§4.5A)
-        for (const auto& cd : cmd_deltas) {
-            if (cd.is_fail) {
-                srow.consecutive_errors += 1;
-                srow.recovery_attempts += 1;
-                srow.last_verify_rc = 1;
-                std::string ex = TruncateUtf8Safe(cd.excerpt, 240);
-                std::string esig = Sha256Hex16(ex.empty() ? std::string("cmd_fail") : ex);
-                if (srow.consecutive_errors >= 2 || (!srow.last_error_sig.empty() && srow.last_error_sig == esig)) {
-                    srow.pivot_required = 1;
+
+        UltraCodeSessionRow urow;
+        UltraCodeMissionSummary msn;
+        int64_t active_ws = 0, active_hyp = 0;
+        bool has_pass_rev = false;
+        bool uc_dirty = false;
+        if (is_uc_enabled) {
+            bool found_uc = QueryUltraCodeSessionFromDb(db, cid, urow);
+            if (!found_uc) {
+                if (HydrateUltraCodeFromAceDbTx(db, ace_db_utf8, cid, urow) && urow.found) {
+                    SyncUltraCodeStateMirrorTx(db, cfg.ultracode, now_sec);
+                    found_uc = true;
+                    uc_dirty = true;
+                } else {
+                    urow.cid = cid;
+                    urow.root_cid = root_cid_req.empty() ? cid : root_cid_req;
+                    if (!cfg.autonomy.authorized_roots.empty()) {
+                        urow.repo_root = cfg.autonomy.authorized_roots[0];
+                    }
+                    urow.config_epoch = cfg.ultracode.config_epoch;
+                    urow.tier = "T0";
+                    urow.pinned_tier = cfg.ultracode.pinned_tier;
+                    urow.created_at = now_sec;
+                    SyncUltraCodeStateMirrorTx(db, cfg.ultracode, now_sec);
+                    uc_dirty = true;
                 }
-                srow.last_error_sig = esig;
-                srow.last_error_summary = ex;
-                srow.phase = (srow.recovery_attempts > cfg.autonomy.max_auto_recovery_attempts) ? "BLOCKED" : "RECOVER";
-                InsertAdminRecoveryLogTx(
-                    db, cid, srow.repo_id, srow.recovery_attempts, esig, "cmd_fail", ex,
-                    (srow.phase == "BLOCKED") ? "escalate_blocked" : (srow.pivot_required ? "pivot_required" : "retry_fix"),
-                    srow.active_checkpoint_id,
-                    (srow.phase == "BLOCKED") ? "escalated" : "pending",
-                    now_sec
-                );
-                dirty = true;
-            } else {
-                srow.consecutive_errors = 0;
-                srow.pivot_required = 0;
-                srow.needs_verify = 0;
-                srow.last_verify_rc = 0;
-                srow.last_verify_at = now_sec;
-                if (srow.phase == "VERIFY" || srow.phase == "RECOVER" || srow.phase == "EXECUTE") {
-                    srow.phase = "COMPLETE";
+            }
+            if (urow.config_epoch != cfg.ultracode.config_epoch) {
+                urow.config_epoch = cfg.ultracode.config_epoch;
+                urow.pinned_tier = cfg.ultracode.pinned_tier;
+                SyncUltraCodeStateMirrorTx(db, cfg.ultracode, now_sec);
+                uc_dirty = true;
+            }
+
+            QueryUltraCodeLiveContext(db, ace_db_utf8, cid, urow.mission_id, urow.last_edit_at, msn, active_ws, active_hyp, has_pass_rev);
+            if (msn.found && !msn.mission_id.empty() && urow.mission_id != msn.mission_id) {
+                urow.mission_id = msn.mission_id;
+                uc_dirty = true;
+            }
+
+            const bool is_new_prompt = (!lui_hash.empty() && lui_hash != urow.last_user_input_hash);
+            if (is_new_prompt) {
+                urow.last_user_input_hash = lui_hash;
+                urow.turn_counter += 1;
+                urow.blind_spot_audit_count = 0;
+                urow.last_audit_turn_step = -1;
+                uc_dirty = true;
+            }
+
+            // O(delta) command pass/fail & reread-thrash folding
+            if (cfg.ultracode.anti_thrash_enabled) {
+                for (const auto& cd : cmd_deltas) {
+                    if (cd.is_fail) {
+                        urow.consecutive_errors += 1;
+                        std::string ex = TruncateUtf8Safe(cd.excerpt, 240);
+                        std::string esig = Sha256Hex16(ex.empty() ? std::string("cmd_fail") : ex);
+                        if (urow.consecutive_errors >= 2 || (!urow.last_error_sig.empty() && urow.last_error_sig == esig)) {
+                            urow.pivot_required = 1;
+                            urow.pivot_reason = "THRASH_REPEAT_ERR(" + esig.substr(0, 8) + ")";
+                        }
+                        urow.last_error_sig = esig;
+                        uc_dirty = true;
+                    } else {
+                        urow.consecutive_errors = 0;
+                        urow.pivot_required = 0;
+                        urow.pivot_reason.clear();
+                        urow.edit_history_json = "[]";
+                        urow.last_verify_pass_at = now_sec;
+                        uc_dirty = true;
+                    }
                 }
-                dirty = true;
+                // Piggyback reread_blocks from tool_waste_stats
+                sqlite3_stmt* rrs = nullptr;
+                if (sqlite3_prepare_v2(db, "SELECT COALESCE(SUM(reread_blocks), 0) FROM tool_waste_stats WHERE cid = ?1", -1, &rrs, nullptr) == SQLITE_OK && rrs) {
+                    sqlite3_bind_text(rrs, 1, cid.c_str(), static_cast<int>(cid.size()), SQLITE_STATIC);
+                    if (sqlite3_step(rrs) == SQLITE_ROW) {
+                        int64_t rb = sqlite3_column_int64(rrs, 0);
+                        if (rb > urow.reread_thrash_count) {
+                            urow.reread_thrash_count = rb;
+                            uc_dirty = true;
+                        }
+                    }
+                    sqlite3_finalize(rrs);
+                } else if (rrs) {
+                    sqlite3_finalize(rrs);
+                }
+            }
+
+            // Native <1 ms Complexity Classification (only when prompt arrived or runtime/config/mission changed)
+            if (is_new_prompt || !found_uc || !cmd_deltas.empty() || urow.pinned_tier != cfg.ultracode.pinned_tier) {
+                ComplexityInput cin{};
+                cin.prompt = last_user_input;
+                cin.repo_file_count = static_cast<int>(std::clamp<int64_t>(urow.repo_file_count, 0, 1000000));
+                cin.distinct_modules = static_cast<int>(std::clamp<int64_t>(urow.distinct_modules_count, 0, 1000));
+                cin.cached_max_impact = static_cast<int>(std::clamp<int64_t>(urow.cached_max_impact, 0, 10000));
+                cin.active_workstreams = static_cast<int>(std::clamp<int64_t>(active_ws, 0, 1000));
+                cin.consecutive_errors = static_cast<int>(std::clamp<int64_t>(urow.consecutive_errors, 0, 100));
+                cin.oscillation_count = static_cast<int>(std::clamp<int64_t>(urow.oscillation_count, 0, 100));
+                cin.reread_thrash_count = static_cast<int>(std::clamp<int64_t>(urow.reread_thrash_count, 0, 100));
+                cin.reread_thrash_threshold = static_cast<int>(cfg.ultracode.reread_thrash_threshold);
+                cin.prev_tier = found_uc ? urow.tier : std::string{};
+                cin.dwell_turns = static_cast<int>(std::clamp<int64_t>(urow.dwell_turns, 0, 1000));
+                cin.pinned_tier = !cfg.ultracode.pinned_tier.empty() ? cfg.ultracode.pinned_tier : urow.pinned_tier;
+                cin.max_tier = cfg.ultracode.max_tier;
+                cin.auto_complexity_routing = cfg.ultracode.auto_complexity_routing;
+                cin.has_active_mission = (msn.found && !msn.mission_id.empty());
+                cin.is_new_prompt = is_new_prompt;
+                cin.edited_files_count = static_cast<int>(std::clamp<int64_t>(urow.edited_files_count, 0, 10000));
+                cin.pivot_required = (urow.pivot_required != 0);
+
+                ComplexityResult cres = ClassifyComplexityNative(cin);
+                if (urow.tier != cres.tier || urow.tier_score != cres.score || urow.dwell_turns != cres.dwell_turns) {
+                    urow.tier = cres.tier;
+                    urow.tier_score = cres.score;
+                    urow.dwell_turns = cres.dwell_turns;
+                    uc_dirty = true;
+                }
             }
         }
-        std::string directive = BuildAdminPreInvDirective(srow, cfg.autonomy);
-        std::string dhash = Sha256Hex16(directive);
-        if (dhash != srow.last_injected_hash) {
-            srow.last_injected_hash = dhash;
-            out_admin_msg = std::move(directive);
-            dirty = true;
+
+        // Single Fused Emission & SHA-256 Delta Gate (NEVER stack two separate system messages!)
+        std::string directive;
+        if (is_admin_mode && is_uc_enabled) {
+            directive = BuildFusedAdminUltraCodeDirective(arow, cfg.autonomy, urow, msn, active_ws, active_hyp, cfg.ultracode);
+            std::string dhash = directive.empty() ? std::string{} : Sha256Hex16(directive);
+            if (!directive.empty() && (dhash != arow.last_injected_hash || dhash != urow.last_injected_hash)) {
+                arow.last_injected_hash = dhash;
+                urow.last_injected_hash = dhash;
+                out_sys_msg = std::move(directive);
+                admin_dirty = true;
+                uc_dirty = true;
+            }
+        } else if (is_admin_mode) {
+            directive = BuildAdminPreInvDirective(arow, cfg.autonomy);
+            std::string dhash = Sha256Hex16(directive);
+            if (dhash != arow.last_injected_hash) {
+                arow.last_injected_hash = dhash;
+                out_sys_msg = std::move(directive);
+                admin_dirty = true;
+            }
+        } else if (is_uc_enabled) {
+            directive = BuildUltraCodePreInvDirective(urow, msn, active_ws, active_hyp, cfg.ultracode);
+            if (!directive.empty()) {
+                std::string dhash = Sha256Hex16(directive);
+                if (dhash != urow.last_injected_hash) {
+                    urow.last_injected_hash = dhash;
+                    out_sys_msg = std::move(directive);
+                    uc_dirty = true;
+                }
+            }
         }
-        if (dirty) {
-            srow.updated_at = now_sec;
-            if (UpsertAdminSessionTx(db, srow)) {
-                admin_mirror_srow = srow;
+
+        if (is_admin_mode && admin_dirty) {
+            arow.updated_at = now_sec;
+            if (UpsertAdminSessionTx(db, arow)) {
+                admin_mirror_srow = arow;
                 admin_mirror_needed = true;
+            }
+        }
+        if (is_uc_enabled && uc_dirty) {
+            urow.updated_at = now_sec;
+            if (UpsertUltraCodeSessionTx(db, urow)) {
+                uc_mirror_srow = urow;
+                uc_mirror_needed = true;
             }
         }
     };
 
-    // 1. Single open of state.db (WAL v11 cursor + conditional RW write!)
+    // 1. Single open of state.db (WAL v12 cursor + conditional RW write!)
     ConvStateRow row;
     PendingDiagPeek diag_peek;
     SqliteCloser db_conn;
@@ -9221,13 +11521,13 @@ PreInvResult TryPreInvocationFastPassV11(
 
     if (!tp_found || tp.empty()) {
         if (!hint_supplied && !HasBranchJailTag(last_user_input)) {
-            if (!is_admin_mode && (!has_state || (!diag_peek.has_ready && !diag_peek.has_stale_pending))) {
+            if (!is_admin_mode && !is_uc_enabled && (!has_state || (!diag_peek.has_ready && !diag_peek.has_stale_pending))) {
                 res.handled = true;
                 res.out_json = "{}";
                 return res;
             }
-            if (is_admin_mode && !db_conn.db && !state_db_utf8.empty()) {
-                if (!FileExistsW(Utf8ToWide(state_db_utf8))) InitializeFreshStateDbV11(state_db_utf8);
+            if ((is_admin_mode || is_uc_enabled) && !db_conn.db && !state_db_utf8.empty()) {
+                if (!FileExistsW(Utf8ToWide(state_db_utf8))) InitializeFreshStateDbV12(state_db_utf8);
                 sqlite3* ndb = nullptr;
                 if (sqlite3_open_v2(state_db_utf8.c_str(), &ndb, SQLITE_OPEN_READWRITE, nullptr) == SQLITE_OK && ndb) {
                     ConfigureBusyHandler(ndb);
@@ -9245,22 +11545,25 @@ PreInvResult TryPreInvocationFastPassV11(
                     std::string edit_diag_msg = (diag_peek.has_ready || diag_peek.has_stale_pending)
                         ? ConsumePendingEditDiags(db, cid)
                         : std::string{};
-                    std::string admin_msg;
-                    if (is_admin_mode && !req_is_child && row.caller_is_ro != 1 && row.is_workflow_child != 1) {
-                        eval_admin_pre_inv(db, true, {}, GetUnixTimeSec(), admin_msg);
+                    std::string sys_msg;
+                    if ((is_admin_mode || is_uc_enabled) && !req_is_child && row.caller_is_ro != 1 && row.is_workflow_child != 1) {
+                        eval_fused_pre_inv(db, true, {}, GetUnixTimeSec(), sys_msg);
                     }
                     if (sqlite3_exec(db, "COMMIT;", nullptr, nullptr, nullptr) == SQLITE_OK) {
                         db_conn.Reset(nullptr);
                         if (admin_mirror_needed) {
                             MirrorAdminSessionToAceDb(ace_db_utf8, state_db_utf8, admin_mirror_srow);
                         }
+                        if (uc_mirror_needed) {
+                            MirrorUltraCodeSessionToAceDb(ace_db_utf8, state_db_utf8, uc_mirror_srow);
+                        }
                         res.handled = true;
                         std::vector<std::string> init_steps;
                         if (!edit_diag_msg.empty()) {
                             init_steps.push_back("{\"ephemeralMessage\":" + JsonQuoteString(edit_diag_msg) + "}");
                         }
-                        if (!admin_msg.empty()) {
-                            init_steps.push_back("{\"systemMessage\":{\"systemMessage\":" + JsonQuoteString(admin_msg) + "}}");
+                        if (!sys_msg.empty()) {
+                            init_steps.push_back("{\"systemMessage\":{\"systemMessage\":" + JsonQuoteString(sys_msg) + "}}");
                         }
                         if (init_steps.empty()) {
                             res.out_json = "{}";
@@ -9314,7 +11617,7 @@ PreInvResult TryPreInvocationFastPassV11(
         hydrate_root_row = true;
         if (!db_conn.db && !state_db_utf8.empty()) {
             if (!FileExistsW(Utf8ToWide(state_db_utf8))) {
-                if (!InitializeFreshStateDbV11(state_db_utf8)) return res;
+                if (!InitializeFreshStateDbV12(state_db_utf8)) return res;
             }
             sqlite3* ndb = nullptr;
             if (sqlite3_open_v2(state_db_utf8.c_str(), &ndb, SQLITE_OPEN_READWRITE, nullptr) != SQLITE_OK || !ndb) {
@@ -9371,7 +11674,7 @@ PreInvResult TryPreInvocationFastPassV11(
             ++post_tool_idx;
             pending_tool_bytes += item_bytes;
             delta_tool_obs.push_back(DeltaToolObs{tnm, item_bytes});
-            const bool track_cmd_obs = (tnm == "run_command") || (is_admin_mode && tnm == "mcp_ace_exec");
+            const bool track_cmd_obs = (tnm == "run_command") || ((is_admin_mode || is_uc_enabled) && tnm == "mcp_ace_exec");
             if (track_cmd_obs && item_bytes > 0 && item_bytes <= 65536) {
                 ScanQuotedString(line, cpos_save, &cmd_content_preview);
                 if (ContentIndicatesCmdFail(cmd_content_preview)) {
@@ -9669,10 +11972,19 @@ PreInvResult TryPreInvocationFastPassV11(
                     } else if (hi) {
                         sqlite3_finalize(hi);
                     }
-                    if (is_admin_mode && !req_is_child) {
-                        eval_admin_pre_inv(db_conn.db, true, {}, GetUnixTimeSec(), admin_msg);
+                    if ((is_admin_mode || is_uc_enabled) && !req_is_child) {
+                        eval_fused_pre_inv(db_conn.db, true, {}, GetUnixTimeSec(), admin_msg);
                     }
-                    sqlite3_exec(db_conn.db, "COMMIT;", nullptr, nullptr, nullptr);
+                    bool committed_t0 = (sqlite3_exec(db_conn.db, "COMMIT;", nullptr, nullptr, nullptr) == SQLITE_OK);
+                    if (committed_t0) {
+                        db_conn.Reset(nullptr);
+                        if (admin_mirror_needed) {
+                            MirrorAdminSessionToAceDb(ace_db_utf8, state_db_utf8, admin_mirror_srow);
+                        }
+                        if (uc_mirror_needed) {
+                            MirrorUltraCodeSessionToAceDb(ace_db_utf8, state_db_utf8, uc_mirror_srow);
+                        }
+                    }
                 }
                 res.handled = true;
                 res.out_json = admin_msg.empty()
@@ -9889,23 +12201,56 @@ PreInvResult TryPreInvocationFastPassV11(
     const bool check_semantic_thrash = (!in_compaction_window && (is_new_pr_step || !delta_cmd_obs.empty()));
 
     const bool admin_eligible = (is_admin_mode && !is_subagent && !req_is_child && row.caller_is_ro != 1);
+    const bool uc_eligible = (is_uc_enabled && !is_subagent && !req_is_child && row.caller_is_ro != 1);
+    const bool fused_eligible = (admin_eligible || uc_eligible);
 
     // TIER-0 ZERO-WRITE FAST EXIT on unchanged steady turns!
-    bool admin_needs_tx = false;
-    if (admin_eligible) {
+    bool fused_needs_tx = false;
+    if (fused_eligible) {
         if (!delta_cmd_obs.empty() || !db_conn.db) {
-            admin_needs_tx = true;
+            fused_needs_tx = true;
         } else {
-            AdminSessionRow chk_row;
-            if (!QueryAdminSessionFromDb(db_conn.db, cid, chk_row)) {
-                admin_needs_tx = true;
-            } else if ((!lui_hash.empty() && lui_hash != chk_row.last_user_input_hash) ||
-                       chk_row.contract_epoch != cfg.autonomy.contract_epoch) {
-                admin_needs_tx = true;
-            } else {
-                std::string cur_dir = BuildAdminPreInvDirective(chk_row, cfg.autonomy);
-                if (Sha256Hex16(cur_dir) != chk_row.last_injected_hash) {
-                    admin_needs_tx = true;
+            if (admin_eligible) {
+                AdminSessionRow chk_row;
+                if (!QueryAdminSessionFromDb(db_conn.db, cid, chk_row)) {
+                    fused_needs_tx = true;
+                } else if ((!lui_hash.empty() && lui_hash != chk_row.last_user_input_hash) ||
+                           chk_row.contract_epoch != cfg.autonomy.contract_epoch) {
+                    fused_needs_tx = true;
+                } else if (!uc_eligible) {
+                    std::string cur_dir = BuildAdminPreInvDirective(chk_row, cfg.autonomy);
+                    if (Sha256Hex16(cur_dir) != chk_row.last_injected_hash) {
+                        fused_needs_tx = true;
+                    }
+                }
+            }
+            if (!fused_needs_tx && uc_eligible) {
+                UltraCodeSessionRow uchk;
+                if (!QueryUltraCodeSessionFromDb(db_conn.db, cid, uchk)) {
+                    fused_needs_tx = true;
+                } else if ((!lui_hash.empty() && lui_hash != uchk.last_user_input_hash) ||
+                           uchk.config_epoch != cfg.ultracode.config_epoch ||
+                           uchk.pivot_required != 0) {
+                    fused_needs_tx = true;
+                } else {
+                    UltraCodeMissionSummary m_chk;
+                    int64_t ws_c = 0, hyp_c = 0;
+                    bool pr_c = false;
+                    QueryUltraCodeLiveContext(db_conn.db, ace_db_utf8, cid, uchk.mission_id, uchk.last_edit_at, m_chk, ws_c, hyp_c, pr_c);
+                    std::string cur_dir;
+                    if (admin_eligible) {
+                        AdminSessionRow a_chk;
+                        if (QueryAdminSessionFromDb(db_conn.db, cid, a_chk)) {
+                            cur_dir = BuildFusedAdminUltraCodeDirective(a_chk, cfg.autonomy, uchk, m_chk, ws_c, hyp_c, cfg.ultracode);
+                        } else {
+                            fused_needs_tx = true;
+                        }
+                    } else {
+                        cur_dir = BuildUltraCodePreInvDirective(uchk, m_chk, ws_c, hyp_c, cfg.ultracode);
+                    }
+                    if (!fused_needs_tx && !cur_dir.empty() && Sha256Hex16(cur_dir) != uchk.last_injected_hash) {
+                        fused_needs_tx = true;
+                    }
                 }
             }
         }
@@ -9913,7 +12258,7 @@ PreInvResult TryPreInvocationFastPassV11(
 
     if (!cursor_dirty && !cliff_state_dirty && !update_purgatory && !diag_peek.has_ready &&
         !diag_peek.has_stale_pending && !mark_jail_line0_checked &&
-        !maybe_exp_streak_adv && !maybe_bloat_adv && !check_semantic_thrash && !admin_needs_tx) {
+        !maybe_exp_streak_adv && !maybe_bloat_adv && !check_semantic_thrash && !fused_needs_tx) {
         res.handled = true;
         res.out_json = "{}";
         return res;
@@ -10053,14 +12398,14 @@ PreInvResult TryPreInvocationFastPassV11(
         edit_diag_msg = ConsumePendingEditDiags(db, cid);
     }
 
-    if (tx_ok && admin_eligible) {
-        std::vector<AdminCmdDelta> admin_deltas;
+    if (tx_ok && fused_eligible) {
+        std::vector<AdminCmdDelta> cmd_deltas;
         if (used_tier1 || is_new_pr_step) {
             for (const auto& cev : delta_cmd_obs) {
-                admin_deltas.push_back(AdminCmdDelta{cev.is_fail, cev.excerpt});
+                cmd_deltas.push_back(AdminCmdDelta{cev.is_fail, cev.excerpt});
             }
         }
-        eval_admin_pre_inv(db, true, admin_deltas, now_sec, admin_msg);
+        eval_fused_pre_inv(db, true, cmd_deltas, now_sec, admin_msg);
     }
 
     if (!tx_ok || sqlite3_exec(db, "COMMIT;", nullptr, nullptr, nullptr) != SQLITE_OK) {
@@ -10070,6 +12415,9 @@ PreInvResult TryPreInvocationFastPassV11(
     db_conn.Reset(nullptr);
     if (admin_mirror_needed) {
         MirrorAdminSessionToAceDb(ace_db_utf8, state_db_utf8, admin_mirror_srow);
+    }
+    if (uc_mirror_needed) {
+        MirrorUltraCodeSessionToAceDb(ace_db_utf8, state_db_utf8, uc_mirror_srow);
     }
 
     std::vector<std::string> steps;
@@ -10113,10 +12461,10 @@ PreInvResult TryPreInvocationFastPassV11(
                 ? ("[ACE Predictive Pre-Cliff Advisory L1]: Effective context ~" + eff_s +
                    " tok (projected next ~" + proj_s + " tok, " + tier_desc +
                    "). Full 512k remains 100% unlocked — NEVER rush, compress reasoning, or skip verification. "
-                   "At your next natural completed milestone, consider mcp_ace_memory(action='pack_handoff') (PCSC v2.2) + /compact to reset back to 1x (~20k) with zero amnesia." + bloat_note)
+                   "At your next natural completed milestone, consider mcp_ace_memory(action='pack_handoff') (PCSC v2.3) + /compact to reset back to 1x (~20k) with zero amnesia." + bloat_note)
                 : ("[ACE Predictive Pre-Cliff Advisory L2]: Effective context ~" + eff_s +
                    " tok (projected next ~" + proj_s + " tok, " + tier_desc +
-                   "). Full 512k remains unlocked; wrap current milestone cleanly or call mcp_ace_memory(action='pack_handoff') (PCSC v2.2) + /compact when ready." + bloat_note);
+                   "). Full 512k remains unlocked; wrap current milestone cleanly or call mcp_ace_memory(action='pack_handoff') (PCSC v2.3) + /compact when ready." + bloat_note);
             steps.push_back("{\"ephemeralMessage\":" + JsonQuoteString(msg) + "}");
         } else {
             std::string msg =
@@ -10194,12 +12542,32 @@ PostToolResult HandlePostToolPiggyback(
     }
 
     const bool is_admin_mode = (!cfg.parse_error && cfg.enabled && cfg.autonomy.mode == AutonomyMode::Admin);
-    std::string cid, root_cid_req;
+    const bool is_uc_thrash = (!cfg.parse_error && cfg.enabled && cfg.ultracode.enabled && cfg.ultracode.anti_thrash_enabled);
+    std::string cid, root_cid_req, ws_first_post;
     if (const JsonValue* cv = root.Find("conversationId"); cv && cv->type == JsonValue::Type::String) {
         cid = cv->str_val;
     }
     if (const JsonValue* rcv = root.Find("rootConversationId"); rcv && rcv->type == JsonValue::Type::String) {
         root_cid_req = rcv->str_val;
+    }
+    for (const char* wk : {"workspacePaths", "workspace_paths"}) {
+        if (const JsonValue* wsp = root.Find(wk); wsp && wsp->type == JsonValue::Type::Array) {
+            for (const auto& item : wsp->arr_val) {
+                if (item.type == JsonValue::Type::String && !TrimAsciiWhitespace(item.str_val).empty()) {
+                    ws_first_post = std::string(TrimAsciiWhitespace(item.str_val));
+                    break;
+                }
+            }
+            if (!ws_first_post.empty()) break;
+        }
+    }
+
+    int64_t turn_step = 0;
+    for (const char* sk : {"stepIdx", "stepIndex", "turnStep", "step_index"}) {
+        if (const JsonValue* sv = root.Find(sk); sv && sv->type == JsonValue::Type::Int) {
+            turn_step = sv->int_val;
+            break;
+        }
     }
 
     std::string err_str;
@@ -10214,11 +12582,247 @@ PostToolResult HandlePostToolPiggyback(
         }
     }
 
+    auto record_uc_post_tool = [&](bool is_err, const std::string& err_text, const std::string& raw_fpath, const std::string& norm_p) {
+        if (!is_uc_thrash || cid.empty() || rp.state_db_utf8.empty()) return;
+        if (!root_cid_req.empty() && root_cid_req != cid) return;
+
+        std::string file_sha16;
+        if (!is_err && !raw_fpath.empty()) {
+            std::wstring fw = Utf8ToWide(raw_fpath);
+            HANDLE hf = CreateFileW(fw.c_str(), GENERIC_READ,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (hf != INVALID_HANDLE_VALUE) {
+                LARGE_INTEGER sz{};
+                if (GetFileSizeEx(hf, &sz) && sz.QuadPart >= 0 && sz.QuadPart <= 2LL * 1024LL * 1024LL) {
+                    std::string fbuf(static_cast<size_t>(sz.QuadPart), '\0');
+                    DWORD nr = 0;
+                    if (sz.QuadPart == 0 || ReadFile(hf, fbuf.data(), static_cast<DWORD>(fbuf.size()), &nr, nullptr)) {
+                        fbuf.resize(nr);
+                        file_sha16 = Sha256Hex16(fbuf);
+                    }
+                }
+                CloseHandle(hf);
+            }
+        }
+
+        if (!FileExistsW(Utf8ToWide(rp.state_db_utf8))) {
+            InitializeFreshStateDbV12(rp.state_db_utf8);
+        } else if (IsWalHeaderClearlyCorrupt(rp.state_db_utf8)) {
+            QuarantineCorruptDbTriplet(rp.state_db_utf8);
+        }
+        sqlite3* udb = nullptr;
+        for (int ot = 0; ot < 2; ++ot) {
+            if (sqlite3_open_v2(rp.state_db_utf8.c_str(), &udb, SQLITE_OPEN_READWRITE, nullptr) != SQLITE_OK || !udb) {
+                if (udb) { sqlite3_close(udb); udb = nullptr; }
+                return;
+            }
+            ConfigureBusyHandler(udb);
+            ConfigureBoundedWalNoCkpt(udb, rp.state_db_utf8, 262144ULL);
+            sqlite3_exec(udb, kFastPragmasSql, nullptr, nullptr, nullptr);
+            int uv = 0, uv_rc = SQLITE_OK;
+            if (QueryUserVersion(udb, uv, uv_rc) && uv < kTargetSchemaVersion && ot == 0) {
+                sqlite3_close(udb); udb = nullptr;
+                bool mc = false;
+                if (MigrateStateDbToV12(rp.state_db_utf8, mc)) continue;
+                return;
+            }
+            break;
+        }
+        if (!udb) return;
+        SqliteCloser ucloser(udb);
+        if (!BeginImmediateWithRetry(udb, 12)) return;
+
+        const int64_t now_sec = GetUnixTimeSec();
+        UltraCodeSessionRow urow;
+        if (!QueryUltraCodeSessionFromDb(udb, cid, urow)) {
+            if (!HydrateUltraCodeFromAceDbTx(udb, rp.ace_db_utf8, cid, urow) || !urow.found) {
+                urow.cid = cid;
+                urow.root_cid = root_cid_req.empty() ? cid : root_cid_req;
+                if (!cfg.autonomy.authorized_roots.empty()) {
+                    urow.repo_root = cfg.autonomy.authorized_roots[0];
+                } else if (!ws_first_post.empty()) {
+                    urow.repo_root = ws_first_post;
+                }
+                urow.config_epoch = cfg.ultracode.config_epoch;
+                urow.tier = "T0";
+                urow.created_at = now_sec;
+            }
+        }
+        const std::string eff_uc_root = !urow.repo_root.empty()
+            ? urow.repo_root
+            : (!ws_first_post.empty()
+                ? ws_first_post
+                : (!cfg.autonomy.authorized_roots.empty() ? cfg.autonomy.authorized_roots[0] : std::string{}));
+        if (urow.repo_root.empty() && !eff_uc_root.empty()) {
+            urow.repo_root = eff_uc_root;
+        }
+
+        if (is_err) {
+            urow.consecutive_errors += 1;
+            std::string ex = TruncateUtf8Safe(err_text, 240);
+            std::string esig = Sha256Hex16(ex.empty() ? std::string("edit_error") : ex);
+            if (urow.consecutive_errors >= 2 || (!urow.last_error_sig.empty() && urow.last_error_sig == esig)) {
+                urow.pivot_required = 1;
+                urow.pivot_reason = "THRASH_REPEAT_ERR(" + esig.substr(0, 8) + ")";
+            }
+            urow.last_error_sig = esig;
+        } else if (!norm_p.empty()) {
+            const std::string path_h8 = Sha256Hex16(norm_p).substr(0, 8);
+            const size_t max_win = static_cast<size_t>(std::clamp<int64_t>(std::max<int64_t>(6, cfg.ultracode.oscillation_window), 6, 24));
+
+            // Parse edit_history_json ring buffer: [[path_h8, file_sha16, turn_step], ...]
+            struct EditEntry { std::string ph8; std::string sha16; int64_t step = 0; };
+            std::vector<EditEntry> hist;
+            if (!urow.edit_history_json.empty() && urow.edit_history_json != "[]") {
+                JsonValue hv;
+                JsonParseError he = JsonParseError::None;
+                StrictJsonParser hp(urow.edit_history_json);
+                if (hp.Parse(hv, he) && hv.type == JsonValue::Type::Array) {
+                    for (const auto& item : hv.arr_val) {
+                        if (item.type == JsonValue::Type::Array && item.arr_val.size() >= 2 &&
+                            item.arr_val[0].type == JsonValue::Type::String &&
+                            item.arr_val[1].type == JsonValue::Type::String) {
+                            int64_t stp = (item.arr_val.size() >= 3 && item.arr_val[2].type == JsonValue::Type::Int)
+                                ? item.arr_val[2].int_val : 0;
+                            hist.push_back(EditEntry{item.arr_val[0].str_val, item.arr_val[1].str_val, stp});
+                        }
+                    }
+                }
+            }
+
+            if (!file_sha16.empty()) {
+                // (a) A -> B -> A state revisit detection for same path_h8
+                bool aba_revisit = false;
+                int same_path_cnt = 0;
+                std::vector<std::string> prior_shas;
+                for (const auto& e : hist) {
+                    if (e.ph8 == path_h8) {
+                        prior_shas.push_back(e.sha16);
+                        ++same_path_cnt;
+                    }
+                }
+                for (size_t i = 0; i < prior_shas.size(); ++i) {
+                    if (prior_shas[i] == file_sha16) {
+                        for (size_t j = i + 1; j < prior_shas.size(); ++j) {
+                            if (prior_shas[j] != file_sha16) {
+                                aba_revisit = true;
+                                break;
+                            }
+                        }
+                        if (aba_revisit) break;
+                    }
+                }
+                hist.push_back(EditEntry{path_h8, file_sha16, turn_step});
+                if (hist.size() > max_win) {
+                    hist.erase(hist.begin(), hist.begin() + static_cast<ptrdiff_t>(hist.size() - max_win));
+                }
+                // (b) Hot-file churn: >= 4 edits to the same path_h8 in ring buffer
+                const bool hot_churn = (same_path_cnt + 1 >= 4);
+                if (aba_revisit || hot_churn) {
+                    urow.oscillation_count += 1;
+                    urow.pivot_required = 1;
+                    std::string bn = BaseNameUtf8(raw_fpath);
+                    if (bn.size() > 36) bn = TruncateUtf8Safe(bn, 36);
+                    urow.pivot_reason = "THRASH_OSCILLATION(" + bn + ")";
+                }
+
+                std::string new_hj = "[";
+                for (size_t i = 0; i < hist.size(); ++i) {
+                    if (i > 0) new_hj.push_back(',');
+                    new_hj.append("[" + JsonQuoteString(hist[i].ph8) + "," +
+                                  JsonQuoteString(hist[i].sha16) + "," +
+                                  std::to_string(hist[i].step) + "]");
+                }
+                new_hj.push_back(']');
+                urow.edit_history_json = std::move(new_hj);
+            }
+
+            // P1-6: Canonical repo-relative lowercase POSIX path parity with ace_ultracode.py
+            const std::string norm_eff_root = (!eff_uc_root.empty() && IsDriveAbsPathUtf8(eff_uc_root))
+                ? CanonicalizeWinPathLowerUtf8(eff_uc_root)
+                : std::string{};
+            auto to_canonical_rel_posix_lower = [&](const std::string& p_in) -> std::string {
+                std::string trimmed = std::string(TrimAsciiWhitespace(p_in));
+                if (trimmed.empty()) return {};
+                if (IsDriveAbsPathUtf8(trimmed)) {
+                    std::string abs_l = CanonicalizeWinPathLowerUtf8(trimmed);
+                    if (!abs_l.empty()) {
+                        if (!norm_eff_root.empty() && IsPathUnderDirLower(abs_l, norm_eff_root)) {
+                            size_t cut = norm_eff_root.size();
+                            if (cut < abs_l.size() && (abs_l[cut] == '\\' || abs_l[cut] == '/')) ++cut;
+                            if (cut < abs_l.size()) return NormalizeRelPosixLower(abs_l.substr(cut));
+                            return {};
+                        }
+                        return NormalizeRelPosixLower(abs_l);
+                    }
+                }
+                return NormalizeRelPosixLower(trimmed);
+            };
+
+            // Update edited_files_json, edited_files_count, distinct_modules_count
+            std::vector<std::string> efiles;
+            if (!urow.edited_files_json.empty() && urow.edited_files_json != "[]") {
+                JsonValue efv;
+                JsonParseError efe = JsonParseError::None;
+                StrictJsonParser efp(urow.edited_files_json);
+                if (efp.Parse(efv, efe) && efv.type == JsonValue::Type::Array) {
+                    for (const auto& item : efv.arr_val) {
+                        if (item.type == JsonValue::Type::String && !item.str_val.empty()) {
+                            std::string nx = to_canonical_rel_posix_lower(item.str_val);
+                            if (!nx.empty() && std::find(efiles.begin(), efiles.end(), nx) == efiles.end()) {
+                                efiles.push_back(std::move(nx));
+                            }
+                        }
+                    }
+                }
+            }
+            std::string rel_disp = to_canonical_rel_posix_lower(!raw_fpath.empty() ? raw_fpath : norm_p);
+            if (rel_disp.empty()) rel_disp = to_canonical_rel_posix_lower(norm_p);
+            if (!rel_disp.empty() && std::find(efiles.begin(), efiles.end(), rel_disp) == efiles.end()) {
+                efiles.push_back(std::move(rel_disp));
+            }
+            if (efiles.size() > 128) {
+                efiles.erase(efiles.begin(), efiles.begin() + static_cast<ptrdiff_t>(efiles.size() - 128));
+            }
+            std::vector<std::string> mods;
+            for (const auto& ef : efiles) {
+                size_t sl = ef.find_last_of('/');
+                std::string dir = (sl == std::string::npos || sl == 0) ? std::string("(root)") : ef.substr(0, sl);
+                if (std::find(mods.begin(), mods.end(), dir) == mods.end()) {
+                    mods.push_back(std::move(dir));
+                }
+            }
+            std::string new_efj = "[";
+            for (size_t i = 0; i < efiles.size(); ++i) {
+                if (i > 0) new_efj.push_back(',');
+                new_efj.append(JsonQuoteString(efiles[i]));
+            }
+            new_efj.push_back(']');
+            urow.edited_files_json = std::move(new_efj);
+            urow.edited_files_count = static_cast<int64_t>(efiles.size());
+            urow.distinct_modules_count = static_cast<int64_t>(mods.size());
+            urow.last_edit_at = now_sec;
+        }
+
+        urow.updated_at = now_sec;
+        bool committed = false;
+        if (UpsertUltraCodeSessionTx(udb, urow) && sqlite3_exec(udb, "COMMIT;", nullptr, nullptr, nullptr) == SQLITE_OK) {
+            committed = true;
+        } else {
+            sqlite3_exec(udb, "ROLLBACK;", nullptr, nullptr, nullptr);
+        }
+        ucloser.Reset(nullptr);
+        if (committed) {
+            MirrorUltraCodeSessionToAceDb(rp.ace_db_utf8, rp.state_db_utf8, urow);
+        }
+    };
+
     auto record_admin_post_tool = [&](bool is_err, const std::string& err_text) {
         if (!is_admin_mode || cid.empty() || rp.state_db_utf8.empty()) return;
         if (!root_cid_req.empty() && root_cid_req != cid) return;
         if (!FileExistsW(Utf8ToWide(rp.state_db_utf8))) {
-            InitializeFreshStateDbV11(rp.state_db_utf8);
+            InitializeFreshStateDbV12(rp.state_db_utf8);
         } else if (IsWalHeaderClearlyCorrupt(rp.state_db_utf8)) {
             QuarantineCorruptDbTriplet(rp.state_db_utf8);
         }
@@ -10235,7 +12839,7 @@ PostToolResult HandlePostToolPiggyback(
             if (QueryUserVersion(adb, uv, uv_rc) && uv < kTargetSchemaVersion && ot == 0) {
                 sqlite3_close(adb); adb = nullptr;
                 bool mc = false;
-                if (MigrateStateDbToV11(rp.state_db_utf8, mc)) continue;
+                if (MigrateStateDbToV12(rp.state_db_utf8, mc)) continue;
                 return;
             }
             break;
@@ -10304,8 +12908,9 @@ PostToolResult HandlePostToolPiggyback(
     };
 
     if (has_error) {
-        // Admin Mode §4.5C: record edit/tool error streak BEFORE SKIP_ERROR!
+        // Admin Mode §4.5C & UltraCode §4.3: record edit/tool error streak BEFORE SKIP_ERROR!
         record_admin_post_tool(true, err_str);
+        record_uc_post_tool(true, err_str, "", "");
         out.status = "SKIP_ERROR";
         return out;
     }
@@ -10325,15 +12930,22 @@ PostToolResult HandlePostToolPiggyback(
         fpath = pv->str_val;
     } else if (const JsonValue* pv2 = args_v->Find("path"); pv2 && pv2->type == JsonValue::Type::String) {
         fpath = pv2->str_val;
+    } else if (const JsonValue* pv3 = args_v->Find("TargetFile"); pv3 && pv3->type == JsonValue::Type::String) {
+        fpath = pv3->str_val;
     }
     if (fpath.empty()) return out;
 
     std::string norm_path = NormalizeWinPathLowerUtf8(fpath);
     if (norm_path.empty()) return out;
 
-    // Admin Mode §4.5C: piggyback needs_verify=1 & edited_files_count+=1 on clean edit_file|write_file!
-    if (is_admin_mode && (tool_name.empty() || tool_name == "edit_file" || tool_name == "write_file")) {
-        record_admin_post_tool(false, "");
+    // Admin Mode §4.5C & UltraCode §4.3: piggyback needs_verify & SHA-256 A->B->A oscillation on clean edit_file|write_file!
+    if (tool_name.empty() || tool_name == "edit_file" || tool_name == "write_file") {
+        if (is_admin_mode) {
+            record_admin_post_tool(false, "");
+        }
+        if (is_uc_thrash) {
+            record_uc_post_tool(false, "", fpath, norm_path);
+        }
     }
 
     bool is_append = false;
@@ -10402,7 +13014,7 @@ PostToolResult HandlePostToolPiggyback(
             } else {
                 inline_status = "error";
                 inline_diag = inline_kind + "SyntaxError L" + std::to_string(el) + ":" + std::to_string(ec) + ": " + em;
-                if (inline_diag.size() > 1200) inline_diag.resize(1200);
+                if (inline_diag.size() > 1200) inline_diag = TruncateUtf8Safe(inline_diag, 1200);
             }
             handled_inline = true;
         }
@@ -11088,6 +13700,121 @@ int RunInner(int argc, wchar_t** argv) {
         return 0;
     }
 
+    if (mode_w == L"classify_complexity") {
+        if (!IsValidUtf8(stdin_buf)) {
+            WriteStdoutRaw("{\"ok\":false,\"error\":\"invalid_utf8\"}");
+            return 0;
+        }
+        JsonValue root;
+        JsonParseError perr = JsonParseError::None;
+        StrictJsonParser parser(stdin_buf);
+        if (!parser.Parse(root, perr)) {
+            WriteStdoutRaw("{\"ok\":false,\"error\":\"json_parse_fail\"}");
+            return 0;
+        }
+        auto parse_one = [](const JsonValue& obj) -> ComplexityInput {
+            ComplexityInput cin{};
+            auto get_s = [&](std::string_view k, std::string& dst) {
+                if (const JsonValue* v = obj.Find(k); v && v->type == JsonValue::Type::String) dst = v->str_val;
+            };
+            auto get_i = [&](std::string_view k, int& dst) {
+                if (const JsonValue* v = obj.Find(k); v && v->type == JsonValue::Type::Int) dst = static_cast<int>(v->int_val);
+            };
+            auto get_b = [&](std::string_view k, bool& dst) {
+                if (const JsonValue* v = obj.Find(k); v && v->type == JsonValue::Type::Bool) dst = v->bool_val;
+            };
+            get_s("prompt", cin.prompt);
+            get_i("repo_file_count", cin.repo_file_count);
+            get_i("distinct_modules", cin.distinct_modules);
+            get_i("cached_max_impact", cin.cached_max_impact);
+            get_i("active_workstreams", cin.active_workstreams);
+            get_i("consecutive_errors", cin.consecutive_errors);
+            get_i("oscillation_count", cin.oscillation_count);
+            get_i("reread_thrash_count", cin.reread_thrash_count);
+            get_i("reread_thrash_threshold", cin.reread_thrash_threshold);
+            get_s("prev_tier", cin.prev_tier);
+            get_i("dwell_turns", cin.dwell_turns);
+            get_s("pinned_tier", cin.pinned_tier);
+            get_s("max_tier", cin.max_tier);
+            get_b("auto_complexity_routing", cin.auto_complexity_routing);
+            get_b("has_active_mission", cin.has_active_mission);
+            get_b("is_new_prompt", cin.is_new_prompt);
+            get_i("edited_files_count", cin.edited_files_count);
+            get_b("pivot_required", cin.pivot_required);
+            return cin;
+        };
+        auto fmt_num = [](double v) -> std::string {
+            char buf[64]{};
+            std::snprintf(buf, sizeof(buf), "%.4f", v);
+            return std::string(buf);
+        };
+        auto fmt_res = [&](const ComplexityResult& r, double dur_ms) -> std::string {
+            return "{\"tier\":" + JsonQuoteString(r.tier) +
+                   ",\"raw_tier\":" + JsonQuoteString(r.raw_tier) +
+                   ",\"score\":" + std::to_string(r.score) +
+                   ",\"s_prompt\":" + std::to_string(r.s_prompt) +
+                   ",\"s_topology\":" + std::to_string(r.s_topology) +
+                   ",\"s_topology_eff\":" + std::to_string(r.s_topology_eff) +
+                   ",\"s_runtime\":" + std::to_string(r.s_runtime) +
+                   ",\"t3_parallel_ok\":" + std::string(r.t3_parallel_ok ? "true" : "false") +
+                   ",\"hysteresis_held\":" + std::string(r.hysteresis_held ? "true" : "false") +
+                   ",\"dwell_turns\":" + std::to_string(r.dwell_turns) +
+                   ",\"signals\":{\"word_count\":" + std::to_string(r.word_count) +
+                   ",\"req_items\":" + std::to_string(r.req_items) +
+                   ",\"ref_count\":" + std::to_string(r.ref_count) +
+                   ",\"mentioned_files\":" + std::to_string(r.mentioned_files) +
+                   ",\"matched_deep\":" + std::to_string(r.matched_deep) +
+                   ",\"explicit_parallel_intent\":" + std::string(r.explicit_parallel_intent ? "true" : "false") +
+                   "},\"duration_ms\":" + fmt_num(dur_ms) + "}";
+        };
+
+        const double freq_ms = GetQpcFreqMs();
+        const JsonValue* batch_arr = nullptr;
+        if (root.type == JsonValue::Type::Array) {
+            batch_arr = &root;
+        } else if (root.type == JsonValue::Type::Object) {
+            if (const JsonValue* b = root.Find("batch"); b && b->type == JsonValue::Type::Array) {
+                batch_arr = b;
+            }
+        }
+        if (batch_arr) {
+            std::vector<double> durs;
+            durs.reserve(batch_arr->arr_val.size());
+            std::string out = "{\"ok\":true,\"results\":[";
+            double tot_ms = 0.0;
+            for (size_t i = 0; i < batch_arr->arr_val.size(); ++i) {
+                const JsonValue& item = batch_arr->arr_val[i];
+                ComplexityInput cin = (item.type == JsonValue::Type::Object) ? parse_one(item) : ComplexityInput{};
+                int64_t t0 = GetQpcNow();
+                ComplexityResult r = ClassifyComplexityNative(cin);
+                double ms = static_cast<double>(GetQpcNow() - t0) / freq_ms;
+                durs.push_back(ms);
+                tot_ms += ms;
+                if (i > 0) out.push_back(',');
+                out.append(fmt_res(r, ms));
+            }
+            std::sort(durs.begin(), durs.end());
+            double p50 = durs.empty() ? 0.0 : durs[durs.size() / 2];
+            double p95 = durs.empty() ? 0.0 : durs[std::min(durs.size() - 1, (durs.size() * 95) / 100)];
+            out.append("],\"count\":" + std::to_string(durs.size()) +
+                       ",\"p50_ms\":" + fmt_num(p50) +
+                       ",\"p95_ms\":" + fmt_num(p95) +
+                       ",\"total_ms\":" + fmt_num(tot_ms) + "}");
+            WriteStdoutRaw(out);
+            return 0;
+        }
+        if (root.type == JsonValue::Type::Object) {
+            ComplexityInput cin = parse_one(root);
+            int64_t t0 = GetQpcNow();
+            ComplexityResult r = ClassifyComplexityNative(cin);
+            double ms = static_cast<double>(GetQpcNow() - t0) / freq_ms;
+            WriteStdoutRaw(fmt_res(r, ms));
+            return 0;
+        }
+        WriteStdoutRaw("{\"ok\":false,\"error\":\"invalid_payload\"}");
+        return 0;
+    }
+
     FastConfig cfg = LoadFastConfigFromPath(rp.config_path_utf8);
 
     if (mode_w == L"post_tool" || mode_w == L"post_tool_mutate" || mode_w == L"PostToolUse") {
@@ -11105,8 +13832,8 @@ int RunInner(int argc, wchar_t** argv) {
     }
 
     if (mode_w == L"stop" || mode_w == L"Stop") {
-        // Zero-overhead fast-exit (<2 ms, 0 DB/file I/O, 0 Python spawns) when not in Admin mode!
-        if (!cfg.parse_error && (!cfg.enabled || cfg.autonomy.mode != AutonomyMode::Admin)) {
+        // Zero-overhead fast-exit (<2 ms, 0 DB/file I/O, 0 Python spawns) when BOTH Admin & UltraCode are OFF!
+        if (!cfg.parse_error && (!cfg.enabled || (cfg.autonomy.mode != AutonomyMode::Admin && !cfg.ultracode.enabled))) {
             WriteStdoutRaw("{}");
             return 0;
         }
@@ -11116,7 +13843,7 @@ int RunInner(int argc, wchar_t** argv) {
             }
             return 0;
         }
-        StopEvalResult sres = EvaluateAdminStopHookFast(stdin_buf, stdin_truncated, rp, cfg);
+        StopEvalResult sres = EvaluateUnifiedStopHookFast(stdin_buf, stdin_truncated, rp, cfg);
         if (sres.should_continue) {
             WriteStdoutRaw("{\"decision\":\"continue\",\"reason\":" + JsonQuoteString(sres.reason) + "}");
         } else {
@@ -11153,7 +13880,7 @@ int RunInner(int argc, wchar_t** argv) {
     }
 
     if (mode_w == L"pre_invocation" || mode_w == L"PreInvocation") {
-        PreInvResult pres = TryPreInvocationFastPassV11(stdin_buf, stdin_truncated, rp.state_db_utf8, rp.ace_db_utf8, cfg);
+        PreInvResult pres = TryPreInvocationFastPassV12(stdin_buf, stdin_truncated, rp.state_db_utf8, rp.ace_db_utf8, cfg);
         if (pres.handled) {
             WriteStdoutRaw(pres.out_json);
             return 0;
@@ -11167,7 +13894,7 @@ int RunInner(int argc, wchar_t** argv) {
     if (mode_w == L"post_invocation" || mode_w == L"PostInvocation") {
         if (TryPostInvocationFastPass(stdin_buf, stdin_truncated, cfg)) {
             if (cfg.autonomy.mode == AutonomyMode::Admin && cfg.autonomy.post_invocation_fallback) {
-                StopEvalResult sres = EvaluateAdminStopHookFast(stdin_buf, stdin_truncated, rp, cfg);
+                StopEvalResult sres = EvaluateUnifiedStopHookFast(stdin_buf, stdin_truncated, rp, cfg);
                 if (sres.should_continue) {
                     WriteStdoutRaw("{\"terminationBehavior\":\"force_continue\",\"injectSteps\":[{\"systemMessage\":{\"systemMessage\":" +
                                    JsonQuoteString(sres.reason) + "}}]}");

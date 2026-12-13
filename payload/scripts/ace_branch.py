@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""AntiLimity v0.1.3 (ACE) Branch-and-Merge Isolation Engine.
+"""AntiLimity v0.1.4 (ACE) Branch-and-Merge Isolation Engine.
 
 Provides deterministic workspace isolation, persistent SQLite audit ledger,
 6-gate 0-token merge validation (including pure-Python 3-way line merge and
@@ -3883,23 +3883,34 @@ def verify_and_maybe_merge(
     dry_run: bool = False,
     cleanup_workspace: bool = True,
     cid: str = "",
+    conflict_mode: str = "fail",
+    skip_admin_checkpoint: bool = False,
+    workstream_id: str = "",
 ) -> dict[str, Any]:
     """Frozen Section 4.6 one-shot CoW/worktree lifecycle: capture diff -> fail-closed verify -> optional atomic merge.
 
     Collapses multi-turn `diff` -> `verify` -> `merge` into a single turn with zero `.pyc` drift
-    and full Gate-1..6 rollback integrity.
+    and full Gate-1..6 rollback integrity. Passing `dry_run=True` executes Gate-1/1.5/2/3 pre-flight
+    validation without mutating any primary workspace files.
     """
     t0 = time.perf_counter()
+    ws_id = str(workstream_id or "").strip()
     row = get_branch(branch_id)
     if not row:
-        return {
+        res_nf: dict[str, Any] = {
             "ok": False,
             "branch_id": branch_id,
             "verified": False,
             "merged": False,
             "verify_rc": None,
+            "merged_files": [],
+            "conflicts": [],
+            "admin_checkpoint_id": "",
             "error": f"branch not found: {branch_id}",
         }
+        if ws_id:
+            res_nf["workstream_id"] = ws_id
+        return res_nf
 
     eff_cmd = str(verify_cmd or "").strip() or str(row.get("verify_cmd") or "").strip()
     ver_res: dict[str, Any] = {
@@ -3919,7 +3930,7 @@ def verify_and_maybe_merge(
             allow_repo_root_placeholder=False,
         )
         if int(ver_res.get("verify_rc", -1)) != 0:
-            return {
+            res_vf: dict[str, Any] = {
                 "ok": False,
                 "branch_id": branch_id,
                 "verified": False,
@@ -3928,15 +3939,21 @@ def verify_and_maybe_merge(
                 "verify_rc": ver_res.get("verify_rc"),
                 "verify_output": str(ver_res.get("verify_output") or "")[-2000:],
                 "verify_duration_ms": ver_res.get("duration_ms", 0.0),
+                "merged_files": [],
+                "conflicts": [],
+                "admin_checkpoint_id": "",
                 "merge_result": None,
                 "error": f"verify_cmd failed with rc={ver_res.get('verify_rc')}; merge not attempted",
                 "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
             }
+            if ws_id:
+                res_vf["workstream_id"] = ws_id
+            return res_vf
     else:
         capture_branch_diff(branch_id)
 
-    if not auto_merge:
-        return {
+    if not auto_merge and not dry_run:
+        res_vo: dict[str, Any] = {
             "ok": True,
             "branch_id": branch_id,
             "verified": True,
@@ -3946,9 +3963,15 @@ def verify_and_maybe_merge(
             "verify_rc": ver_res.get("verify_rc", 0),
             "verify_output": str(ver_res.get("verify_output") or "")[-2000:],
             "verify_duration_ms": ver_res.get("duration_ms", 0.0),
+            "merged_files": [],
+            "conflicts": [],
+            "admin_checkpoint_id": "",
             "merge_result": None,
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
+        if ws_id:
+            res_vo["workstream_id"] = ws_id
+        return res_vo
 
     merge_res = merge_branch(
         branch_id,
@@ -3956,7 +3979,10 @@ def verify_and_maybe_merge(
         dry_run=dry_run,
         cleanup_workspace=cleanup_workspace,
         timeout=float(timeout),
+        conflict_mode=conflict_mode,
         cid=cid,
+        skip_admin_checkpoint=skip_admin_checkpoint,
+        workstream_id=ws_id,
     )
     out_vmm: dict[str, Any] = {
         "ok": bool(merge_res.get("ok")),
@@ -3969,13 +3995,15 @@ def verify_and_maybe_merge(
         "verify_output": str(ver_res.get("verify_output") or "")[-1500:],
         "verify_duration_ms": ver_res.get("duration_ms", 0.0),
         "merged_files": merge_res.get("merged_files", []),
+        "conflicts": merge_res.get("conflicts", []),
+        "admin_checkpoint_id": str(merge_res.get("admin_checkpoint_id") or ""),
         "diff_stat": merge_res.get("diff_stat", ""),
         "merge_result": merge_res,
         "error": merge_res.get("error", "") if not merge_res.get("ok") else "",
         "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
     }
-    if merge_res.get("admin_checkpoint_id"):
-        out_vmm["admin_checkpoint_id"] = merge_res["admin_checkpoint_id"]
+    if ws_id:
+        out_vmm["workstream_id"] = ws_id
     return out_vmm
 
 
@@ -4031,38 +4059,51 @@ def merge_branch(
     conflict_mode: str = "fail",
     cid: str = "",
     skip_admin_checkpoint: bool = False,
+    workstream_id: str = "",
 ) -> dict[str, Any]:
     """Run the 6-Gate Deterministic 0-Token Merge Gate (with pure-Python 3-way merge & Gate 1.5 AST syntax gate).
 
     `conflict_mode`:
       - `"fail"` (default): atomic abort at Gate 1 with structured conflict hunks (`0` primary files modified).
       - `"markers"`: write standard `<<<<<<<`/`=======`/`>>>>>>>` markers for text conflicts (binary/delete conflicts still abort safely).
+    `workstream_id`:
+      - Optional UltraCode workstream identifier (`""` by default, zero overhead when UltraCode is OFF).
     When `verify_cmd` is non-empty, executes fail-closed `run_branch_verify` first
     and executes Gate-4 atomic merge ONLY on pass (`verify_rc == 0`).
     """
     t0 = time.perf_counter()
+    ws_id = str(workstream_id or "").strip()
+
+    def _with_meta(payload: dict[str, Any]) -> dict[str, Any]:
+        payload.setdefault("merged_files", [])
+        payload.setdefault("conflicts", [])
+        payload.setdefault("admin_checkpoint_id", "")
+        if ws_id:
+            payload["workstream_id"] = ws_id
+        return payload
+
     cmode = str(conflict_mode or "fail").strip().lower()
     if cmode not in ("fail", "markers"):
-        return {
+        return _with_meta({
             "ok": False,
             "gate": 0,
             "branch_id": branch_id,
             "error": f"invalid conflict_mode '{conflict_mode}' (expected 'fail' or 'markers')",
-        }
+        })
     row = get_branch(branch_id)
     if not row:
-        return {"ok": False, "gate": 0, "branch_id": branch_id, "error": f"branch not found: {branch_id}"}
+        return _with_meta({"ok": False, "gate": 0, "branch_id": branch_id, "error": f"branch not found: {branch_id}"})
 
     if row["status"] not in ("active", "ready", "conflict"):
-        return {
+        return _with_meta({
             "ok": False,
             "gate": 0,
             "branch_id": branch_id,
             "status": row["status"],
             "error": f"cannot merge branch with status='{row['status']}'",
-        }
+        })
     if row["isolation_kind"] == "readonly":
-        return {"ok": False, "gate": 0, "branch_id": branch_id, "error": "cannot merge readonly investigate branch"}
+        return _with_meta({"ok": False, "gate": 0, "branch_id": branch_id, "error": "cannot merge readonly investigate branch"})
 
     # Capture latest diff deterministically
     diff_info = capture_branch_diff(branch_id)
@@ -4080,35 +4121,35 @@ def merge_branch(
 
     # ---------- GATE 2A: Patch Non-Empty & Path Traversal Sanity ----------
     if not changed_files or not patch_diff.strip():
-        return {
+        return _with_meta({
             "ok": False,
             "gate": 2,
             "branch_id": branch_id,
             "error": "empty diff: branch made zero file changes",
-        }
+        })
 
     for rel in changed_files:
         if has_unsafe_win_name_or_ads(rel):
-            return {
+            return _with_meta({
                 "ok": False,
                 "gate": 2,
                 "branch_id": branch_id,
                 "error": f"SEC-1 path-jail violation: unsafe Windows name or ADS '{rel}'",
-            }
+            })
         target_abs = os.path.abspath(os.path.join(repo_root, rel.replace("/", os.sep)))
         validated = _safe_relpath_posix(target_abs, repo_root)
         if validated != rel:
-            return {
+            return _with_meta({
                 "ok": False,
                 "gate": 2,
                 "branch_id": branch_id,
                 "error": f"path-jail violation: unsafe path '{rel}' outside repo_root",
-            }
+            })
 
     # ---------- GATE 2B: Secret Pattern Scan ----------
     secret_hits = _scan_secrets_in_diff(patch_diff)
     if secret_hits and not force:
-        return {
+        return _with_meta({
             "ok": False,
             "gate": 2,
             "branch_id": branch_id,
@@ -4118,7 +4159,7 @@ def merge_branch(
                 f"(first: {secret_hits[0]['file']}:L{secret_hits[0]['line']} [{secret_hits[0]['pattern']}]); "
                 "redact secret or pass force=True"
             ),
-        }
+        })
 
     # ---------- GATE 1: 3-Way Conflict & Drift Check ----------
     # Planned operations: rel -> ("write", bytes) | ("delete", None)
@@ -4157,12 +4198,12 @@ def merge_branch(
                 timeout=15.0,
             )
             if c_proc.returncode != 0:
-                return {
+                return _with_meta({
                     "ok": False,
                     "gate": 1,
                     "branch_id": branch_id,
                     "error": f"git commit-tree failed: {c_proc.stderr.decode('utf-8', errors='replace').strip()}",
-                }
+                })
             branch_oid = c_proc.stdout.decode("utf-8", errors="replace").strip()
             mt_proc = _run_git(
                 ["-C", repo_root, "merge-tree", "--write-tree", f"--merge-base={base_oid}", "HEAD", branch_oid],
@@ -4196,7 +4237,7 @@ def merge_branch(
                     else:
                         blob = _git_blob_at(repo_root, merged_tree, rel)
                         if blob is None:
-                            return {"ok": False, "gate": 1, "branch_id": branch_id, "error": f"missing merged blob: {rel}"}
+                            return _with_meta({"ok": False, "gate": 1, "branch_id": branch_id, "error": f"missing merged blob: {rel}"})
                         planned_ops[rel] = ("write", blob)
                         base_bytes_map[rel] = _git_blob_at(repo_root, base_oid, rel)
         else:
@@ -4270,7 +4311,7 @@ def merge_branch(
                 status="conflict",
                 reasoning_summary=f"Merge conflict in {len(conflicts)} file(s): " + "; ".join(c["reason"] for c in conflicts[:4]),
             )
-        return {
+        return _with_meta({
             "ok": False,
             "gate": 1,
             "branch_id": branch_id,
@@ -4279,7 +4320,7 @@ def merge_branch(
             "conflict_mode": cmode,
             "conflicts": conflicts,
             "error": f"merge conflict in {len(conflicts)} file(s)",
-        }
+        })
 
     # ---------- GATE 1.5: Pre-Merge AST / Syntax Validation ----------
     if not force:
@@ -4289,7 +4330,7 @@ def merge_branch(
             skip_rels=marker_conflict_files,
         )
         if syntax_errors:
-            return {
+            return _with_meta({
                 "ok": False,
                 "gate": 1.5,
                 "branch_id": branch_id,
@@ -4299,7 +4340,7 @@ def merge_branch(
                     f"Gate 1.5 AST/syntax validation failed on {len(syntax_errors)} file(s): "
                     + "; ".join(syntax_errors[:4])
                 ),
-            }
+            })
 
     # ---------- GATE 3: Verification (`verify_cmd`, bound to exact current patch hash + drift check) ----------
     explicit_verify = str(verify_cmd or "").strip()
@@ -4330,7 +4371,7 @@ def merge_branch(
         )
         verify_rc = verify_res["verify_rc"]
         if verify_rc != 0:
-            return {
+            return _with_meta({
                 "ok": False,
                 "gate": 3,
                 "branch_id": branch_id,
@@ -4338,22 +4379,23 @@ def merge_branch(
                 "verify_rc": verify_rc,
                 "verify_output": verify_res["verify_output"][-2000:],
                 "error": f"verify_cmd failed with rc={verify_rc}; merge blocked",
-            }
+            })
         row = get_branch(branch_id) or row
         verified_sha = str(row.get("verify_patch_sha256") or "")
 
     if dry_run:
-        return {
+        return _with_meta({
             "ok": True,
             "dry_run": True,
             "branch_id": branch_id,
             "merge_strategy": merge_strategy,
             "gates_passed": [1, 2, 3],
             "files": sorted(planned_ops.keys()),
+            "conflicts": marker_conflicts,
             "diff_stat": diff_info["diff_stat"],
             "verify_rc": verify_rc,
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-        }
+        })
 
     # ---------- GATE 4: SEC-1 TOCTOU Re-Verify + Atomic Apply + Exact `revert_diff` & Backup ----------
     # Re-verify verify_patch_sha256 against ACTUAL staged/worktree bytes right before Gate 4 apply (SEC-1 TOCTOU!)
@@ -4363,12 +4405,12 @@ def merge_branch(
             (recheck_diff.get("patch_diff") or "").encode("utf-8", errors="replace")
         ).hexdigest()
         if recheck_sha != verified_sha:
-            return {
+            return _with_meta({
                 "ok": False,
                 "gate": 4,
                 "branch_id": branch_id,
                 "error": "SEC-1 TOCTOU violation: staged branch bytes mutated after verify_cmd passed; merge aborted",
-            }
+            })
 
     # Re-verify EVERY target path has zero reparse/junction/symlink & valid relpath right before backup/apply
     for rel in sorted(planned_ops.keys()):
@@ -4376,12 +4418,12 @@ def merge_branch(
         try:
             _assert_no_reparse_path_under(prim_abs, repo_root)
         except PermissionError as exc:
-            return {
+            return _with_meta({
                 "ok": False,
                 "gate": 4,
                 "branch_id": branch_id,
                 "error": f"SEC-1 Gate-4 TOCTOU reparse/path violation on '{rel}': {exc}",
-            }
+            })
 
     revert_dir = ACE_BRANCHES_DIR / branch_id / "revert"
     _rmtree_force(revert_dir)
@@ -4394,6 +4436,8 @@ def merge_branch(
         "has_conflict_markers": bool(marker_conflicts),
         "files": {},
     }
+    if ws_id:
+        revert_manifest["workstream_id"] = ws_id
     revert_diff_chunks: list[str] = []
 
     for rel, (op_kind, new_bytes) in sorted(planned_ops.items()):
@@ -4481,11 +4525,10 @@ def merge_branch(
             "gate": 4,
             "branch_id": branch_id,
             "rolled_back": True,
+            "admin_checkpoint_id": admin_checkpoint_id,
             "error": f"atomic apply failed and rolled back cleanly: {exc}",
         }
-        if admin_checkpoint_id:
-            err_payload["admin_checkpoint_id"] = admin_checkpoint_id
-        return err_payload
+        return _with_meta(err_payload)
 
     # ---------- GATE 5: Persist `status='merged'` (or `'conflict'` with markers) + Mandatory `file_mutations` & Watcher Sync ----------
     final_branch_status = "conflict" if marker_conflicts else "merged"
@@ -4522,17 +4565,15 @@ def merge_branch(
         "conflict_mode": cmode,
         "has_conflict_markers": bool(marker_conflicts),
         "merged_files": applied_rels,
+        "conflicts": marker_conflicts,
+        "admin_checkpoint_id": admin_checkpoint_id,
         "mutations_recorded": mut_count,
         "diff_stat": diff_info["diff_stat"],
         "verify_rc": verify_rc,
         "cleaned_workspace": cleaned,
         "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
     }
-    if marker_conflicts:
-        result_payload["conflicts"] = marker_conflicts
-    if admin_checkpoint_id:
-        result_payload["admin_checkpoint_id"] = admin_checkpoint_id
-    return result_payload
+    return _with_meta(result_payload)
 
 
 def _cleanup_branch_temp_dirs(row: dict[str, Any], keep_revert: bool = True) -> bool:
@@ -5074,6 +5115,8 @@ def handle_branch_tool(args: dict[str, Any], meta: dict[str, Any] | None = None)
                     force=bool(args.get("force", False)),
                     dry_run=bool(args.get("dry_run", False)),
                     cid=str(meta.get("cid") or meta.get("root_cid") or ""),
+                    conflict_mode=str(args.get("conflict_mode") or "fail").strip().lower(),
+                    workstream_id=str(args.get("workstream_id") or "").strip(),
                 )
                 if not res.get("ok"):
                     return _clamp_text("ERROR: " + json.dumps(res, ensure_ascii=False))
@@ -5097,6 +5140,7 @@ def handle_branch_tool(args: dict[str, Any], meta: dict[str, Any] | None = None)
                 timeout=float(args.get("timeout") or 180.0),
                 conflict_mode=str(args.get("conflict_mode") or "fail").strip().lower(),
                 cid=str(meta.get("cid") or meta.get("root_cid") or ""),
+                workstream_id=str(args.get("workstream_id") or "").strip(),
             )
             if not res.get("ok"):
                 return _clamp_text("ERROR: " + json.dumps(res, ensure_ascii=False))
@@ -5137,7 +5181,7 @@ def handle_branch_tool(args: dict[str, Any], meta: dict[str, Any] | None = None)
 # -------------------- CLI Entrypoint --------------------
 
 def _cli_main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="ace_branch.py", description="AntiLimity v0.1.3 ACE Branch-and-Merge Isolation Engine")
+    parser = argparse.ArgumentParser(prog="ace_branch.py", description="AntiLimity v0.1.4 ACE Branch-and-Merge Isolation Engine")
     sub = parser.add_subparsers(dest="action", required=True)
 
     p_list = sub.add_parser("list", help="List/search branches")
@@ -5177,6 +5221,7 @@ def _cli_main(argv: list[str] | None = None) -> int:
     p_mrg.add_argument("--force", action="store_true")
     p_mrg.add_argument("--dry-run", action="store_true")
     p_mrg.add_argument("--conflict-mode", choices=["fail", "markers"], default="fail")
+    p_mrg.add_argument("--workstream-id", default="")
 
     p_rev = sub.add_parser("revert", help="Revert a merged branch")
     p_rev.add_argument("branch_id")
@@ -5220,6 +5265,7 @@ def _cli_main(argv: list[str] | None = None) -> int:
             "force": ns.force,
             "dry_run": ns.dry_run,
             "conflict_mode": ns.conflict_mode,
+            "workstream_id": ns.workstream_id,
         })
     elif ns.action == "revert":
         call_args.update({"branch_id": ns.branch_id, "force": ns.force})

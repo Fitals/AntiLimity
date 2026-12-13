@@ -1,10 +1,10 @@
 <!DOCTYPE html>
-<html lang="en" data-theme="dark">
+<html lang="en" data-theme="dark" data-ultracode="off">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="antilimity-ui-nonce" content="__ANTILIMITY_UI_NONCE__">
-<title>AntiLimity Admin Mode</title>
+<title>AntiLimity Admin &amp; UltraCode</title>
 <style>
 :root {
   --bg-1: var(--color-background-primary, #18181b);
@@ -32,6 +32,12 @@
   --bd-warn: var(--color-border-warning, rgba(251, 191, 36, 0.35));
   --bd-err: var(--color-border-danger, rgba(248, 113, 113, 0.4));
   --ring: var(--color-ring-primary, #818cf8);
+  --uc-accent: #8B5CF6;
+  --uc-fg: #A78BFA;
+  --uc-fg-bright: #C4B5FD;
+  --uc-bg: rgba(139, 92, 246, 0.16);
+  --uc-bd: rgba(167, 139, 250, 0.50);
+  --uc-glow: 0 0 0 1px rgba(139, 92, 246, 0.25), 0 4px 14px -4px rgba(139, 92, 246, 0.35);
   --font: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif);
   --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
 }
@@ -61,100 +67,130 @@ html[data-theme="light"] {
   --bd-warn: var(--color-border-warning, rgba(217, 119, 6, 0.3));
   --bd-err: var(--color-border-danger, rgba(220, 38, 38, 0.3));
   --ring: var(--color-ring-primary, #4f46e5);
+  --uc-accent: #7C3AED;
+  --uc-fg: #6D28D9;
+  --uc-fg-bright: #5B21B6;
+  --uc-bg: rgba(124, 58, 237, 0.10);
+  --uc-bd: rgba(124, 58, 237, 0.42);
+  --uc-glow: 0 0 0 1px rgba(124, 58, 237, 0.18), 0 4px 12px -4px rgba(124, 58, 237, 0.22);
 }
 *, *::before, *::after { box-sizing: border-box; }
 html, body { margin: 0; padding: 0; background: var(--bg-1); color: var(--fg-1); font-family: var(--font); font-size: 13px; line-height: 1.45; -webkit-font-smoothing: antialiased; }
 .shell { max-width: 780px; margin: 0 auto; padding: 14px 14px 28px; display: flex; flex-direction: column; gap: 12px; }
 .header { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
 .brand { display: flex; align-items: center; gap: 9px; min-width: 0; }
-.brand-icon { width: 28px; height: 28px; border-radius: 8px; background: var(--bg-2); border: 1px solid var(--bd-1); display: inline-flex; align-items: center; justify-content: center; color: var(--fg-1); flex-shrink: 0; }
-.brand-icon.is-admin { background: var(--bg-info); border-color: var(--bd-info); color: var(--fg-info); }
-.brand-title { font-size: 14px; font-weight: 600; letter-spacing: -0.01em; display: flex; align-items: center; gap: 6px; }
-.ver-tag { font-family: var(--mono); font-size: 11px; font-weight: 500; color: var(--fg-3); }
-.header-actions { display: flex; align-items: center; gap: 6px; }
-.pill { display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; letter-spacing: 0.01em; border: 1px solid var(--bd-1); background: var(--bg-2); color: var(--fg-2); white-space: nowrap; }
-.pill.ok { background: var(--bg-ok); border-color: var(--bd-ok); color: var(--fg-ok); }
-.pill.info { background: var(--bg-info); border-color: var(--bd-info); color: var(--fg-info); }
-.pill.warn { background: var(--bg-warn); border-color: var(--bd-warn); color: var(--fg-warn); }
-.pill.err { background: var(--bg-err); border-color: var(--bd-err); color: var(--fg-err); }
-.dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
-.btn { appearance: none; border: 1px solid var(--bd-1); background: var(--bg-2); color: var(--fg-1); font-family: var(--font); font-size: 12px; font-weight: 500; line-height: 1; padding: 6px 10px; border-radius: 6px; cursor: pointer; display: inline-flex; align-items: center; gap: 5px; transition: background 120ms ease, border-color 120ms ease; }
-.btn:hover:not(:disabled) { border-color: var(--fg-3); background: var(--bg-3); }
-.btn:focus-visible { outline: 2px solid var(--ring); outline-offset: 1px; }
-.btn:disabled { opacity: 0.45; cursor: not-allowed; }
-.btn.primary { background: var(--bg-info); border-color: var(--bd-info); color: var(--fg-info); }
-.btn.danger { background: var(--bg-err); border-color: var(--bd-err); color: var(--fg-err); }
-.btn.ghost { background: transparent; border-color: transparent; color: var(--fg-2); padding: 5px 7px; }
-.btn.ghost:hover:not(:disabled) { background: var(--bg-2); color: var(--fg-1); }
-.btn.sm { font-size: 11px; padding: 4px 8px; }
-.card { background: var(--bg-3); border: 1px solid var(--bd-2); border-radius: 12px; overflow: hidden; }
-.card-head { padding: 10px 12px; display: flex; align-items: center; justify-content: space-between; gap: 8px; border-bottom: 1px solid var(--bd-2); }
-.card-label { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; color: var(--fg-2); }
-.card-body { padding: 10px 12px; }
-.tier-list { display: flex; flex-direction: column; padding: 6px; gap: 2px; }
-.tier-row { appearance: none; width: 100%; text-align: left; border: 1px solid transparent; background: transparent; color: var(--fg-1); font-family: var(--font); border-radius: 8px; padding: 9px 10px; display: grid; grid-template-columns: 20px 1fr 18px; align-items: start; gap: 10px; cursor: pointer; transition: background 120ms ease, border-color 120ms ease; }
-.tier-row:hover { background: var(--bg-2); }
-.tier-row:focus-visible { outline: 2px solid var(--ring); outline-offset: -1px; }
-.tier-row.selected { background: var(--bg-2); border-color: var(--bd-1); }
-.tier-row.tier-admin { margin-top: 4px; border-top: 1px solid var(--bd-2); }
-.tier-row.tier-admin.selected { background: var(--bg-info); border-color: var(--bd-info); }
-.tier-ico { width: 18px; height: 18px; margin-top: 1px; color: var(--fg-2); display: inline-flex; align-items: center; justify-content: center; }
-.tier-row.selected .tier-ico { color: var(--fg-1); }
-.tier-row.tier-admin.selected .tier-ico { color: var(--fg-info); }
-.tier-main { min-width: 0; }
-.tier-title-line { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
-.tier-name { font-size: 13px; font-weight: 600; color: var(--fg-1); }
-.tier-desc { margin-top: 2px; font-size: 12px; color: var(--fg-2); line-height: 1.4; }
-.tier-check { width: 16px; height: 16px; margin-top: 2px; color: var(--fg-1); opacity: 0; display: inline-flex; align-items: center; justify-content: center; }
-.tier-row.selected .tier-check { opacity: 1; }
-.tier-row.tier-admin.selected .tier-check { color: var(--fg-info); }
-.honest-note { padding: 8px 12px 10px; border-top: 1px solid var(--bd-2); font-size: 11px; color: var(--fg-3); line-height: 1.4; }
-.banner { border-radius: 8px; padding: 9px 11px; font-size: 12px; display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; border: 1px solid var(--bd-1); background: var(--bg-2); }
-.banner.warn { background: var(--bg-warn); border-color: var(--bd-warn); color: var(--fg-warn); }
-.banner.err { background: var(--bg-err); border-color: var(--bd-err); color: var(--fg-err); }
-.banner.ok { background: var(--bg-ok); border-color: var(--bd-ok); color: var(--fg-ok); }
-.metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
-@media (max-width: 480px) { .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-.metric-box { background: var(--bg-2); border: 1px solid var(--bd-2); border-radius: 8px; padding: 8px 10px; }
-.metric-k { font-size: 11px; color: var(--fg-3); }
-.metric-v { margin-top: 2px; font-size: 15px; font-weight: 600; font-variant-numeric: tabular-nums; color: var(--fg-1); }
-.status-strip { margin-top: 8px; display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; font-size: 12px; color: var(--fg-2); }
-.code-chip { font-family: var(--mono); font-size: 11px; padding: 2px 6px; border-radius: 4px; background: var(--bg-2); border: 1px solid var(--bd-2); color: var(--fg-1); max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-details.drawer > summary { list-style: none; cursor: pointer; padding: 10px 12px; display: flex; align-items: center; justify-content: space-between; gap: 8px; user-select: none; }
-details.drawer > summary::-webkit-details-marker { display: none; }
-details.drawer[open] > summary { border-bottom: 1px solid var(--bd-2); }
-.chev { transition: transform 150ms ease; color: var(--fg-3); }
-details.drawer[open] .chev { transform: rotate(90deg); }
-.input-row { display: flex; gap: 6px; align-items: center; }
-.inp { flex: 1 1 auto; min-width: 0; background: var(--bg-1); border: 1px solid var(--bd-1); border-radius: 6px; color: var(--fg-1); font-family: var(--mono); font-size: 12px; padding: 6px 8px; }
-.inp:focus { outline: 2px solid var(--ring); outline-offset: -1px; border-color: transparent; }
-.root-list, .item-list { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
-.root-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 8px; border-radius: 6px; background: var(--bg-2); border: 1px solid var(--bd-2); }
-.root-path { font-family: var(--mono); font-size: 11.5px; color: var(--fg-1); word-break: break-all; }
-.immutable-lock { margin-top: 10px; padding: 8px 10px; border-radius: 8px; background: var(--bg-ok); border: 1px solid var(--bd-ok); display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
-.immutable-lock-main { display: flex; align-items: center; gap: 7px; color: var(--fg-ok); font-size: 12px; font-weight: 600; }
-.policy-grid { margin-top: 10px; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
-@media (max-width: 520px) { .policy-grid { grid-template-columns: 1fr; } }
-.toggle-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 7px 9px; border-radius: 6px; background: var(--bg-2); border: 1px solid var(--bd-2); cursor: pointer; }
-.toggle-row span { font-size: 12px; color: var(--fg-1); }
-.toggle-row input[type="checkbox"] { accent-color: var(--ring); width: 15px; height: 15px; cursor: pointer; }
-.sub-details { margin-top: 8px; font-size: 11.5px; color: var(--fg-2); }
-.sub-details summary { cursor: pointer; color: var(--fg-2); padding: 3px 0; }
-.prot-paths { margin-top: 6px; max-height: 120px; overflow: auto; padding: 6px 8px; border-radius: 6px; background: var(--bg-1); border: 1px solid var(--bd-2); font-family: var(--mono); font-size: 11px; color: var(--fg-3); line-height: 1.5; }
-.entry-card { padding: 8px 10px; border-radius: 8px; background: var(--bg-2); border: 1px solid var(--bd-2); display: flex; flex-direction: column; gap: 4px; }
-.entry-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
-.entry-id { font-family: var(--mono); font-size: 11.5px; font-weight: 600; color: var(--fg-1); }
-.entry-meta { font-size: 11px; color: var(--fg-3); display: flex; gap: 8px; flex-wrap: wrap; }
-.entry-body { font-size: 12px; color: var(--fg-2); word-break: break-word; }
-.tabs { display: inline-flex; gap: 4px; background: var(--bg-2); padding: 2px; border-radius: 6px; border: 1px solid var(--bd-2); }
-.tab-btn { appearance: none; border: none; background: transparent; color: var(--fg-2); font-family: var(--font); font-size: 11.5px; font-weight: 600; padding: 4px 9px; border-radius: 4px; cursor: pointer; }
-.tab-btn.active { background: var(--bg-1); color: var(--fg-1); }
-.empty-state { padding: 12px 8px; text-align: center; font-size: 12px; color: var(--fg-3); }
-.dec-form { margin-bottom: 8px; padding: 9px; border-radius: 8px; background: var(--bg-2); border: 1px solid var(--bd-2); display: flex; flex-direction: column; gap: 6px; }
-.hidden { display: none !important; }
-.busy-bar { height: 2px; width: 100%; background: transparent; overflow: hidden; border-radius: 2px; }
-.busy-bar.active::after { content: ""; display: block; width: 40%; height: 100%; background: var(--ring); animation: slide 1.1s linear infinite; }
-@keyframes slide { 0% { transform: translateX(-100%); } 100% { transform: translateX(350%); } }
+.brand-icon{width:28px;height:28px;border-radius:8px;background:var(--bg-2);border:1px solid var(--bd-1);display:inline-flex;align-items:center;justify-content:center;color:var(--fg-1);flex-shrink:0;transition:background .18s,border-color .18s,color .18s,box-shadow .18s}
+.brand-icon.is-admin{background:var(--bg-info);border-color:var(--bd-info);color:var(--fg-info)}
+.brand-title{font-size:14px;font-weight:600;letter-spacing:-.01em;display:flex;align-items:center;gap:6px}
+.ver-tag{font-family:var(--mono);font-size:11px;font-weight:500;color:var(--fg-3)}
+.header-actions{display:flex;align-items:center;gap:6px}
+.pill{display:inline-flex;align-items:center;gap:5px;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:600;letter-spacing:.01em;border:1px solid var(--bd-1);background:var(--bg-2);color:var(--fg-2);white-space:nowrap;transition:background .18s,border-color .18s,color .18s,box-shadow .18s}
+.pill.ok{background:var(--bg-ok);border-color:var(--bd-ok);color:var(--fg-ok)}
+.pill.info{background:var(--bg-info);border-color:var(--bd-info);color:var(--fg-info)}
+.pill.warn{background:var(--bg-warn);border-color:var(--bd-warn);color:var(--fg-warn)}
+.pill.err{background:var(--bg-err);border-color:var(--bd-err);color:var(--fg-err)}
+.dot{width:6px;height:6px;border-radius:50%;background:currentColor}
+.btn{appearance:none;border:1px solid var(--bd-1);background:var(--bg-2);color:var(--fg-1);font-family:var(--font);font-size:12px;font-weight:500;line-height:1;padding:6px 10px;border-radius:6px;cursor:pointer;display:inline-flex;align-items:center;gap:5px;transition:background .12s,border-color .12s}
+.btn:hover:not(:disabled){border-color:var(--fg-3);background:var(--bg-3)}
+.btn:focus-visible{outline:2px solid var(--ring);outline-offset:1px}
+.btn:disabled{opacity:.45;cursor:not-allowed}
+.btn.primary{background:var(--bg-info);border-color:var(--bd-info);color:var(--fg-info)}
+.btn.danger{background:var(--bg-err);border-color:var(--bd-err);color:var(--fg-err)}
+.btn.ghost{background:transparent;border-color:transparent;color:var(--fg-2);padding:5px 7px}
+.btn.ghost:hover:not(:disabled){background:var(--bg-2);color:var(--fg-1)}
+.btn.sm{font-size:11px;padding:4px 8px}
+.card{background:var(--bg-3);border:1px solid var(--bd-2);border-radius:12px;overflow:hidden}
+.card-head{padding:10px 12px;display:flex;align-items:center;justify-content:space-between;gap:8px;border-bottom:1px solid var(--bd-2)}
+.card-label{font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:.05em;color:var(--fg-2)}
+.card-body{padding:10px 12px}
+.tier-list{display:flex;flex-direction:column;padding:6px;gap:2px}
+.tier-row{appearance:none;width:100%;text-align:left;border:1px solid transparent;background:transparent;color:var(--fg-1);font-family:var(--font);border-radius:8px;padding:9px 10px;display:grid;grid-template-columns:20px 1fr 18px;align-items:start;gap:10px;cursor:pointer;transition:background .18s,border-color .18s,box-shadow .18s}
+.tier-row:hover{background:var(--bg-2)}
+.tier-row:focus-visible{outline:2px solid var(--ring);outline-offset:-1px}
+.tier-row.selected{background:var(--bg-2);border-color:var(--bd-1)}
+.tier-row.tier-admin{margin-top:4px;border-top:1px solid var(--bd-2)}
+.tier-row.tier-admin.selected{background:var(--bg-info);border-color:var(--bd-info)}
+.tier-ico{width:18px;height:18px;margin-top:1px;color:var(--fg-2);display:inline-flex;align-items:center;justify-content:center;transition:color .18s}
+.tier-row.selected .tier-ico{color:var(--fg-1)}
+.tier-row.tier-admin.selected .tier-ico{color:var(--fg-info)}
+.tier-main,.uc-main{min-width:0}
+.tier-title-line,.uc-title-line{display:flex;align-items:center;gap:7px;flex-wrap:wrap}
+.tier-name,.uc-name{font-size:13px;font-weight:600;color:var(--fg-1);transition:color .18s}
+.tier-desc,.uc-desc{margin-top:2px;font-size:12px;color:var(--fg-2);line-height:1.4}
+.tier-check{width:16px;height:16px;margin-top:2px;color:var(--fg-1);opacity:0;display:inline-flex;align-items:center;justify-content:center;transition:color .18s,opacity .18s}
+.tier-row.selected .tier-check{opacity:1}
+.tier-row.tier-admin.selected .tier-check{color:var(--fg-info)}
+.uc-divider{border:0;border-top:1px solid var(--bd-2);margin:2px 10px 6px}
+.uc-row{margin:0 6px 6px;padding:9px 10px;border-radius:8px;border:1px solid transparent;background:transparent;display:grid;grid-template-columns:20px 1fr auto;align-items:start;gap:10px;transition:background .18s,border-color .18s,box-shadow .18s}
+.uc-row:hover{background:var(--bg-2)}
+.uc-ico{width:18px;height:18px;margin-top:1px;color:var(--uc-fg);display:inline-flex;align-items:center;justify-content:center;transition:color .18s}
+.uc-switch{appearance:none;position:relative;width:38px;height:22px;margin-top:2px;padding:0;border-radius:999px;border:1px solid var(--bd-1);background:var(--bg-2);cursor:pointer;flex-shrink:0;transition:background .18s,border-color .18s}
+.uc-switch:focus-visible{outline:2px solid var(--uc-accent);outline-offset:2px}
+.uc-switch:disabled{opacity:.55;cursor:wait}
+.uc-switch[aria-checked="true"]{background:var(--uc-accent);border-color:var(--uc-accent)}
+.uc-knob{position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:var(--fg-1);transition:transform .18s,background .18s;pointer-events:none}
+.uc-switch[aria-checked="true"] .uc-knob{transform:translateX(16px);background:#fff}
+.uc-inline-spark{display:inline-flex;align-items:center;justify-content:center;color:var(--uc-fg);flex-shrink:0}
+.uc-telemetry{margin-top:9px;padding:8px 10px;border-radius:8px;background:var(--uc-bg);border:1px solid var(--uc-bd);display:flex;flex-direction:column;gap:6px}
+.uc-tel-top{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.uc-tel-label{display:inline-flex;align-items:center;gap:4px;font-size:11.5px;font-weight:600;color:var(--uc-fg-bright)}
+.uc-select{background:var(--bg-1);border:1px solid var(--uc-bd);border-radius:6px;color:var(--fg-1);font-family:var(--mono);font-size:11px;padding:2px 6px;cursor:pointer}
+.uc-select:focus-visible{outline:2px solid var(--uc-accent);outline-offset:1px}
+.uc-tel-mission{display:flex;align-items:baseline;gap:6px;font-size:11.5px;color:var(--fg-2);min-width:0}
+.uc-tel-k{color:var(--fg-3);font-weight:600;flex-shrink:0}
+.uc-tel-v{color:var(--fg-1);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+html[data-ultracode="on"] .brand-icon,html[data-ultracode="on"] #modePill,html[data-ultracode="on"] .tier-row.selected,html[data-ultracode="on"] .uc-row{background:var(--uc-bg);border-color:var(--uc-bd);box-shadow:var(--uc-glow)}
+html[data-ultracode="on"] .brand-icon,html[data-ultracode="on"] .tier-row.selected .tier-ico,html[data-ultracode="on"] .tier-row.selected .tier-check{color:var(--uc-fg)}
+html[data-ultracode="on"] #modePill,html[data-ultracode="on"] .tier-row.selected .tier-name,html[data-ultracode="on"] .uc-name{color:var(--uc-fg-bright)}
+html[data-ultracode="on"] .tier-row.selected .pill,html[data-ultracode="on"] .uc-badge{background:var(--uc-bg);border-color:var(--uc-bd);color:var(--uc-fg-bright)}
+html[data-ultracode="on"] .busy-bar.active::after{background:var(--uc-accent)}
+.honest-note{padding:8px 12px 10px;border-top:1px solid var(--bd-2);font-size:11px;color:var(--fg-3);line-height:1.4}
+.banner{border-radius:8px;padding:9px 11px;font-size:12px;display:flex;align-items:flex-start;justify-content:space-between;gap:8px;border:1px solid var(--bd-1);background:var(--bg-2)}
+.banner.warn{background:var(--bg-warn);border-color:var(--bd-warn);color:var(--fg-warn)}
+.banner.err{background:var(--bg-err);border-color:var(--bd-err);color:var(--fg-err)}
+.banner.ok{background:var(--bg-ok);border-color:var(--bd-ok);color:var(--fg-ok)}
+.metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px}
+@media(max-width:480px){.metrics{grid-template-columns:repeat(2,minmax(0,1fr))}}
+.metric-box{background:var(--bg-2);border:1px solid var(--bd-2);border-radius:8px;padding:8px 10px}
+.metric-k{font-size:11px;color:var(--fg-3)}
+.metric-v{margin-top:2px;font-size:15px;font-weight:600;font-variant-numeric:tabular-nums;color:var(--fg-1)}
+.status-strip{margin-top:8px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;font-size:12px;color:var(--fg-2)}
+.code-chip{font-family:var(--mono);font-size:11px;padding:2px 6px;border-radius:4px;background:var(--bg-2);border:1px solid var(--bd-2);color:var(--fg-1);max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+details.drawer>summary{list-style:none;cursor:pointer;padding:10px 12px;display:flex;align-items:center;justify-content:space-between;gap:8px;user-select:none}
+details.drawer>summary::-webkit-details-marker{display:none}
+details.drawer[open]>summary{border-bottom:1px solid var(--bd-2)}
+.chev{transition:transform .15s;color:var(--fg-3)}
+details.drawer[open] .chev{transform:rotate(90deg)}
+.input-row{display:flex;gap:6px;align-items:center}
+.inp{flex:1 1 auto;min-width:0;background:var(--bg-1);border:1px solid var(--bd-1);border-radius:6px;color:var(--fg-1);font-family:var(--mono);font-size:12px;padding:6px 8px}
+.inp:focus{outline:2px solid var(--ring);outline-offset:-1px;border-color:transparent}
+.root-list,.item-list{display:flex;flex-direction:column;gap:6px;margin-top:8px}
+.root-item{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 8px;border-radius:6px;background:var(--bg-2);border:1px solid var(--bd-2)}
+.root-path{font-family:var(--mono);font-size:11.5px;color:var(--fg-1);word-break:break-all}
+.immutable-lock{margin-top:10px;padding:8px 10px;border-radius:8px;background:var(--bg-ok);border:1px solid var(--bd-ok);display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.immutable-lock-main{display:flex;align-items:center;gap:7px;color:var(--fg-ok);font-size:12px;font-weight:600}
+.policy-grid{margin-top:10px;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}
+@media(max-width:520px){.policy-grid{grid-template-columns:1fr}}
+.toggle-row{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 9px;border-radius:6px;background:var(--bg-2);border:1px solid var(--bd-2);cursor:pointer}
+.toggle-row span{font-size:12px;color:var(--fg-1)}
+.toggle-row input[type="checkbox"]{accent-color:var(--ring);width:15px;height:15px;cursor:pointer}
+.sub-details{margin-top:8px;font-size:11.5px;color:var(--fg-2)}
+.sub-details summary{cursor:pointer;color:var(--fg-2);padding:3px 0}
+.prot-paths{margin-top:6px;max-height:120px;overflow:auto;padding:6px 8px;border-radius:6px;background:var(--bg-1);border:1px solid var(--bd-2);font-family:var(--mono);font-size:11px;color:var(--fg-3);line-height:1.5}
+.entry-card{padding:8px 10px;border-radius:8px;background:var(--bg-2);border:1px solid var(--bd-2);display:flex;flex-direction:column;gap:4px}
+.entry-top{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.entry-id{font-family:var(--mono);font-size:11.5px;font-weight:600;color:var(--fg-1)}
+.entry-meta{font-size:11px;color:var(--fg-3);display:flex;gap:8px;flex-wrap:wrap}
+.entry-body{font-size:12px;color:var(--fg-2);word-break:break-word}
+.tabs{display:inline-flex;gap:4px;background:var(--bg-2);padding:2px;border-radius:6px;border:1px solid var(--bd-2)}
+.tab-btn{appearance:none;border:none;background:transparent;color:var(--fg-2);font-family:var(--font);font-size:11.5px;font-weight:600;padding:4px 9px;border-radius:4px;cursor:pointer}
+.tab-btn.active{background:var(--bg-1);color:var(--fg-1)}
+.empty-state{padding:12px 8px;text-align:center;font-size:12px;color:var(--fg-3)}
+.dec-form{margin-bottom:8px;padding:9px;border-radius:8px;background:var(--bg-2);border:1px solid var(--bd-2);display:flex;flex-direction:column;gap:6px}
+.hidden{display:none!important}
+.busy-bar{height:2px;width:100%;background:transparent;overflow:hidden;border-radius:2px}
+.busy-bar.active::after{content:"";display:block;width:40%;height:100%;background:var(--ring);animation:slide 1.1s linear infinite}
+@keyframes slide{0%{transform:translateX(-100%)}100%{transform:translateX(350%)}}
 </style>
 </head>
 <body>
@@ -165,11 +201,11 @@ details.drawer[open] .chev { transform: rotate(90deg); }
       <div id="brandIcon" class="brand-icon" aria-hidden="true">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7 3v5c0 4.6-2.9 8.7-7 10-4.1-1.3-7-5.4-7-10V6l7-3z"/><path d="M8.5 13.5L9.5 9.5l2.5 2 2.5-2 1 4h-7z"/></svg>
       </div>
-      <div class="brand-title"><span>Admin Mode</span><span id="versionTag" class="ver-tag">v0.1.3</span></div>
-      <span id="modePill" class="pill"><span class="dot"></span><span id="modePillText">Default</span></span>
+      <div class="brand-title"><span>Admin &amp; UltraCode</span><span id="versionTag" class="ver-tag">v0.1.4</span></div>
+      <span id="modePill" class="pill"><span class="dot"></span><span id="modePillText">Default</span><span id="modePillSpark" class="uc-inline-spark hidden" aria-hidden="true"><svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2l2.6 6.8L21.5 11.5l-6.9 2.7L12 21l-2.6-6.8L2.5 11.5l6.9-2.7L12 2z"/></svg></span></span>
     </div>
     <div class="header-actions">
-      <button id="attachCtxBtn" class="btn sm hidden" type="button" title="Attach active Admin Mode summary to your next message">Attach Scope</button>
+      <button id="attachCtxBtn" class="btn sm hidden" type="button" title="Attach active Admin & UltraCode summary to your next message">Attach Scope</button>
       <button id="refreshBtn" class="btn sm" type="button" title="Refresh state from AntiLimity">
         <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
         <span>Refresh</span>
@@ -193,7 +229,23 @@ details.drawer[open] .chev { transform: rotate(90deg); }
       <span id="epochTag" class="ver-tag">epoch 1</span>
     </div>
     <div id="tierList" class="tier-list" role="radiogroup" aria-label="Autonomy mode selector"></div>
-    <div class="honest-note">Antigravity's native host permission presets remain controlled in Antigravity Settings (host Deny &gt; Ask &gt; Allow rules always retain final authority). Selecting <strong>Admin</strong> activates AntiLimity's Autonomous Workspace Governance Overlay immediately on the next tool call.</div>
+    <hr class="uc-divider">
+    <div id="ucRow" class="uc-row">
+      <span class="uc-ico" aria-hidden="true">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2.5l2.4 6.1L20.5 11l-6.1 2.4L12 19.5l-2.4-6.1L3.5 11l6.1-2.4L12 2.5z"/><path d="M19 3.5v3M17.5 5h3M5 17.5v2.4M3.8 18.7h2.4"/></svg>
+      </span>
+      <div class="uc-main">
+        <div class="uc-title-line">
+          <span class="uc-name">UltraCode</span>
+          <span id="ucRowBadge" class="pill uc-badge">OFF</span>
+        </div>
+        <div class="uc-desc">Maximum adaptive intelligence, deep reasoning, advanced agent orchestration, and optimized execution for complex tasks.</div>
+      </div>
+      <button id="ultracodeToggle" class="uc-switch" type="button" role="switch" aria-checked="false" aria-label="Toggle UltraCode">
+        <span class="uc-knob"></span>
+      </button>
+    </div>
+    <div class="honest-note">Antigravity's native host permission presets remain controlled in Antigravity Settings (host Deny &gt; Ask &gt; Allow rules always retain final authority). Selecting <strong>Admin</strong> activates AntiLimity's Autonomous Workspace Governance Overlay immediately on the next tool call. <strong>UltraCode</strong> is an orthogonal intelligence and orchestration layer (SEC-12) that never alters or elevates Local Permissions.</div>
   </section>
 
   <section class="card" aria-label="Autonomy Status">
@@ -217,6 +269,26 @@ details.drawer[open] .chev { transform: rotate(90deg); }
         <span style="display:inline-flex;align-items:center;gap:6px;min-width:0;max-width:100%;">
           <span>Verify cmd:</span><span id="verifyCmdChip" class="code-chip">(auto-detect)</span>
         </span>
+      </div>
+      <div id="ucTelemetryStrip" class="uc-telemetry hidden" aria-label="UltraCode Telemetry">
+        <div class="uc-tel-top">
+          <span class="uc-tel-label"><span class="uc-inline-spark" aria-hidden="true"><svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2l2.6 6.8L21.5 11.5l-6.9 2.7L12 21l-2.6-6.8L2.5 11.5l6.9-2.7L12 2z"/></svg></span><span>UltraCode</span></span>
+          <span id="ucTierPill" class="pill uc-badge">T0 Direct</span>
+          <select id="ucTierPin" class="uc-select" aria-label="UltraCode tier routing" title="Pin complexity tier or leave on Auto">
+            <option value="">Tier: Auto</option>
+            <option value="T0">Pin T0</option>
+            <option value="T1">Pin T1</option>
+            <option value="T2">Pin T2</option>
+            <option value="T3">Pin T3</option>
+          </select>
+          <span id="ucCountsChip" class="code-chip">WS 0 &middot; Hyp 0 &middot; Rev 0</span>
+          <span id="ucThrashPill" class="pill ok">Clean</span>
+          <button id="resetThrashBtn" class="btn sm hidden" type="button">Reset Thrash</button>
+        </div>
+        <div class="uc-tel-mission">
+          <span class="uc-tel-k">Mission:</span>
+          <span id="ucMissionSummary" class="uc-tel-v">No active mission</span>
+        </div>
       </div>
     </div>
   </section>
@@ -298,9 +370,11 @@ details.drawer[open] .chev { transform: rotate(90deg); }
 (function () {
   "use strict";
   const PROTOCOL_VERSION = "2026-01-26";
-  const APP_INFO = { name: "AntiLimity Admin Mode", version: "0.1.3" };
+  const APP_INFO = { name: "AntiLimity Admin & UltraCode", version: "0.1.4" };
   const UI_NONCE = "__ANTILIMITY_UI_NONCE__";
   const MAX_INFLIGHT = 4;
+  const UC_TIER_LABELS = { T0: "T0 Direct", T1: "T1 Focused", T2: "T2 Deep", T3: "T3 Swarm" };
+  const UC_SPARK_SVG = '<svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2l2.6 6.8L21.5 11.5l-6.9 2.7L12 21l-2.6-6.8L2.5 11.5l6.9-2.7L12 2z"/></svg>';
   const MODES = [
     { id: "request_review", label: "Request Review", desc: "Every command requires approval.", icon: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7z"/><circle cx="12" cy="12" r="3"/></svg>' },
     { id: "default", label: "Default", desc: "Ask before sensitive operations.", icon: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>' },
@@ -399,10 +473,12 @@ details.drawer[open] .chev { transform: rotate(90deg); }
       return res;
     }).catch(function (err) { showToast(err && err.message ? err.message : "Action failed", "err"); });
   }
+  function posInt(v) { return Math.max(0, Math.trunc(Number(v) || 0)); }
   function buildPreviewState() {
     return {
-      ok: true, version: "0.1.3", mode: "default",
+      ok: true, version: "0.1.4", mode: "default",
       autonomy: { mode: "default", authorized_roots: [], protected_paths: [], allow_local_git: true, require_consent_for_external_push: true, forbid_os_elevation: true, auto_checkpoint_enabled: true, max_auto_recovery_attempts: 3, auto_verify_toolchain: true, max_auto_nudges_per_turn: 2, contract_epoch: 1 },
+      ultracode: { enabled: false, config_epoch: 1, max_tier: "T3", pinned_tier: "", never_elevate_permissions: true, tier: "T0", mission_goal: "", criteria_done: 0, criteria_total: 0, active_workstreams: 0, active_hypotheses: 0, reviews_count: 0, oscillation_count: 0, reread_thrash_count: 0, consecutive_errors: 0, pivot_required: false },
       immutable_protected_paths: [], verify_toolchain: null, checkpoints: [], decisions: [], recoveries: [],
       telemetry: { auto_approved_count: 0, blocked_ops_count: 0, edited_files_count: 0, recovery_attempts: 0, consecutive_errors: 0, auto_nudge_count: 0, phase: "PLAN", needs_verify: false }
     };
@@ -410,7 +486,11 @@ details.drawer[open] .chev { transform: rotate(90deg); }
   function applyPreview(args) {
     if (!currentState) currentState = buildPreviewState();
     const act = args && args.action;
+    const uc = currentState.ultracode || (currentState.ultracode = buildPreviewState().ultracode);
     if (act === "set_mode" && args.mode) { currentState.mode = args.mode; currentState.autonomy.mode = args.mode; currentState.autonomy.contract_epoch += 1; }
+    else if (act === "set_ultracode") { uc.enabled = Boolean(args.enabled); uc.config_epoch = Number(uc.config_epoch || 1) + 1; }
+    else if (act === "set_ultracode_policy") { if (typeof args.pinned_tier === "string") { uc.pinned_tier = args.pinned_tier; if (UC_TIER_LABELS[args.pinned_tier]) uc.tier = args.pinned_tier; } uc.config_epoch = Number(uc.config_epoch || 1) + 1; }
+    else if (act === "ultracode_reset_thrash") { uc.oscillation_count = 0; uc.consecutive_errors = 0; uc.reread_thrash_count = 0; uc.pivot_required = false; uc.pivot_reason = ""; }
     else if (act === "set_scope" || act === "update_policy") {
       (args.add_roots || []).forEach(function (r) { if (r && currentState.autonomy.authorized_roots.indexOf(r) < 0) currentState.autonomy.authorized_roots.push(r); });
       if (Array.isArray(args.remove_roots)) currentState.autonomy.authorized_roots = currentState.autonomy.authorized_roots.filter(function (r) { return args.remove_roots.indexOf(r) < 0; });
@@ -421,25 +501,58 @@ details.drawer[open] .chev { transform: rotate(90deg); }
   }
   function renderState(st) {
     if (!st || typeof st !== "object") return;
+    const hasAuto = Boolean(st.autonomy && typeof st.autonomy === "object");
+    const hasUc = Boolean(st.ultracode && typeof st.ultracode === "object");
+    if (!hasAuto && !hasUc) {
+      const errMsg = (st.action_result && st.action_result.error) || st.error;
+      if (errMsg) showToast(errMsg, "err");
+      if ($("ultracodeToggle")) $("ultracodeToggle").disabled = false;
+      return;
+    }
     currentState = st;
     const auto = st.autonomy || {}, tel = st.telemetry || {};
+    const uc = hasUc ? st.ultracode : {};
+    const isUc = uc.enabled === true;
     const mode = String(st.mode || auto.mode || "default"), isAdmin = mode === "admin";
     const roots = Array.isArray(auto.authorized_roots) ? auto.authorized_roots : [];
     const wsPaths = Array.isArray(st.workspace_paths) ? st.workspace_paths : [];
     const modeMeta = MODES.find(function (m) { return m.id === mode; }) || MODES[1];
+    const ucTier = UC_TIER_LABELS[uc.tier] ? String(uc.tier) : "T0";
 
-    $("versionTag").textContent = "v" + String(st.version || "0.1.3");
+    document.documentElement.dataset.ultracode = isUc ? "on" : "off";
+    $("versionTag").textContent = "v" + String(st.version || "0.1.4");
     $("brandIcon").classList.toggle("is-admin", isAdmin);
     $("modePill").className = "pill " + (isAdmin ? "info" : "");
-    $("modePillText").textContent = isAdmin ? "ADMIN ACTIVE" : modeMeta.label;
+    $("modePillText").textContent = isUc ? modeMeta.label : (isAdmin ? "ADMIN ACTIVE" : modeMeta.label);
+    $("modePillSpark").classList.toggle("hidden", !isUc);
     $("epochTag").textContent = "epoch " + String(auto.contract_epoch || 1);
+
+    const ucToggle = $("ultracodeToggle");
+    ucToggle.setAttribute("aria-checked", String(isUc));
+    ucToggle.disabled = false;
+    $("ucRowBadge").textContent = isUc ? ("ACTIVE \u00b7 " + ucTier) : "OFF";
 
     $("tierList").innerHTML = MODES.map(function (m) {
       const sel = m.id === mode, adm = m.id === "admin";
+      const spark = (sel && isUc) ? '<span class="uc-inline-spark" title="UltraCode Active">' + UC_SPARK_SVG + "</span>" : "";
       const badge = adm ? '<span class="pill ' + (sel ? "info" : "") + '">' + (sel ? "ACTIVE OVERLAY" : "OVERLAY") + "</span>" : "";
       return '<button type="button" class="tier-row' + (sel ? " selected" : "") + (adm ? " tier-admin" : "") + '" role="radio" aria-checked="' + String(sel) + '" data-mode="' + esc(m.id) + '">' +
-        '<span class="tier-ico" aria-hidden="true">' + m.icon + '</span><span class="tier-main"><span class="tier-title-line"><span class="tier-name">' + esc(m.label) + '</span>' + badge + '</span><div class="tier-desc">' + esc(m.desc) + '</div></span><span class="tier-check" aria-hidden="true">' + CHECK_SVG + '</span></button>';
+        '<span class="tier-ico" aria-hidden="true">' + m.icon + '</span><span class="tier-main"><span class="tier-title-line"><span class="tier-name">' + esc(m.label) + '</span>' + spark + badge + '</span><div class="tier-desc">' + esc(m.desc) + '</div></span><span class="tier-check" aria-hidden="true">' + CHECK_SVG + '</span></button>';
     }).join("");
+
+    $("ucTelemetryStrip").classList.toggle("hidden", !isUc);
+    $("ucTierPill").textContent = UC_TIER_LABELS[ucTier] || "T0 Direct";
+    const pinnedTier = String(uc.pinned_tier || "");
+    $("ucTierPin").value = UC_TIER_LABELS[pinnedTier] ? pinnedTier : "";
+    const goalRaw = String(uc.mission_goal || "").trim(), cDone = posInt(uc.criteria_done), cTot = posInt(uc.criteria_total);
+    const goalShort = goalRaw.length > 96 ? (goalRaw.slice(0, 93) + "...") : goalRaw;
+    $("ucMissionSummary").textContent = goalShort ? (goalShort + (cTot > 0 ? " (" + cDone + "/" + cTot + ")" : "")) : "No active mission";
+    $("ucMissionSummary").title = goalRaw || "No active mission";
+    $("ucCountsChip").textContent = "WS " + posInt(uc.active_workstreams) + " \u00b7 Hyp " + posInt(uc.active_hypotheses) + " \u00b7 Rev " + posInt(uc.reviews_count);
+    const oscCnt = posInt(uc.oscillation_count), ucErrs = posInt(uc.consecutive_errors), rrCnt = posInt(uc.reread_thrash_count), pivReq = Boolean(uc.pivot_required);
+    $("ucThrashPill").textContent = pivReq ? "Pivot Needed" : (oscCnt > 0 ? ("Oscillation (" + oscCnt + ")") : (rrCnt >= 3 ? "Reread Thrash" : (ucErrs > 0 ? ("Errors (" + ucErrs + ")") : "Clean")));
+    $("ucThrashPill").className = "pill " + (pivReq ? "err" : ((oscCnt > 0 || ucErrs > 0 || rrCnt >= 3) ? "warn" : "ok"));
+    $("resetThrashBtn").classList.toggle("hidden", !(pivReq || oscCnt > 0 || ucErrs > 0));
 
     const needRoot = isAdmin && roots.length === 0;
     $("emptyRootsWarn").classList.toggle("hidden", !needRoot);
@@ -536,10 +649,11 @@ details.drawer[open] .chev { transform: rotate(90deg); }
   $("refreshBtn").addEventListener("click", function () { callAdminAction({ action: "get_state" }); });
   $("attachCtxBtn").addEventListener("click", function () {
     if (!currentState || !hostCapabilities || !hostCapabilities.updateModelContext) return;
-    const auto = currentState.autonomy || {}, tel = currentState.telemetry || {};
-    const txt = "[AntiLimity Admin Context] mode=" + String(currentState.mode || "default") + " | phase=" + String(tel.phase || "PLAN") + " | roots=" + ((auto.authorized_roots || []).join(", ") || "(none)") + " | forbid_os_elevation=true";
+    const auto = currentState.autonomy || {}, tel = currentState.telemetry || {}, uc = currentState.ultracode || {};
+    const ucPart = uc.enabled === true ? (" | ultracode=ON(tier=" + String(uc.tier || "T0") + ")") : " | ultracode=OFF";
+    const txt = "[AntiLimity Context] mode=" + String(currentState.mode || "default") + ucPart + " | phase=" + String(tel.phase || "PLAN") + " | roots=" + ((auto.authorized_roots || []).join(", ") || "(none)") + " | forbid_os_elevation=true";
     sendRpc("ui/update-model-context", { content: [{ type: "text", text: txt }] })
-      .then(function () { showToast("Attached Admin Mode scope to your next message.", "ok"); })
+      .then(function () { showToast("Attached Admin & UltraCode scope to your next message.", "ok"); })
       .catch(function () { showToast("Host declined context attachment on this surface.", "warn"); });
   });
   $("quickLockBtn").addEventListener("click", function () {
@@ -547,6 +661,16 @@ details.drawer[open] .chev { transform: rotate(90deg); }
     if (p) callAdminAction({ action: "set_scope", add_roots: [p] });
   });
   $("resetRecBtn").addEventListener("click", function () { callAdminAction({ action: "reset_recovery" }); });
+  $("ultracodeToggle").addEventListener("click", function () {
+    const btn = $("ultracodeToggle");
+    const curOn = Boolean(currentState && currentState.ultracode && currentState.ultracode.enabled === true);
+    btn.disabled = true;
+    callAdminAction({ action: "set_ultracode", enabled: !curOn }).finally(function () { btn.disabled = false; });
+  });
+  $("ucTierPin").addEventListener("change", function () {
+    callAdminAction({ action: "set_ultracode_policy", pinned_tier: String($("ucTierPin").value || "") });
+  });
+  $("resetThrashBtn").addEventListener("click", function () { callAdminAction({ action: "ultracode_reset_thrash" }); });
   $("tierList").addEventListener("click", function (ev) {
     const b = ev.target.closest("button[data-mode]");
     if (b) { pendingRollbackId = ""; callAdminAction({ action: "set_mode", mode: b.getAttribute("data-mode") }); }

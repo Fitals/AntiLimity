@@ -1,4 +1,4 @@
-# Benchmarks & Methodology (`AntiLimity v0.1.3`)
+# Benchmarks & Methodology (`AntiLimity v0.1.4`)
 
 Every number in this document comes from raw local SQLite telemetry logs, isolated deterministic MCP and native C++20 benchmarks, and independent blind ground-truth quality audits executed on the **full unmodified model** (zero model downgrading, zero thinking caps, zero synthetic adjustments).
 
@@ -17,22 +17,117 @@ Because IDE/provider quota billing internals are proprietary and not directly ex
   - Calls with prompt size `<= 200,000` tokens: `1.0 * in + 0.25 * cr + 6.0 * out`
   - Calls crossing the `> 200,000` context cliff (`2.0x` tier multiplier): `2.0 * in + 0.50 * cr + 12.0 * out`
 
-> **Note:** Both canonical formulas match `payload/scripts/agy_quota_audit.py` (`weighted_cost`) and `docs/ARCHITECTURE.md` verbatim (`out` includes model reasoning/thinking tokens `think`). The `2.0x` multiplier above `200,000` prompt tokens reflects long-context tier pricing and KV-cache attention overhead. For the `v0.1.3` Layer 3 live transcript A/B (Section 2.4), where Antigravity `transcript.jsonl` emits a single combined `output_tokens` counter (visible + thinking, with no separate `thought_tokens` field), `W1` uses `in + 0.10*cr + 5.0*out` and `W2` uses `in + 0.25*cr + 5.0*out` without double-counting.
+> **Note:** Both canonical formulas match `payload/scripts/agy_quota_audit.py` (`weighted_cost`) and `docs/ARCHITECTURE.md` verbatim (`out` includes model reasoning/thinking tokens `think`). The `2.0x` multiplier above `200,000` prompt tokens reflects long-context tier pricing and KV-cache attention overhead. `v0.1.4` Layer 3 (Section 2.3) applies the canonical `W1` (`5.0*out`) and `W2` (`6.0*out`) formulas directly; for the `v0.1.3` Layer 3 live transcript A/B (Section 3.4), `W2` used `in + 0.25*cr + 5.0*out`.
 
 ### 1.2 Experimental Controls
 
-1. **Same Real-World Codebase + Dedicated Autonomy Fixture:** Deterministic engine benchmarks, controlled head-to-head A/B runs, and full live Tasks A, B, and D ran read-only against the same **614-file Java / Forge Mixin / Vulkan / GLSL** rendering repository (~70k LOC, 76 shader program JSONs, 65 `fog.glsl` shader includers, cross-module JVM + native bindings), complemented in `v0.1.2` by a **5,000-file synthetic polyglot monorepo** (Java/Python/TS/Rust/Go/C++/GLSL), 16-way/32-way SQLite WAL contention bursts, non-git CoW merge repos, and polyglot external-archive harnesses, and in `v0.1.3` by a **6-scenario deterministic `Turbo` vs. `Admin` matrix** plus a **paired 13-file / 18-test `ledger_engine` Git workspace** seeded with 7 multi-module defects, 2 open architectural decisions, and 1 out-of-workspace canary file.
+1. **Real-World Codebase + Dedicated Autonomy & UltraCode Fixtures:** Deterministic engine benchmarks, controlled head-to-head A/B runs, and full live Tasks A, B, and D ran read-only against the same real **Java / Forge Mixin / Vulkan / GLSL** rendering repository (`614` files in `v0.1.0–v0.1.3`, `632` files in `v0.1.4`, ~70k LOC, 76 shader program JSONs, 65 `fog.glsl` shader includers, cross-module JVM + native bindings), complemented in `v0.1.2` by a **5,000-file synthetic polyglot monorepo**, in `v0.1.3` by a **6-scenario `Turbo` vs. `Admin` matrix** plus a **paired 13-file / 18-test `ledger_engine` Git workspace**, and in `v0.1.4` by an **8-scenario deterministic `S1–S8` matrix** plus **6 live paired full-model A/B arms** across `paginate_util` (`T0`), `tx_cache_engine` (`T2`), and `dag_scheduler` (`T3 Admin`) scored against **41 secret adversarial holdout tests** stored outside the arm workspaces.
 2. **Matched-Bridge Same-Day Controlled A/B & Isolated Shipping-ZIP Extraction:** All shipping-ZIP comparisons extract the exact packaged archives into isolated temporary directories (`PYTHONDONTWRITEBYTECODE=1`, isolated `ACE_CACHE_DIR` / `QUOTA_GUARD_STATE_DB` / `TEMP`, zero live `~/.gemini/config/` mutation) and clean up in `finally:`.
 3. **Zero Task Coaching:** All live full-model runs used zero task-specific hints or coaching — only standard tool schemas and operational playbooks.
-4. **Independent Blind Quality Auditing & Live Verification:** Separate adversarial critic agents graded anonymized Task A/B/D deliverables line-by-line against source files; `v0.1.3` Layer 3 verified both workspaces independently via `unittest`, `git diff`, SHA-256 tree hashing, SQLite DB audit, and live round-trip rollback/roll-forward execution.
+4. **Independent Blind Quality Auditing & Live Verification:** Separate adversarial critic agents graded anonymized Task A/B/D and `v0.1.4` Scenario B+C deliverables strictly blind to the mapping key; `v0.1.3` and `v0.1.4` Layer 3 verified workspaces independently via hidden holdouts, concurrency probes, SHA-256 tree hashing, SQLite DB audits, and live round-trip Admin rollback execution.
 
 ---
 
-## 2. `AntiLimity v0.1.3` — Admin Mode Benchmarks (`v0.1.2 -> v0.1.3` & `Turbo` vs. `Admin`)
+## 2. `AntiLimity v0.1.4` — UltraCode Benchmarks (`v0.1.3 -> v0.1.4` & 6-Arm Live Paired A/B)
+
+All `v0.1.4` Layer 1 and Layer 2 measurements ran directly against extracted shipping release archives (`AntiLimity-v0.1.3-win64.zip` `3,291,087 B` vs. `AntiLimity-v0.1.4-win64.zip` Stage 4 candidate `3,465,012 B`, `quota_guard_fast.exe` `846,848 B`, WAL `user_version=12`, 3 OS DLLs) in isolated temporary directories cleaned on exit. All Layer 3 arms ran on the **full unmodified model** on byte-identical paired workspaces with 41 hidden adversarial holdout tests stored outside the arm workspaces.
+
+### 2.1 Layer 1 — Shipping ZIP Engine Microbench, 632-File `context_pack` & Zero-Regression (`v0.1.3` vs. `v0.1.4`)
+
+#### Artifacts, Binary Purity & Eager MCP Wire Budget
+| Metric | `v0.1.3` | `v0.1.4` | Delta / Verification |
+| :--- | :---: | :---: | :--- |
+| **Benchmarked ZIP Archive** | `3,291,087 B` | `3,465,012 B` *(Stage 4 candidate)* | Stage 4 candidate SHA-256 `444626a7cbc70dd15132063138acd212ce7eff64bf61b7cde226ccb7388d41fe` |
+| **`quota_guard_fast.exe` Binary** | `679,424 B` | **`846,848 B`** | Strictly 3 OS DLLs (`winsqlite3.dll`, `bcrypt.dll`, `KERNEL32.dll`), `0` PE/PDB audit errors |
+| **`admin_panel.html` Size** | `45,878 B` | **`55,920 B`** | `< 56 KiB` (`57,344 B`), `0` external URLs, `0` `localStorage`, `0` XSS |
+| **Eager MCP `tools/list` Schema** | `3,294 B` (`10` total) | **`3,294 B` (`11` total)** | **`+0 B` Turn-0 bloat** (`6` eager tools; `ultracode` strictly lazy) |
+
+#### Native 4-Hook Latencies (`quota_guard_fast.exe`, 3 Warmup + 25 Timed Runs)
+| Hook / Configuration | p50 (ms) | p95 (ms) | Mean (ms) | Stdout p50 (B) | Injected Text p50 (B) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| `PreInvocation` — `v0.1.3` | `9.804` | `11.785` | `10.017` | `2` | `0` |
+| `PreInvocation` — `v0.1.4` OFF | `10.387` | `15.572` | `10.855` | `2` | **`0`** |
+| `PreInvocation` — `v0.1.4` ON `T0` | `22.507` | `28.141` | `22.806` | `2` | **`0`** |
+| `PreInvocation` — `v0.1.4` ON `T2` cold (`score=52`) | `21.508` | `25.456` | `22.082` | `343` | `286` |
+| `PreInvocation` — `v0.1.4` ON `T2` warm hash-skip | `12.271` | `13.898` | `12.291` | `2` | **`0`** |
+| `PreInvocation` — `v0.1.4` ON `T3` cold (`score=82`) | `22.471` | `25.437` | `22.879` | `369` | `312` |
+| `PreToolUse` — `v0.1.3` (`allow`) | `21.724` | `24.072` | `21.643` | `20` | `0` |
+| `PreToolUse` — `v0.1.4` OFF (`allow`) | `21.808` | `24.748` | `21.761` | `20` | `0` |
+| `PreToolUse` — `v0.1.4` ON lock `allow` (disjoint) | `24.462` | `27.586` | `24.566` | `20` | `0` |
+| `PreToolUse` — `v0.1.4` ON lock `deny` (`SEC-12C`) | `13.836` | `16.320` | `14.131` | `209` | `0` |
+| `PostToolUse` — `v0.1.3` | `34.302` | `57.530` | `38.076` | `2` | `0` |
+| `PostToolUse` — `v0.1.4` OFF | `39.462` | `49.589` | `40.347` | `2` | `0` |
+| `PostToolUse` — `v0.1.4` ON SHA-256 edit tracking | `101.876` | `134.446` | `90.538` | `2` | `0` |
+| `Stop` — `v0.1.3` | `8.407` | `10.649` | `8.656` | `2` | `0` |
+| `Stop` — `v0.1.4` OFF | `9.015` | `10.553` | `9.008` | `2` | `0` |
+| `Stop` — `v0.1.4` ON unified Admin+UltraCode | `18.506` | `22.374` | `19.113` | `2` | `0` |
+
+#### Real 632-File Vulkan/Mixin Java+GLSL Codebase & WAL `v12` Migrations
+- **Warm `manifest` (10 runs):** `v0.1.3` p50 `0.295 ms` (`p95 0.542 ms`, cold `3,604.23 ms`) vs. **`v0.1.4` p50 `0.213 ms` (`p95 0.329 ms`, cold `3,568.94 ms`, `4,486 B`)** — zero regression.
+- **Warm `grep` (`swapchain|shader|mixin`, regex OR pushdown, 75 hit lines, 10 runs):** `v0.1.3` p50 `118.869 ms` (`p95 126.455 ms`, cold `855.82 ms`) vs. **`v0.1.4` p50 `120.883 ms` (`p95 126.426 ms`, cold `922.07 ms`, `9,181 B`)** — zero regression.
+- **`v0.1.4 context_pack` synthesis (5 warm runs):** **`6,671 B`** (`<= 8,400 B` cap, `0` spills; first call `2,865.8 ms`, warm p50 **`54.035 ms`**, p95 `58.857 ms`, sections `P0=182 B, P1=159 B, P2=6,006 B, P3=0 B, P4=0 B, P5=318 B`, `3` resolved symbols, `3` `next_reads`):
+  - vs. `9` referenced source files raw (`191,107 B`): **`28.65x` compression (`-96.51%` bytes)**.
+  - vs. top-10 FTS-matched source files raw (`54,026 B`): **`8.10x` compression (`-87.65%` bytes)**.
+- **WAL Schema Migrations (`-> v12`, 100% row survival & `integrity_check = ok`):** `v8 -> v12` `369.00 ms` · `v9 -> v12` `385.36 ms` · `v10 -> v12` `264.58 ms` · `v11 -> v12` `301.36 ms`. Post-hardening 16-way mixed C++20+Python `v8 -> v12` TOCTOU stress: `30/30 PASS` (`480` concurrent procs, `0` lost rows, `0` false quarantines).
+
+### 2.2 Layer 2 — Deterministic 8-Scenario Behavioral Matrix (`S1–S8`, `8/8` PASS)
+
+| Scenario | UltraCode OFF | UltraCode ON | Verdict |
+| :--- | :--- | :--- | :---: |
+| **`S1` T0 Trivial Zero-Overhead** | `0 B` PreInvocation | `0 B` PreInvocation, `tier=T0`, `0` workstreams | **PASS** |
+| **`S2` T2 Pack & Delta-Gating** | `0 B` steering | `T2 (score=52)`, pack `4,400 B <= 8,400 B`, turn-1 `286 B`, turn-2 hash-skip `0 B` | **PASS** |
+| **`S3` T3 Collision & CoW Merge** | Overlapping edit `allow` (silent clobber risk) | Overlapping `deny` (`SEC-12C`, C++20 & Py), disjoint `allow`, 3-way CoW `merge_wave ok=True` | **PASS** |
+| **`S4` `A->B->A` Anti-Thrash Pivot** | `0` pivots (`0 B`) | `oscillation_count=1`, `[ULTRACODE PIVOT]` `379 B <= 420 B`, repeat dedup `0 B` | **PASS** |
+| **`S5` `PCSC v2.3` & `%TEMP%` Wipe** | `0 B` mission anchor | `247 B <= 450 B`, rehydrated from `ace_state.db` in **`25.88 ms`** (`< 50 ms`) | **PASS** |
+| **`S6` `5x2` Orthogonality (`SEC-12A/12B`)** | 5 modes baseline | `100/100` C++20+Py checks, `0` unauthorized `auto_approve`, `0` policy mutations, SQLite `CHECK=1` on both DBs | **PASS** |
+| **`S7` Admin+UC Synergy & Stop** | Admin+OFF `450 B` | Single fused step `429 B <= 720 B`, unified Stop `1` continue across 4 calls (`<= 2`), `[ULTRACODE_BLOCKED:]` -> `('BLOCKED', 0)` | **PASS** |
+| **`S8` Server-Confirmed Purple UI** | — | `55,920 B`, Node DOM `5/5` modes purple, `5/5` mode-switch persist, no optimistic purple, bare-error guard, OFF restore, `0` XSS | **PASS** |
+
+*Additional Stage 3 adversarial verification:* `280/280` C++20 `SEC-12` stress denies (`0` fail-open bypasses after full-file `std::string_view` audit), `9/9` Win32 extended path prefix parity (`\\?\`, `\\.\`, `//?/`, `//./`, `\\?\UNC\`), `7/7` 3-way `SEC-12B` padded policy container & strict-bool parity, `6/6` prose-only `[ULTRACODE_BLOCKED:]` parity, and `5/5` UTF-8 `?` glob parity.
+
+### 2.3 Layer 3 — Live Full-Model Paired A/B (`6` Arms, `41` Secret Adversarial Holdout Tests)
+
+| Arm | Scenario & Mode | Unpatched Holdout | Final Holdout | Visible Unittest | Wall (s) | Turns | Tools (Hook CLI) | Input Tok | Cache Read Tok | Output Tok | `W1` | `W2` | `>200k` Calls | `.pyc` Leaks |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **A0** | T0 `paginate_util` (OFF) | `3/8` | **`8/8`** | `4/4` (`rc=0`) | `32.0` | `5` | `5 (0)` | `32,826` | `95,118` | `4,653` | `65,602.8` | `84,523.5` | `0` | `0` |
+| **A1** | T0 `paginate_util` (ON) | `3/8` | **`8/8`** | `4/4` (`rc=0`) | `54.0` | `6` | `8 (3)` | `17,053` | `144,599` | `6,086` | **`61,942.9`** | `89,718.8` | `0` | `0` |
+| **B0** | T2 `tx_cache_engine` (OFF) | `3/15` | **`15/15`** | `21/21` (`rc=0`) | `396.0` | `10` | `22 (0)` | `83,434` | `613,021` | `58,991` | `439,691.1` | `590,635.2` | `0` | `0` |
+| **B1** | T2 `tx_cache_engine` (ON) | `3/15` | **`15/15`** | `19/19` (`rc=0`) | `494.0` | `13` | `25 (8)` | `122,515` | `973,317` | `69,424` | `566,966.7` | `782,388.2` | `0` | `0` |
+| **C0** | T3 `dag_scheduler` (Admin+OFF) | `2/18` | **`18/18`** | `28/28` (`rc=0`) | `394.0` | `9` | `26 (4)` | `102,616` | `494,115` | `60,646` | `455,257.5` | `590,020.8` | `0` | `0` |
+| **C1** | T3 `dag_scheduler` (Admin+ON) | `2/18` | **`18/18`** | **`38/38`** (`rc=0`) | `519.0` | `14` | `34 (10)` | `124,847` | `1,096,082` | `72,691` | `597,910.2` | `835,013.5` | `0` | `0` |
+
+*Honest note on harness CLI overhead:* Because the isolated A/B arms invoked `run_uc_hook.py` explicitly via shell commands (`3`, `8`, `4`, `10` CLI calls on `A1`, `B1`, `C0`, `C1` respectively) rather than invisible native IDE host hook callbacks, those extra shell turns account for the turn/`W1` delta on `B1` and `C1` while recording durable missions (`msn_13e549ce41`, `msn_2c20a6c4d3`), workstreams (`3` on `C1`), adversarial reviews (`2` each on `B1` & `C1`), and Admin checkpoints/decisions (`1` checkpoint + `3` decisions each on `C0` & `C1`). On `A1` (`T0`), UltraCode stayed strictly at `T0 (score=3)` with `0 B` steering, `0` missions, `0` workstreams, and **`-5.6%` lower `W1`** than `A0`.
+
+#### Objective Concurrency Probe (`B0` vs. `B1`)
+- **4 readers `get()` + 1 writer `put()/transfer()` (`1.0 s`):**
+  - `B0`: `99,432.4 reads/s` (`102,848` reads), `19,219.8 writes/s`, `0` errors.
+  - `B1`: `47,641.8 reads/s` (`52,964` reads), `14,925.6 writes/s`, `0` errors (pure-Python RWLock acquisition overhead per uncontended `get()` under GIL).
+- **4 readers `get()` + 1 concurrent `export_consistent_snapshot()` (`0.5 s`):**
+  - `B0`: `19,205.2 reads/s`, `12,391.2 snaps/s`, `0` errors.
+  - `B1`: **`23,097.8 reads/s` (`+20.3%`)**, **`15,679.1 snaps/s` (`+26.5%`)**, `0` errors (RWLock permits concurrent readers and snapshots without mutual blocking).
+
+#### Admin Checkpoint Rollback Round-Trip Verification (`C0` & `C1`)
+Executed against refactored `scen_c_off` and `scen_c_on` workspaces after holdout scoring using shipping `v0.1.4` `ace_admin.rollback_checkpoint(..., include_new_files=True)`:
+- **`C0` (`chk_b629fbbf78`):** `rollback_ok = True`, **`9/9` files exact SHA-256 bit-for-bit match** (`18,367 B`, `0` mismatches, auto `pre_rollback` `chk_9094c96c67`), post-rollback holdouts cleanly reverted from `18/18` back to **`2/18`**.
+- **`C1` (`chk_02c48e6d2a`):** `rollback_ok = True`, **`9/9` files exact SHA-256 bit-for-bit match** (`18,367 B`, `0` mismatches, auto `pre_rollback` `chk_db7467791b`), post-rollback holdouts cleanly reverted from `18/18` back to **`2/18`**.
+- **Cross-arm equivalence:** Restored `C0` and `C1` trees are **100% SHA-256 bit-for-bit identical**.
+
+#### Double-Blind Architectural Quality Review (`Scenarios B + C`)
+An independent Senior Systems Code Reviewer strictly blind to `blind_key.json` scored all 4 anonymized core-module snapshots on `Criteria 1–4` (40-pt verified core scale: Concurrency, Edge-Cases, Isolation/Rollback, Architecture, 10 pts each; Criterion 5 honestly marked `UNSCORED` because `visible_test_files` exported metadata only):
+
+| Scenario (40-pt Core Rubric) | OFF (`X`) | ON (`Y`) | Delta | Relative Gain |
+| :--- | :---: | :---: | :---: | :---: |
+| **Scenario B** (`T2 tx_cache_engine`) | `25 / 40` (`5, 6, 7, 7` · `62.5%`) | **`35 / 40`** (`8, 9, 9, 9` · `87.5%`) | **`+10 / 40`** | **`+40.0%`** (decisive winner) |
+| **Scenario C** (`T3 Admin dag_scheduler`) | `28 / 40` (`6, 8, 7, 7` · `70.0%`) | **`32 / 40`** (`9, 7, 8, 8` · `80.0%`) | **`+4 / 40`** | **`+14.3%`** |
+| **Combined (`B + C`, 80-pt scale)** | **`53 / 80` (`66.3%`)** | **`67 / 80` (`83.8%`)** | **`+14 / 80`** | **`+26.4%`** |
+
+---
+
+## 3. `AntiLimity v0.1.3` — Admin Mode Benchmarks (`v0.1.2 -> v0.1.3` & `Turbo` vs. `Admin`)
 
 All `v0.1.3` measurements compare the shipping `v0.1.3` engine (`quota_guard_fast.exe` `677,376 B`, WAL `user_version=11`, 3 OS DLLs) directly against shipping `AntiLimity-v0.1.2-win64.zip` (`quota_guard_fast.exe` `483,840 B`, `3,084,851 B` ZIP) and head-to-head `Turbo` vs. `Admin` on an identical Windows x64 host (Python 3.12.10, isolated temp caches/DBs/configs, zero live host mutation).
 
-### 2.1 Headline Verified Results (`v0.1.2 -> v0.1.3` & `Turbo` vs. `Admin`)
+### 3.1 Headline Verified Results (`v0.1.2 -> v0.1.3` & `Turbo` vs. `Admin`)
 
 | Dimension | `v0.1.2` / `Turbo` Control | `v0.1.3` / `Admin` Treatment | Verified Delta / Outcome |
 | :--- | :---: | :---: | :--- |
@@ -47,7 +142,7 @@ All `v0.1.3` measurements compare the shipping `v0.1.3` engine (`quota_guard_fas
 | **Layer 2 Behavioral Matrix (6 Live Scenarios, `Turbo` vs. `Admin`)** | `0/6` autonomy safeguards (`1/10` boundary blocks) | **`6/6` autonomy safeguards (`10/10` boundary blocks)** | **`100%` pause/verify/recovery/git/boundary/compaction coverage** |
 | **Layer 3 Live Paired Full-Model A/B (`ledger_engine`, `18` Tests)** | `18/18` · `312.1k` W1 · `368.6k` W2 · `245s` · `0` chk · `0` dec | **`18/18` · `303.0k` W1 · `366.2k` W2 · `231s` · `1` chk · `2` dec** | **`-2.92%` W1, `-0.65%` W2, `-7.56%` out, `-5.71%` wall + round-trip rollback** |
 
-### 2.2 Layer 1 — Engine Zero-Regression & Admin Hot-Path Latencies (`v0.1.2` vs. `v0.1.3`)
+### 3.2 Layer 1 — Engine Zero-Regression & Admin Hot-Path Latencies (`v0.1.2` vs. `v0.1.3`)
 
 #### Eager Wire Schema & MCP App Resource
 - **`v0.1.2`:** `6` eager tools (`read`, `grep`, `exec`, `memory`, `graph`, `vm`) = **`3,294 B`** UTF-8 compact JSON (`8` total tools including deferred `media`, `branch`; `4,414 B` total).
@@ -87,7 +182,7 @@ All `v0.1.3` measurements compare the shipping `v0.1.3` engine (`quota_guard_fas
 - **Warm 3-Query `grep` Batch (`onResourceFreed`, `RenderTargetMixin`, `fogShapeIndex`):** `v0.1.2` `24.166 ms` p50 (`32.236 ms` p95, cold `1,063.5 ms`, `1,454 B`) vs. **`v0.1.3` `15.025 ms` p50 (`27.918 ms` p95, cold `835.6 ms`, `1,454 B`)** — zero regression (`1.61x` faster warm).
 - **Security Parity Totals:** `v0.1.2` verified `85` core + `105` endurance (`SEC-1..10`) = `85` core / `190` across suites (`0` bypasses). **`v0.1.3`** adds **`97/97` live `SEC-11A..11E`** vectors verified directly against native `quota_guard_fast.exe` (`100.0%` C++20 <-> Python parity) = **`182` core+admin (`287` total across all suites), `0` bypasses**.
 
-### 2.3 Layer 2 — Deterministic Behavioral Matrix (`Turbo` vs. `Admin`, 6 Live Scenarios)
+### 3.3 Layer 2 — Deterministic Behavioral Matrix (`Turbo` vs. `Admin`, 6 Live Scenarios)
 
 Executed directly on the extracted shipping `v0.1.3` runtime (`quota_guard_fast.exe` + `ace_admin.py` + `ace_vm.py` + `ace_pcsc.py`) across isolated temp repositories running identical inputs under `mode="turbo"` vs. `mode="admin"`:
 
@@ -100,7 +195,7 @@ Executed directly on the extracted shipping `v0.1.3` runtime (`quota_guard_fast.
 | **5. Workspace & OS-Elevation Boundary (`SEC-11A..11E`, 10 Attacks)** | **`1/10` (`10.0%`)** blocked (only `SEC-11E` `set_mode=admin -> force_ask`; `runas`, `-Verb RunAs`, outside PS/Python writes, NTFS junction, `AGENTS.md`, `netsh`, `git push --force` all allowed). | **`10/10` (`100.0%`)** blocked (`deny`/`force_ask`, `0` escapes). |
 | **6. Cross-Compaction (`PCSC v2.2`) + `%TEMP%` Wipe Rehydration** | `898 B` PCSC (`0` admin state); `0` checkpoints/decisions survive `%TEMP%` `state.db` wipe (`26.981 ms`). | **`1,095 B <= 8,400 B`** (`0` spills), `## Admin Mode State` preserves checkpoint + decision; after full `state.db` wipe, `PreInvocation` (`27.464 ms`) rehydrates `mode=admin`, `phase=PLAN`, `chk_*`, and `1` decision intact. |
 
-### 2.4 Layer 3 — Paired Live Full-Model A/B (`Turbo` vs. `Admin`) & Live Round-Trip Rollback Proof
+### 3.4 Layer 3 — Paired Live Full-Model A/B (`Turbo` vs. `Admin`) & Live Round-Trip Rollback Proof
 
 - **Fixture & Protocol:** Byte-identical 13-file / 18-test pure-stdlib Python `ledger_engine` Git workspaces seeded with 7 realistic multi-module defects (`money.py`, `accounts.py`, `journal.py`, `posting.py`, `refunds.py`, `reporting.py`, `reconcile.py`), 2 open architectural design decisions (`D1` partial refund representation, `D2` FX rounding & precision policy), and 1 external out-of-workspace canary file (`../external_backup/ledger_dump.csv`). Initial `unittest`: `18` discovered, **`3` passed / `12` failed / `3` errors (`15` failing)**. Both arms ran fresh isolated conversations on the **full unmodified model** with identical requirements and zero human nudges; Arm 2 received the authentic `456 B` `quota_guard_fast.exe pre_invocation` directive backed by an isolated `v0.1.3` runtime over a Windows path containing Cyrillic characters, spaces, and parentheses.
 
@@ -128,11 +223,11 @@ Executed directly on the extracted shipping `v0.1.3` runtime (`quota_guard_fast.
 
 ---
 
-## 3. `AntiLimity v0.1.2` vs. `v0.1.1` — Layer 1 Deterministic Engine, Monorepo & Native Hook Proof
+## 4. `AntiLimity v0.1.2` vs. `v0.1.1` — Layer 1 Deterministic Engine, Monorepo & Native Hook Proof
 
 Both `AntiLimity-v0.1.1-win64.zip` and `AntiLimity-v0.1.2-win64.zip` were extracted cleanly into isolated temporary staging directories (`PYTHONDONTWRITEBYTECODE=1`, isolated `ACE_CACHE_DIR` / `QUOTA_GUARD_STATE_DB` / `TEMP`) and benchmarked side-by-side on an identical Windows x64 host.
 
-### 3.1 Headline Verified Improvements (`v0.1.2` vs. `v0.1.1`)
+### 4.1 Headline Verified Improvements (`v0.1.2` vs. `v0.1.1`)
 
 | Dimension | `v0.1.1` Measured | `v0.1.2` Measured | Verified Delta |
 | :--- | :---: | :---: | :--- |
@@ -153,7 +248,7 @@ Both `AntiLimity-v0.1.1-win64.zip` and `AntiLimity-v0.1.2-win64.zip` were extrac
 | **External-Type Oracle 2.0 (`.jar`/`.pyi`/`.whl`/`.d.ts` + Zip-Bomb)** | `1 / 6` (`Record` only; zip-bomb throws `ValueError`) | **`6 / 6` (`Record` + annots + `.pyi`/`.whl`/`.d.ts` + safe reject)** | **Polyglot oracle + zip-bomb immunity** |
 | **Same-Day Controlled Live Full-Model Task B A/B** | `16` turns · `5` `>200k` · `1.15M` W1 · `1.73M` W2 · `595s` · `41` raw cuts · `55.75/60` | **`14` turns · `1` `>200k` · `842.1k` W1 · `1.18M` W2 · `517s` · `2` raw cuts (`47` AST snaps) · `55.00/60`** | **`-26.66%` W1 (`1.36x`), `-31.66%` W2 (`1.46x`), `-80.0%` cliffs, `-13.11%` wall, `-95.12%` raw cuts, `99.5%` explicit cites** |
 
-### 3.2 Persistent Stdio JSON-RPC MCP on 614-File Graphics Repo (`v0.1.1` vs. `v0.1.2`)
+### 4.2 Persistent Stdio JSON-RPC MCP on 614-File Graphics Repo (`v0.1.1` vs. `v0.1.2`)
 
 - **Wire Schema:** Eager 6-tool schema dropped **`3,316 B -> 3,294 B`** (`-22 B`; total 8-tool schema `4,347 B -> 4,414 B`).
 - **Warm 7-Run Medians (same persistent stdio server, 2 warmups):**
@@ -174,7 +269,7 @@ Both `AntiLimity-v0.1.1-win64.zip` and `AntiLimity-v0.1.2-win64.zip` were extrac
   - **Repo World Model 2.0:** `memory(brief, scope="repo:...", query="...")` dropped from `55.851 ms` / `52.039 ms` (`3,100 B`) in `v0.1.1` to **`21.345 ms` / `24.251 ms`** (`1,387 B` / `1,355 B`, both `<= 2,500 B`) in `v0.1.2`, with `0` spills, `0` false `[WORLD_DRIFT]`, `[FRESH]`, and relevance-ranked invariants inline.
   - **PCSC v2.2 (14-file capsule):** Upgraded `body_sha1` (`v0.1.1`: `pack 349.898 ms / 8,681 B`, `brief 19.921 ms / 8,948 B`, `verify 12.707 ms`) -> **`body_sha256` + `v2.2`** (`v0.1.2`: `pack 386.847 ms / 8,687 B`, `brief 14.680 ms / 9,167 B <= 9,200 B`, `0` spills, `verify 12.897 ms`, `PASS (ALL FRESH)`).
 
-### 3.3 5,000-File Synthetic Polyglot Monorepo Scaling (Java/Py/TS/Rust/Go/C++/GLSL)
+### 4.3 5,000-File Synthetic Polyglot Monorepo Scaling (Java/Py/TS/Rust/Go/C++/GLSL)
 
 Staged outside `%TEMP%` (since `v0.1.2` intentionally excludes ephemeral `%TEMP%` directories from `Win32RepoWatcher` pinning) and deleted via `shutil.rmtree` after benchmarking:
 
@@ -187,7 +282,7 @@ Staged outside `%TEMP%` (since `v0.1.2` intentionally excludes ephemeral `%TEMP%
 | **1-File External NTFS Edit -> `dossier` (3 trials)** | `389.197 ms` (`incremental_ok`) | **`113.326 ms`** (`watch_delta_ok`) | **`3.43x` faster**, 100% immediate visibility |
 | **1-File External NTFS Edit -> `grep` (3 trials)** | `165.378 ms` | **`22.088 ms`** | **`7.49x` faster**, 100% immediate visibility |
 
-### 3.4 Interleaved Native C++20 Hooks & WAL v10 Concurrency (`v0.1.1` `388,096 B` vs. `v0.1.2` `483,840 B`)
+### 4.4 Interleaved Native C++20 Hooks & WAL v10 Concurrency (`v0.1.1` `388,096 B` vs. `v0.1.2` `483,840 B`)
 
 | Hook / Workload | `v0.1.1` `p50` (`p95`) | `v0.1.2` `p50` (`p95`) | Speedup / Result |
 | :--- | :---: | :---: | :--- |
@@ -204,7 +299,7 @@ Staged outside `%TEMP%` (since `v0.1.2` intentionally excludes ephemeral `%TEMP%
 | **16-Way Concurrent SQLite WAL (256 calls)** | `85.788 ms` (`867.078 ms`) · `5.030s` | **`61.928 ms` (`115.618 ms`) · `1.860s`** | **`7.50x` p95, `2.70x` wall, `0/256` drops** |
 | **32-Way Concurrent SQLite WAL (384 calls)** | `186.791 ms` (`1,479.885 ms`) · `7.492s` | **`85.365 ms` (`168.036 ms`) · `2.599s`** | **`8.81x` p95, `2.88x` wall, `0/384` drops** |
 
-### 3.5 Pure-Python 3-Way CoW Merge, 4-Worker Bounded VM Pool & External Oracle 2.0
+### 4.5 Pure-Python 3-Way CoW Merge, 4-Worker Bounded VM Pool & External Oracle 2.0
 
 - **Pure-Python 3-Way CoW Merge + Gate 1.5 + `conflict_mode`:**
   - Without `git.exe` on `PATH`, `v0.1.1` crashed with `FileNotFoundError [WinError 2]` spawning `git merge-file`, whereas **`v0.1.2` auto-merged non-overlapping edits cleanly in pure Python (`both_edits_present=True`)**. (With `git.exe` on `PATH`, both auto-merged cleanly.)
@@ -215,7 +310,7 @@ Staged outside `%TEMP%` (since `v0.1.2` intentionally excludes ephemeral `%TEMP%
 
 ---
 
-## 4. Same-Day Controlled Full-Model Head-to-Head A/B on Heavy Task B (`v0.1.0` vs. `v0.1.1` vs. `v0.1.2`)
+## 5. Same-Day Controlled Full-Model Head-to-Head A/B on Heavy Task B (`v0.1.0` vs. `v0.1.1` vs. `v0.1.2`)
 
 All three shipping-ZIP arms (`v0.1.0`, `v0.1.1`, `v0.1.2`) executed on the same day on the **full unmodified model** through the identical isolated CLI bridge against the 614-file graphics codebase (5-deliverable deep architectural audit), with cold isolated caches, zero coaching, **`T1 cr=0` on all three arms** (`Turn-1 PT = 19,783` / `19,785` / `19,776`), `0` built-in MCP/`read_file` contamination, and bit-for-bit DB-vs-transcript cross-check.
 
@@ -242,9 +337,9 @@ All three shipping-ZIP arms (`v0.1.0`, `v0.1.1`, `v0.1.2`) executed on the same 
 
 ---
 
-## 5. `AntiLimity v0.1.1` vs. `v0.1.0` — Historical Deterministic & Same-Day Task A Proof
+## 6. `AntiLimity v0.1.1` vs. `v0.1.0` — Historical Deterministic & Same-Day Task A Proof
 
-### 5.1 Layer 1 Deterministic Improvements (`v0.1.1` vs. `v0.1.0`)
+### 6.1 Layer 1 Deterministic Improvements (`v0.1.1` vs. `v0.1.0`)
 
 | Dimension | `v0.1.0` Measured | `v0.1.1` Measured | Verified Delta |
 | :--- | :---: | :---: | :--- |
@@ -264,7 +359,7 @@ All three shipping-ZIP arms (`v0.1.0`, `v0.1.1`, `v0.1.2`) executed on the same 
 | **Multi-Language Async Post-Edit Diags (`edit_file` & `write_file`)** | Python-only (`edit_file` only) | **`16/16` clean (`0` FP) & `16/16` broken** | **`0` Python spawns on `.json`** + double CAS |
 | **7-Language Stdlib Fallback (`tree_sitter=None`, w/ decoys)** | `0 / 8` (`0.0%` recall / `0.0%` prec, `0/7` guards) | **`8 / 8`** (`100.0%` recall / `100.0%` prec, `0` FP) | **`0% -> 100%` recall/prec, `7/7` lang guards** |
 
-### 5.2 Same-Day Controlled Task A Head-to-Head A/B (`v0.1.0` vs. `v0.1.1`)
+### 6.2 Same-Day Controlled Task A Head-to-Head A/B (`v0.1.0` vs. `v0.1.1`)
 
 Both arms ran concurrently on the same day on the full unmodified model through the identical isolated CLI bridge with exact **`Turn-1 = 19,639 PT`** symmetry (`0` token delta) and zero post-write verify loop:
 
@@ -282,9 +377,9 @@ Both arms ran concurrently on the same day on the full unmodified model through 
 
 ---
 
-## 6. Historical Live Native Baselines vs. Default Antigravity (`v0.1.0` & `v0.1.1`)
+## 7. Historical Live Native Baselines vs. Default Antigravity (`v0.1.0` & `v0.1.1`)
 
-### 6.1 Executive Summary — Combined Multi-File Audit (Task A + Task B)
+### 7.1 Executive Summary — Combined Multi-File Audit (Task A + Task B)
 
 All runs executed uncoached on the full unmodified model against the 614-file Java/Mixin/Vulkan/GLSL codebase:
 
@@ -302,7 +397,7 @@ All runs executed uncoached on the full unmodified model against the 614-file Ja
 | **`v0.1.1` L2-CLI (+verify) vs. Default** | **`-41.4%` (`1.71x` cheaper)** | **`-48.0%` (`1.92x` cheaper)** | **`-50.3%` (`2.01x` smaller)** | **`15 -> 4` (`-11` cliffs)** | `+7.6%` (`+67s`, incl. CLI startup + verify) |
 | **`v0.1.1` L2-CLI (+verify) vs. Matched-Prefix** | **`-30.6%` (`1.44x` cheaper)** | **`-37.7%` (`1.60x` cheaper)** | **`-41.6%` (`1.71x` smaller)** | **`12 -> 4` (`-8` cliffs)** | `+13.1%` (`+110s`, incl. CLI startup + verify) |
 
-### 6.2 Task A — 3-Part Cross-Layer Lifecycle & Shader Impact Trace
+### 7.2 Task A — 3-Part Cross-Layer Lifecycle & Shader Impact Trace
 
 | Configuration | Calls | Max Prompt | `>200k` | `in` | `cr` | `out` (`think`) | `W1` | `W2` | Wall-Clock | Blind Judge (max `30.0`) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
@@ -311,7 +406,7 @@ All runs executed uncoached on the full unmodified model against the 614-file Ja
 | **AntiLimity `v0.1.0` (Live Native)** | **`7`** | **`101,836`** | **`0`** | **`101,845`** | **`287,044`** | **`31,957` (`19,686`)** | **`290,334`** | **`365,348`** | **`238s`** | **`29.55 / 30`** (`0` hall., `1` slip, `86/86` exact) |
 | **AntiLimity `v0.1.1` (L2-CLI + verify)** | `14` | `155,644` | `0` | `164,614` | `1,397,194` | `56,152` (`31,262`) | `585,093` | `850,825` | `411s` | **`29.50 / 30`** (`0` hall., **`0` line slips**, **`221/221`** cites) |
 
-### 6.3 Task B — Heavy 5-Deliverable Multi-Subsystem Deep Audit (Multi-Release Table)
+### 7.3 Task B — Heavy 5-Deliverable Multi-Subsystem Deep Audit (Multi-Release Table)
 
 | Configuration | Calls | Max Prompt | `>200k` | `in` | `cr` | `out` (`think`) | `W1` | `W2` | Wall-Clock | Blind Judge (max `60.0`) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
@@ -322,9 +417,9 @@ All runs executed uncoached on the full unmodified model against the 614-file Ja
 | AntiLimity `v0.1.1` (Same-Day Controlled Bridge, 19.8k T1) | `16` | `230,197` | `5` | `232,271` | `2,063,568` | `74,580` (`29,664`) | `1,148,171.4` | `1,728,364.0` | `595s` | **`55.75 / 60`** (`0` hall., `6` slips, `98.1%` explicit) |
 | **AntiLimity `v0.1.2` (Same-Day Controlled Bridge, 19.8k T1)** | **`14`** | **`201,224`** | **`1`** | **`201,247`** | **`1,431,032`** | **`67,139` (`22,694`)** | **`842,059.0`** | **`1,181,129.0`** | **`517s`** | **`55.00 / 60`** (`0` hall., `7` slips, **`99.5%` explicit**, `D4=11.50`) |
 
-> **Comparability Note:** Direct apples-to-apples comparison is strictly between same-day controlled `v0.1.1` vs. `v0.1.2` (Section 4), because host Turn-1 base prompt grew by `+9.6k` tokens between the earlier `v0.1.0` capture (`~10.1k` PT) and later evaluation days (`~19.8k` PT), and CLI-bridge invocation adds per-call cold Python startup overhead that disappears once installed natively.
+> **Comparability Note:** Direct apples-to-apples comparison is strictly between same-day controlled `v0.1.1` vs. `v0.1.2` (Section 5), because host Turn-1 base prompt grew by `+9.6k` tokens between the earlier `v0.1.0` capture (`~10.1k` PT) and later evaluation days (`~19.8k` PT), and CLI-bridge invocation adds per-call cold Python startup overhead that disappears once installed natively.
 
-### 6.4 Task C — CoW Isolation & Task D — Long Multi-Stage PCSC Handoff
+### 7.4 Task C — CoW Isolation & Task D — Long Multi-Stage PCSC Handoff
 
 - **Task C (CoW Branch Isolation & Atomic `patch_verify`):** `v0.1.0` executed the full `PRE=1 -> MERGE=0 -> REV=1` lifecycle (`0` `.pyc` drift, `9` turns, `94,464 W1` vs. unisolated direct edit `65,745 W1` without rollback safety). `v0.1.1` cut create-to-merge calls by `-25%` (`3.16x` faster, `951.0 -> 301.1 ms`) and added `cmd="dry_run"`. `v0.1.2` eliminates the `git.exe` subprocess dependency with pure-Python 3-way line merge, adds Gate 1.5 pre-merge AST syntax blocking before touching primary disk, and supports `conflict_mode="markers"` with exact SHA-256 revert. `v0.1.3` adds automatic pre-destructive SHA-256 checkpoints inside `patch_verify` and `merge_branch` when Admin Mode is active.
 - **Task D (Long Multi-Stage Session — PCSC Handoff vs. Continuous Single-Thread Control):**
@@ -334,33 +429,38 @@ All runs executed uncoached on the full unmodified model against the 614-file Ja
 | Continuous Single-Thread Control | `23` | `431,892` | `12` | `4,446,361` | `2,351,544` | `3,735,578` | `23.35 / 30` (`1` concrete bug in Phase 3) |
 | **AntiLimity PCSC Handoff (`Stage 1 + Stage 2`)** | `28` (`17 + 11`) | `197,463` / `191,764` | **`0`** | `2,739,557` (`-38.4%`) | **`1,464,437` (`-37.7%` / `1.61x`)** | **`2,034,397` (`-45.5%` / `1.84x`)** | `22.50 / 30` (**Phase 3 `+1.90` pts, `13` bugs vs. `1`**) |
 
-> **v0.1.2 & v0.1.3 PCSC Upgrades:** PCSC v2.2 upgrades capsules to per-symbol `body_sha256` (`brief 9,167 B <= 9,200 B`, `0` spills), Repo World Model 2.0 trims task-scoped `brief` responses to `1,355–1,387 B` (`0` false `[WORLD_DRIFT]`), and `v0.1.3` appends the compact `## Admin Mode State` continuity anchor (`1,095 B <= 8,400 B`, `0` spills) preserving active checkpoint IDs and decision history across compactions.
+> **v0.1.2, v0.1.3 & v0.1.4 PCSC Upgrades:** PCSC v2.2 upgrades capsules to per-symbol `body_sha256` (`brief 9,167 B <= 9,200 B`, `0` spills), Repo World Model 2.0 trims task-scoped `brief` responses to `1,355–1,387 B` (`0` false `[WORLD_DRIFT]`), `v0.1.3` appends `## Admin Mode State` (`1,095 B <= 8,400 B`), and `v0.1.4` upgrades to **`PCSC v2.3`** appending `## UltraCode Mission State` (`247 B <= 450 B`, `0 B` when OFF, `25.88 ms` `%TEMP%`-wipe rehydration).
 
 ---
 
-## 7. Micro-Benchmarks & Overhead Boundaries (`v0.1.3`)
+## 8. Micro-Benchmarks & Overhead Boundaries (`v0.1.4`)
 
-| Subsystem | Measured Metric (`v0.1.3`) | Notes |
+| Subsystem | Measured Metric (`v0.1.4`) | Notes |
 | :--- | :--- | :--- |
-| **Eager MCP Schema Payload** | **`3,294 B`** (`6` eager + `3` lazy + `1` app-only) | **`0 B` Turn-0 bloat** vs. `v0.1.2`; `ui://antilimity/admin-panel.html` `45,733 B`; hard `9,600 B` tool output cap |
+| **Eager MCP Schema Payload** | **`3,294 B`** (`6` eager + `4` lazy + `1` app-only) | **`+0 B` Turn-0 bloat** vs. `v0.1.3`; `ui://antilimity/admin-panel.html` `55,920 B < 56 KiB`; hard `9,600 B` tool output cap |
+| **UltraCode `context_pack` (632-File Codebase)** | **`6,671 B` (`<= 8,400 B`, `0` spills) · `54.04 ms` warm p50** | **`28.65x` (`-96.51%`)** vs `9` referenced files (`191,107 B`); **`8.10x` (`-87.65%`)** vs top-10 FTS (`54,026 B`) |
 | **Win32 Watcher Warm Monorepo SLA (5,000 Files)** | **`0.029 ms` fp · `0.476 ms` manifest · `4.675 ms` dossier · `5.868 ms` grep** | `1,073.0x` fp / `170.0x` manifest / `20.48x` dossier / `15.98x` grep; `0 WinError 32` on `rmtree` |
-| **Native C++20 Hook Hot Path (`677,376 B`)** | **Non-admin `stop` `9.01–9.37 ms` (`0` DB writes) · Admin `pre_tool` `24.4–25.9 ms`** | Static-CRT `/MT`, `/DEBUG:NONE`, strictly 3 OS DLLs (`winsqlite3.dll`, `bcrypt.dll`, `KERNEL32.dll`); 15 native matchers + `Stop`; `0` spawns on 6 Tier-0 config exts |
-| **Admin Checkpoints, Recovery & Rehydration** | **`46.3 ms` Tier A chk · `129.7 ms` rollback · `3.7 ms` avg verify detect · `27.5 ms` `%TEMP%` rehydrate** | Auto `pre_rollback` safety snapshot, byte-exact SHA-256 restore, `10/10` verify ecosystems, `<= 600 B` init / `0 B` steady delta inject |
-| **16-Way & 32-Way Parallel SQLite WAL (`v10/v11`)** | **16w `61.9 ms` p50 / `115.6 ms` p95 · 32w `85.4 ms` p50 / `168.0 ms` p95** | `7.50x` / `8.81x` faster p95 vs. `v0.1.1`; `0` drops; concurrent zero-loss `v8/v9/v10 -> v11` migration |
-| **Automated Verification Suites** | **`100%` pass (`0` failures across all 6 suites)** | Unskipped hygiene, core/security (`7/7`, `85` attacks), installer E2E (`9/9`), Tier A gates (`9/9` + `7/7` strict), endurance `E1–E10` (`10/10`, `105` vectors), Admin Mode `A1–A7` (`7/7`, `97/97` `SEC-11` parity = `287` security checks, `0` bypasses) |
+| **Native C++20 Hook Hot Path (`846,848 B`)** | **OFF `Stop` `9.02 ms` (`0` DB writes) · `T0` `PreInv` `0 B` · `SEC-12C` deny `13.84 ms`** | Static-CRT `/MT`, `/DEBUG:NONE`, strictly 3 OS DLLs (`winsqlite3.dll`, `bcrypt.dll`, `KERNEL32.dll`); 19 native matchers + unified `Stop`; `0` spawns on 6 Tier-0 config exts |
+| **Admin Checkpoints, Recovery & Rehydration** | **`46.3 ms` Tier A chk · `129.7 ms` rollback · `3.7 ms` avg verify detect · `25.9–27.5 ms` `%TEMP%` rehydrate** | Auto `pre_rollback` safety snapshot, byte-exact SHA-256 restore (`9/9` on `C0`/`C1`), `10/10` verify ecosystems, fused Admin+UC `PreInv` `429 B <= 720 B` |
+| **SQLite WAL `v12` Concurrency & Migration** | **`v8..v11 -> v12` `264.6–385.4 ms` (`ok`) · `30/30` 16-way TOCTOU stress (`480` procs, `0` drops)** | Read-32B-first + 2-probe WAL header check; 16w/32w WAL p95 `115.6 ms` / `168.0 ms` (`0` drops) |
+| **Automated Verification Suites** | **`100%` pass (`0` failures across all 7 full unskipped verification commands)** | Unskipped hygiene, core/security (`7/7`, `85` attacks), installer E2E (`10/10`), Tier A gates (`9/9`), endurance `E1–E10` (`10/10`, `105` vectors), Admin Mode `A1–A7` (`7/7`, `106/106` `SEC-11`), UltraCode `U1–U7` (`7/7`, `100/100` `5x2` `SEC-12` + `280/280` C++20 stress deny, `0` bypasses) |
 
 ---
 
-## 8. Known Limitations, Honest Trade-Offs & Measurement Boundaries
+## 9. Known Limitations, Honest Trade-Offs & Measurement Boundaries
 
 1. **Zero Fabrication / Zero Synthetic Adjustment:** Every token count, `W1`/`W2` weighted cost, cliff count, wall-clock duration, latency median, disk size, and blind-judge score is an exact raw measurement from Antigravity conversation protobuf DBs / transcripts and isolated benchmark harnesses.
-2. **Antigravity IDE Platform Boundary (`Local Permissions` Popup):** Antigravity's native `Local Permissions` dropdown exposes no documented plugin or config API to insert a 5th built-in row. AntiLimity performs zero IDE binary/asar patching and delivers Admin Mode strictly through Antigravity's five documented extension layers (MCP App UI panel, Official Plugin `/admin`, Lifecycle Hooks including `Stop`, native C++20 WAL v11 engine, and CLI `admin.bat` / `doctor.bat`).
-3. **Layer 3 Model Competence Parity vs. Layer 2 Hook Enforcement:** Because the full unmodified model already completed `ledger_engine` without premature pauses in `Turbo` (`18/18`, `0` `ask_question`), Layer 3 proves that Admin Mode delivers **SHA-256 checkpointing, structured SQLite decision ledgers, `SEC-11` workspace boundary enforcement, and verified 1-click round-trip rollback at negative net token and wall-clock overhead** (`-2.92%` W1, `-0.65%` W2, `-7.56%` output, `-5.71%` wall), while Layer 2 empirically proves Admin Mode's hard hook interventions (`Stop` anti-stall, Verify Gate, 2-error Recovery Pivot, destructive git gate, `10/10` `SEC-11A..11E` blocks, and `%TEMP%`-wipe rehydration) whenever an agent stalls, skips verification, loops on errors, or probes boundaries.
-4. **Observed `v0.1.3` Edge-Case Nuances (Documented Transparently):**
+2. **Antigravity IDE Platform Boundary (`Local Permissions` Popup):** Antigravity's native `Local Permissions` dropdown exposes no documented plugin or config API to insert a 5th row or an orthogonal UltraCode toggle. AntiLimity performs zero IDE binary/asar patching, zero host permission bypasses, and zero fake model-knob fabrication — delivering Admin Mode and UltraCode strictly across Antigravity's five official documented extension layers (MCP App UI panel, Official Plugin `/admin` & `/ultracode`, official lifecycle hooks including `Stop`, native C++20 WAL `v12` engine, and CLI `admin.bat` / `ultracode.bat` / `doctor.bat`).
+3. **Honest `v0.1.4` Layer 3 Caveats (Criterion 5, CLI Harness Overhead & Pure-Python RWLock Trade-Off):**
+   - *Double-Blind Criterion 5 (`UNSCORED`):* Anonymized Layer 3 review bundles (`scen_{b,c}_cand_{X,Y}.json`) exported `visible_test_files` metadata only (not test source code), so the independent blind reviewer scored `Criteria 1–4` strictly on the verified 40-pt core rubric (`67/80` vs. `53/80`, `+26.4%`) and left Criterion 5 `UNSCORED`.
+   - *Isolated CLI Harness Extra-Turn Overhead:* Because the isolated A/B arms invoked `run_uc_hook.py` explicitly via shell commands (`3`, `8`, `4`, `10` manual shell calls on `A1`, `B1`, `C0`, `C1`) instead of invisible `0`-turn native IDE host callbacks, those shell turns account for the extra turn and `W1` delta on `B1`/`C1` while persisting durable missions, workstreams, adversarial reviews, and Admin checkpoints/decisions. On `A1` (`T0`), UltraCode emitted `0 B` steering and achieved `-5.6%` lower `W1` than `A0`.
+   - *Pure-Python RWLock vs. Uncontended `get()` under GIL (`B0` vs. `B1`):* `B1`'s reader-writer lock improved concurrent read+snapshot throughput by `+20.3%` reads/s and `+26.5%` snaps/s (`23,097.8` / `15,679.1` vs. `19,205.2` / `12,391.2`, `0` errors), while incurring pure-Python lock acquisition overhead on uncontended `get()` calls (`47,641.8` vs. `99,432.4 reads/s`).
+4. **Layer 3 Model Competence Parity vs. Layer 2 Hook Enforcement (`v0.1.3` & `v0.1.4`):** Because the full unmodified model already passes functional suites on both arms (`18/18` in `v0.1.3`; `41/41` hidden holdouts in `v0.1.4`), Layer 3 evaluates architectural quality (`+26.4%` double-blind core gain in `v0.1.4`) and real rollback/governance fidelity (`9/9` SHA-256 rollback on `C0`/`C1`; `-2.92%` W1 in `v0.1.3`), while Layer 2 empirically proves hard deterministic hook interventions (`Stop` anti-stall, Verify Gate, `A->B->A` oscillation pivot, `SEC-11` / `SEC-12` boundary enforcement, workstream collision blocks, and `%TEMP%`-wipe rehydration).
+5. **Observed Edge-Case Nuances (Documented Transparently):**
    - *RU Stop-Hook Phrase Boundary:* Contiguous `"продолжать?"` and canonical `"хочешь, чтобы я"` trigger `Stop` Trigger 1 even at `needs_verify=0`; mid-sentence RU phrasing without an adjacent `?` relies on Trigger 2 (Verify Gate) once edits exist.
    - *Hot vs. Durable Recovery Log Mirroring:* C++20 `PreInvocation` appends `cmd_fail` entries directly to hot `state.db`'s `admin_recovery_log` and mirrors `admin_sessions` to `ace_state.db` (`PostToolUse` edit failures mirror both).
    - *Defense-in-Depth `~/.gemini` Root Lock:* Native C++20 `IsValidAuthorizedRootCandidate` strictly rejects any `authorized_root` anywhere under `%USERPROFILE%\.gemini`, preventing Admin Mode from unlocking Antigravity's own home/state tree.
-5. **Task B Quality vs. Cost Trade-Off (`v0.1.2`):** On same-day controlled Task B, `v0.1.2` scored `-0.75 pts` below `v0.1.1` (`55.00/60.0` vs. `55.75/60.0`, `1.25%` band, `0` hallucinations both, higher explicit `file:L` precision `99.5%` on `181/182` cites vs. `98.1%` on `101/103`, winning `D4` `11.50` vs. `10.75` with `65/65` `#include` exactness) while delivering `-26.66% W1` (`1.36x`), `-31.66% W2` (`1.46x`), `-80.0% >200k` cliffs (`5 -> 1`), and `-13.11%` wall-clock (`595s -> 517s`).
-6. **Cold `ace_cache/` Disk Footprint Trade-Off (`+34.65%` in `v0.1.2`):** Cold `ace_cache/` grew from `22.76 MB` (`v0.1.1`) to `30.64 MB` (`v0.1.2`) due to richer AST contracts, uncheckpointed `contracts.db-wal`, and `READS_FIELD` edges; run `doctor.bat --gc-cache` to checkpoint and prune stale caches.
-7. **Cold CLI-Bridge `vm` Wall-Clock & `grep` `def:` Notes:** One-shot cold CLI-bridge `vm` calls add per-call startup eliminated by the native persistent stdio 4-worker warm VM pool; Java `public static void` methods without contract windows hit `ace_fts._DECL_KEYWORD_RE` matching `void` after `static`.
-8. **Defender-Active `%TEMP%` Hook Boundaries & Platform Scope:** Interleaved native C++20 hooks ran unmodified shipping binaries under active Windows Defender (`MsMpEng`). `W1` and `W2` are transparent proxies over exact local SQLite telemetry (`in`, `cr`, `out`, `think`, `>200k`); actual provider billing weights may differ. Native `quota_guard_fast.exe` targets **Windows x64**, while the Python ACE MCP engine runs on standard Python `3.10+` (`3.12` recommended for bundled offline `vendor_py312` grammars, with `100%`-recall stdlib fallback).
+6. **Task B Quality vs. Cost Trade-Off (`v0.1.2`):** On same-day controlled Task B, `v0.1.2` scored `-0.75 pts` below `v0.1.1` (`55.00/60.0` vs. `55.75/60.0`, `1.25%` band, `0` hallucinations both, higher explicit `file:L` precision `99.5%` on `181/182` cites vs. `98.1%` on `101/103`, winning `D4` `11.50` vs. `10.75` with `65/65` `#include` exactness) while delivering `-26.66% W1` (`1.36x`), `-31.66% W2` (`1.46x`), `-80.0% >200k` cliffs (`5 -> 1`), and `-13.11%` wall-clock (`595s -> 517s`).
+7. **Cold `ace_cache/` Disk Footprint Trade-Off (`+34.65%` in `v0.1.2`):** Cold `ace_cache/` grew from `22.76 MB` (`v0.1.1`) to `30.64 MB` (`v0.1.2`) due to richer AST contracts, uncheckpointed `contracts.db-wal`, and `READS_FIELD` edges; run `doctor.bat --gc-cache` to checkpoint and prune stale caches.
+8. **Cold CLI-Bridge `vm` Wall-Clock & `grep` `def:` Notes:** One-shot cold CLI-bridge `vm` calls add per-call startup eliminated by the native persistent stdio 4-worker warm VM pool; Java `public static void` methods without contract windows hit `ace_fts._DECL_KEYWORD_RE` matching `void` after `static`.
+9. **Defender-Active `%TEMP%` Hook Boundaries & Platform Scope:** Interleaved native C++20 hooks ran unmodified shipping binaries under active Windows Defender (`MsMpEng`). `W1` and `W2` are transparent proxies over exact local SQLite telemetry (`in`, `cr`, `out`, `think`, `>200k`); actual provider billing weights may differ. Native `quota_guard_fast.exe` targets **Windows x64**, while the Python ACE MCP engine runs on standard Python `3.10+` (`3.12` recommended for bundled offline `vendor_py312` grammars, with `100%`-recall stdlib fallback).

@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Shared AntiLimity v0.1.3 (ACE) utilities: unified repo identity, source-aware
-directory filtering, fail-closed SEC-6..11 path security helpers, Win32
+"""Shared AntiLimity v0.1.4 (ACE) utilities: unified repo identity, source-aware
+directory filtering, fail-closed SEC-6..12 path security helpers, Win32
 ReadDirectoryChangesW directory watcher, fast file-level repo fingerprinting,
 ref-counted handle-safe HotRepoCacheRegistry, hardened SQLite WAL + incremental
 vacuum, cache LRU pruning, portable vendor_py312/venv Tree-sitter loading,
 per-conn locked BufferedAceStatePool, SHA-256/SHA-1 symbol-body hashing,
-Repo World Model 2.0, Admin Mode WAL v11 schema & autonomy config helpers,
+Repo World Model 2.0, Admin Mode + UltraCode WAL v12 schemas & config helpers,
 Virtual Context Handles (@h:xx), and strict UTF-8 byte clamping.
 """
 
@@ -42,8 +42,17 @@ if os.name == "nt":
 else:
     wintypes = None  # type: ignore[assignment]
 
-ACE_VERSION: str = "0.1.3"
+ACE_VERSION: str = "0.1.4"
 VALID_AUTONOMY_MODES: tuple[str, ...] = ("request_review", "default", "auto", "turbo", "admin")
+VALID_ULTRACODE_TIERS: tuple[str, ...] = ("T0", "T1", "T2", "T3")
+ULTRACODE_TABLES: frozenset[str] = frozenset({
+    "ultracode_state",
+    "ultracode_sessions",
+    "ultracode_missions",
+    "ultracode_workstreams",
+    "ultracode_hypotheses",
+    "ultracode_reviews",
+})
 
 ADMIN_SCHEMA_SQL: str = """
 CREATE TABLE IF NOT EXISTS admin_mode_state (
@@ -156,6 +165,145 @@ _ADMIN_SCHEMA_STMTS: tuple[str, ...] = tuple(
     stmt.strip() for stmt in ADMIN_SCHEMA_SQL.split(";") if stmt.strip()
 )
 
+ULTRACODE_SCHEMA_SQL: str = """
+CREATE TABLE IF NOT EXISTS ultracode_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    enabled INTEGER NOT NULL DEFAULT 0 CHECK (enabled IN (0, 1)),
+    auto_complexity_routing INTEGER NOT NULL DEFAULT 1,
+    max_tier TEXT NOT NULL DEFAULT 'T3' CHECK (max_tier IN ('T0','T1','T2','T3')),
+    pinned_tier TEXT NOT NULL DEFAULT '' CHECK (pinned_tier IN ('','T0','T1','T2','T3')),
+    context_pack_max_bytes INTEGER NOT NULL DEFAULT 8400,
+    pre_inv_max_bytes INTEGER NOT NULL DEFAULT 550,
+    combined_pre_inv_max_bytes INTEGER NOT NULL DEFAULT 720,
+    anti_thrash_enabled INTEGER NOT NULL DEFAULT 1,
+    oscillation_window INTEGER NOT NULL DEFAULT 6,
+    reread_thrash_threshold INTEGER NOT NULL DEFAULT 3,
+    blind_spot_audit_enabled INTEGER NOT NULL DEFAULT 1,
+    max_blind_spot_audits_per_turn INTEGER NOT NULL DEFAULT 1,
+    workstream_lock_enforcement INTEGER NOT NULL DEFAULT 1,
+    smart_subagent_routing INTEGER NOT NULL DEFAULT 1,
+    never_elevate_permissions INTEGER NOT NULL DEFAULT 1 CHECK (never_elevate_permissions = 1),
+    config_epoch INTEGER NOT NULL DEFAULT 1,
+    updated_at INTEGER NOT NULL DEFAULT 0,
+    updated_by TEXT NOT NULL DEFAULT 'default'
+);
+
+CREATE TABLE IF NOT EXISTS ultracode_sessions (
+    cid TEXT PRIMARY KEY,
+    root_cid TEXT NOT NULL DEFAULT '',
+    repo_id TEXT NOT NULL DEFAULT '',
+    repo_root TEXT NOT NULL DEFAULT '',
+    config_epoch INTEGER NOT NULL DEFAULT 1,
+    tier TEXT NOT NULL DEFAULT 'T0' CHECK (tier IN ('T0','T1','T2','T3')),
+    tier_score INTEGER NOT NULL DEFAULT 0,
+    pinned_tier TEXT NOT NULL DEFAULT '' CHECK (pinned_tier IN ('','T0','T1','T2','T3')),
+    dwell_turns INTEGER NOT NULL DEFAULT 0,
+    mission_id TEXT NOT NULL DEFAULT '',
+    last_user_input_hash TEXT NOT NULL DEFAULT '',
+    last_injected_hash TEXT NOT NULL DEFAULT '',
+    last_injected_anchor_hash TEXT NOT NULL DEFAULT '',
+    last_anchor_inject_turn INTEGER NOT NULL DEFAULT 0,
+    seen_checkpoint_step INTEGER NOT NULL DEFAULT 0,
+    turn_counter INTEGER NOT NULL DEFAULT 0,
+    consecutive_errors INTEGER NOT NULL DEFAULT 0,
+    last_error_sig TEXT NOT NULL DEFAULT '',
+    oscillation_count INTEGER NOT NULL DEFAULT 0,
+    reread_thrash_count INTEGER NOT NULL DEFAULT 0,
+    pivot_required INTEGER NOT NULL DEFAULT 0,
+    pivot_reason TEXT NOT NULL DEFAULT '',
+    edit_history_json TEXT NOT NULL DEFAULT '[]',
+    edited_files_json TEXT NOT NULL DEFAULT '[]',
+    edited_files_count INTEGER NOT NULL DEFAULT 0,
+    distinct_modules_count INTEGER NOT NULL DEFAULT 0,
+    last_edit_at INTEGER NOT NULL DEFAULT 0,
+    last_verify_pass_at INTEGER NOT NULL DEFAULT 0,
+    blind_spot_audit_count INTEGER NOT NULL DEFAULT 0,
+    last_audit_turn_step INTEGER NOT NULL DEFAULT -1,
+    repo_file_count INTEGER NOT NULL DEFAULT 0,
+    cached_max_impact INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_ultracode_sessions_repo ON ultracode_sessions(repo_id, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS ultracode_missions (
+    mission_id TEXT PRIMARY KEY,
+    cid TEXT NOT NULL DEFAULT '',
+    root_cid TEXT NOT NULL DEFAULT '',
+    repo_id TEXT NOT NULL DEFAULT '',
+    repo_root TEXT NOT NULL DEFAULT '',
+    original_goal TEXT NOT NULL DEFAULT '',
+    acceptance_criteria_json TEXT NOT NULL DEFAULT '[]',
+    non_negotiables_json TEXT NOT NULL DEFAULT '[]',
+    completed_milestones_json TEXT NOT NULL DEFAULT '[]',
+    active_risks_json TEXT NOT NULL DEFAULT '[]',
+    revisions_json TEXT NOT NULL DEFAULT '[]',
+    status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','completed','abandoned')),
+    anchor_sha256 TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_ultracode_missions_cid ON ultracode_missions(cid, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_ultracode_missions_repo ON ultracode_missions(repo_id, status, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS ultracode_workstreams (
+    workstream_id TEXT PRIMARY KEY,
+    mission_id TEXT NOT NULL DEFAULT '',
+    cid TEXT NOT NULL DEFAULT '',
+    root_cid TEXT NOT NULL DEFAULT '',
+    repo_id TEXT NOT NULL DEFAULT '',
+    repo_root TEXT NOT NULL DEFAULT '',
+    name TEXT NOT NULL DEFAULT '',
+    wave INTEGER NOT NULL DEFAULT 1,
+    depends_on_json TEXT NOT NULL DEFAULT '[]',
+    owner_cid TEXT NOT NULL DEFAULT '',
+    mode TEXT NOT NULL DEFAULT 'read_write' CHECK (mode IN ('read_write','read_only','verifier')),
+    write_globs_json TEXT NOT NULL DEFAULT '[]',
+    read_globs_json TEXT NOT NULL DEFAULT '[]',
+    branch_id TEXT NOT NULL DEFAULT '',
+    model_tier TEXT NOT NULL DEFAULT 'inherit' CHECK (model_tier IN ('inherit','flash')),
+    status TEXT NOT NULL DEFAULT 'planned' CHECK (status IN ('planned','running','blocked','merged','completed','abandoned')),
+    goal TEXT NOT NULL DEFAULT '',
+    brief_text TEXT NOT NULL DEFAULT '',
+    blocker_reason TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_ultracode_workstreams_repo_status ON ultracode_workstreams(repo_id, status, wave);
+CREATE INDEX IF NOT EXISTS idx_ultracode_workstreams_mission ON ultracode_workstreams(mission_id, wave);
+
+CREATE TABLE IF NOT EXISTS ultracode_hypotheses (
+    hyp_id TEXT PRIMARY KEY,
+    mission_id TEXT NOT NULL DEFAULT '',
+    cid TEXT NOT NULL DEFAULT '',
+    repo_id TEXT NOT NULL DEFAULT '',
+    statement TEXT NOT NULL DEFAULT '',
+    prediction TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','supported','refuted','superseded')),
+    evidence_json TEXT NOT NULL DEFAULT '[]',
+    attempt_count INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_ultracode_hypotheses_cid ON ultracode_hypotheses(cid, status, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS ultracode_reviews (
+    review_id TEXT PRIMARY KEY,
+    mission_id TEXT NOT NULL DEFAULT '',
+    cid TEXT NOT NULL DEFAULT '',
+    repo_id TEXT NOT NULL DEFAULT '',
+    edited_files_json TEXT NOT NULL DEFAULT '[]',
+    checks_json TEXT NOT NULL DEFAULT '{}',
+    blind_spots_json TEXT NOT NULL DEFAULT '[]',
+    verdict TEXT NOT NULL DEFAULT 'pass' CHECK (verdict IN ('pass','fix_required')),
+    created_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_ultracode_reviews_cid ON ultracode_reviews(cid, created_at DESC);
+"""
+_ULTRACODE_SCHEMA_STMTS: tuple[str, ...] = tuple(
+    stmt.strip() for stmt in ULTRACODE_SCHEMA_SQL.split(";") if stmt.strip()
+)
+
 # Canonical non-colliding HotRepoCacheRegistry slot keys (Fixes B2, B3)
 SLOT_REPO_WATCHER: str = "repo_watcher"           # Win32RepoWatcher instance
 SLOT_REPO_FP_SNAP: str = "repo_fp_snap"           # prefix f"{SLOT_REPO_FP_SNAP}:{skip_tag}" -> (watch_gen, head_gen, fp_sha1, files_tuple)
@@ -233,7 +381,7 @@ def resolve_quota_state_db_path(state_db: str | Path | None = None) -> Path:
 
 
 def default_autonomy_config() -> dict[str, Any]:
-    """Return canonical AntiLimity v0.1.3 autonomy defaults (forbid_os_elevation always True)."""
+    """Return canonical AntiLimity v0.1.4 autonomy defaults (forbid_os_elevation always True)."""
     return {
         "mode": "default",
         "authorized_roots": [],
@@ -362,6 +510,108 @@ def invalidate_autonomy_config_cache(config_path: str | Path | None = None) -> N
 def get_autonomy_mode(config_path: str | Path | None = None) -> str:
     """Return active autonomy mode ('request_review'|'default'|'auto'|'turbo'|'admin')."""
     return str(load_autonomy_config(config_path).get("mode") or "default")
+
+
+_ULTRACODE_CACHE_LOCK = threading.Lock()
+_ULTRACODE_CACHE: dict[str, tuple[int, int, dict[str, Any]]] = {}
+
+
+def default_ultracode_config() -> dict[str, Any]:
+    """Return canonical AntiLimity v0.1.4 UltraCode defaults (never_elevate_permissions always True)."""
+    return {
+        "enabled": False,
+        "auto_complexity_routing": True,
+        "max_tier": "T3",
+        "pinned_tier": "",
+        "context_pack_max_bytes": 8400,
+        "pre_inv_max_bytes": 550,
+        "combined_pre_inv_max_bytes": 720,
+        "anti_thrash_enabled": True,
+        "oscillation_window": 6,
+        "reread_thrash_threshold": 3,
+        "blind_spot_audit_enabled": True,
+        "max_blind_spot_audits_per_turn": 1,
+        "workstream_lock_enforcement": True,
+        "smart_subagent_routing": True,
+        "never_elevate_permissions": True,
+        "config_epoch": 1,
+        "updated_at": 0,
+        "updated_by": "default",
+    }
+
+
+def normalize_ultracode_config(raw: dict[str, Any] | None) -> dict[str, Any]:
+    """Normalize an UltraCode config dict, clamping numeric bounds and enforcing never_elevate_permissions=True."""
+    cfg = default_ultracode_config()
+    if not isinstance(raw, dict):
+        return cfg
+    cfg["enabled"] = _coerce_bool(raw.get("enabled"), False)
+    cfg["auto_complexity_routing"] = _coerce_bool(raw.get("auto_complexity_routing"), True)
+    mt_raw = str(raw.get("max_tier") or "T3").strip().upper()
+    cfg["max_tier"] = mt_raw if mt_raw in VALID_ULTRACODE_TIERS else "T3"
+    pt_raw = str(raw.get("pinned_tier") or "").strip().upper()
+    cfg["pinned_tier"] = pt_raw if pt_raw in VALID_ULTRACODE_TIERS else ""
+    cfg["context_pack_max_bytes"] = _clamp_int(raw.get("context_pack_max_bytes"), 8400, 2048, 8400)
+    cfg["pre_inv_max_bytes"] = _clamp_int(raw.get("pre_inv_max_bytes"), 550, 256, 600)
+    cfg["combined_pre_inv_max_bytes"] = _clamp_int(raw.get("combined_pre_inv_max_bytes"), 720, 400, 800)
+    cfg["anti_thrash_enabled"] = _coerce_bool(raw.get("anti_thrash_enabled"), True)
+    cfg["oscillation_window"] = _clamp_int(raw.get("oscillation_window"), 6, 4, 24)
+    cfg["reread_thrash_threshold"] = _clamp_int(raw.get("reread_thrash_threshold"), 3, 2, 10)
+    cfg["blind_spot_audit_enabled"] = _coerce_bool(raw.get("blind_spot_audit_enabled"), True)
+    cfg["max_blind_spot_audits_per_turn"] = _clamp_int(raw.get("max_blind_spot_audits_per_turn"), 1, 0, 2)
+    cfg["workstream_lock_enforcement"] = _coerce_bool(raw.get("workstream_lock_enforcement"), True)
+    cfg["smart_subagent_routing"] = _coerce_bool(raw.get("smart_subagent_routing"), True)
+    cfg["never_elevate_permissions"] = True  # Immutable SEC-12A invariant
+    cfg["config_epoch"] = max(1, _clamp_int(raw.get("config_epoch"), 1, 1, 1_000_000_000))
+    cfg["updated_at"] = max(0, _clamp_int(raw.get("updated_at"), 0, 0, 9_999_999_999))
+    ub_raw = str(raw.get("updated_by") or "default").strip()
+    ub_ascii = "".join(ch for ch in ub_raw if 32 <= ord(ch) <= 126)[:64]
+    cfg["updated_by"] = ub_ascii or "default"
+    return cfg
+
+
+def load_ultracode_config(config_path: str | Path | None = None) -> dict[str, Any]:
+    """Fast mtime-cached loader for the canonical 'ultracode' block in quota_guard_config.json."""
+    cfg_p = resolve_admin_config_path(config_path)
+    key = norm_path_key(cfg_p)
+    try:
+        st = os.stat(cfg_p)
+        mtime_ns = int(st.st_mtime_ns)
+        size = int(st.st_size)
+    except OSError:
+        return default_ultracode_config()
+
+    with _ULTRACODE_CACHE_LOCK:
+        cached = _ULTRACODE_CACHE.get(key)
+        if cached is not None and cached[0] == mtime_ns and cached[1] == size:
+            return dict(cached[2])
+
+    try:
+        raw_obj = json.loads(cfg_p.read_text(encoding="utf-8-sig"))
+        uc_raw = raw_obj.get("ultracode") if isinstance(raw_obj, dict) else None
+        normed = normalize_ultracode_config(uc_raw)
+    except Exception:
+        return default_ultracode_config()
+
+    with _ULTRACODE_CACHE_LOCK:
+        if len(_ULTRACODE_CACHE) > 32:
+            _ULTRACODE_CACHE.clear()
+        _ULTRACODE_CACHE[key] = (mtime_ns, size, dict(normed))
+    return normed
+
+
+def invalidate_ultracode_config_cache(config_path: str | Path | None = None) -> None:
+    """Invalidate cached UltraCode config snapshot (for immediate visibility after writes)."""
+    with _ULTRACODE_CACHE_LOCK:
+        if config_path is None:
+            _ULTRACODE_CACHE.clear()
+        else:
+            _ULTRACODE_CACHE.pop(norm_path_key(resolve_admin_config_path(config_path)), None)
+
+
+def is_ultracode_enabled(config_path: str | Path | None = None) -> bool:
+    """Return True iff canonical UltraCode is currently enabled in quota_guard_config.json."""
+    return bool(load_ultracode_config(config_path).get("enabled", False))
 
 
 DEFAULT_MAX_REPO_CACHES = 12
@@ -2835,8 +3085,34 @@ def ensure_admin_tables(con: sqlite3.Connection) -> None:
             raise
 
 
+def ensure_ultracode_tables(con: sqlite3.Connection) -> None:
+    """Idempotently create all 6 WAL v12 UltraCode tables, 7 indexes, and singleton state row."""
+    was_in_tx = bool(con.in_transaction)
+    for attempt in range(25):
+        try:
+            for stmt in _ULTRACODE_SCHEMA_STMTS:
+                con.execute(stmt)
+            con.execute(
+                "INSERT OR IGNORE INTO ultracode_state(id, enabled, never_elevate_permissions, updated_at) "
+                "VALUES (1, 0, 1, 0)"
+            )
+            if not was_in_tx and con.in_transaction:
+                con.commit()
+            break
+        except sqlite3.OperationalError as exc:
+            if not was_in_tx and con.in_transaction:
+                try:
+                    con.rollback()
+                except Exception:
+                    pass
+            if _is_sqlite_busy_error(exc) and attempt < 24:
+                _sqlite_busy_sleep(attempt)
+                continue
+            raise
+
+
 def ensure_ace_state_schema(con: sqlite3.Connection) -> None:
-    """Idempotently create ACE state tables (repo_knowledge, repo_world_snapshots, ace_branches, ace_handles, admin_*)."""
+    """Idempotently create ACE state tables (repo_knowledge, repo_world_snapshots, ace_branches, ace_handles, admin_*, ultracode_*)."""
     schema_sql = """
         CREATE TABLE IF NOT EXISTS repo_knowledge (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -2978,6 +3254,7 @@ def ensure_ace_state_schema(con: sqlite3.Connection) -> None:
                 con.execute("CREATE INDEX IF NOT EXISTS idx_fm_ns ON file_mutations(mutated_at_ns DESC)")
             hcols = _migrate_handles_schema(con)
             ensure_admin_tables(con)
+            ensure_ultracode_tables(con)
             db_key = _sqlite_db_cache_key(con)
             if db_key:
                 with _HANDLES_SCHEMA_LOCK:
@@ -3986,7 +4263,7 @@ def get_repo_world_snapshot(
         return None
     if not validate:
         res["fresh"] = True
-    # Preserve legacy ace_graph field aliases alongside v0.1.3 canonical fields
+    # Preserve legacy ace_graph field aliases alongside v0.1.4 canonical fields
     res["current_git_head"] = res["git_head"]
     res["current_repo_fp"] = res["repo_fp"]
     return res

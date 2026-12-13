@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Deadlock-proof fail-open launcher for AntiLimity v0.1.3 (QuotaGuard) hooks.
+Deadlock-proof fail-open launcher for AntiLimity v0.1.4 (QuotaGuard + Admin Mode + UltraCode) hooks.
 Catches ALL BaseException (including SyntaxError / ImportError / re.error)
 so a bug in quota_guard.py can NEVER block or lock out Antigravity tools.
 Compatible with `python.exe -S -B` (skips site-packages & .pyc writes).

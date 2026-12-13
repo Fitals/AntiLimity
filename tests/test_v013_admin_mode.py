@@ -529,15 +529,15 @@ def main() -> int:
                 try:
                     assert con.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
                     uv = con.execute("PRAGMA user_version").fetchone()[0]
-                    assert uv == 11, f"v{src_uv}->v11 migration got user_version={uv}"
+                    assert uv >= 11, f"v{src_uv}->v11+ migration got user_version={uv}"
                     tabs = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-                    assert ADMIN_TABLES.issubset(tabs), f"Missing admin tables after v{src_uv}->v11: {ADMIN_TABLES - tabs}"
+                    assert ADMIN_TABLES.issubset(tabs), f"Missing admin tables after v{src_uv}->v11+: {ADMIN_TABLES - tabs}"
                     kept = con.execute(f"SELECT last_pt FROM conv_state WHERE cid='keep-v{src_uv}-row'").fetchone()
-                    assert kept == (50000 + src_uv * 1000,), f"Lost row in v{src_uv}->v11: {kept}"
+                    assert kept == (50000 + src_uv * 1000,), f"Lost row in v{src_uv}->v11+: {kept}"
                 finally:
                     con.close()
 
-            # 4. Corrupt-triplet self-heal -> WAL v11 (native)
+            # 4. Corrupt-triplet self-heal -> WAL v11+ (native)
             if exe_path is not None:
                 c_db = a1_dir / "corrupt_v11.db"
                 c_db.write_bytes(b"CORRUPTED_V11_HEADER" * 128)
@@ -554,7 +554,7 @@ def main() -> int:
                 ch = sqlite3.connect(str(c_db))
                 try:
                     assert ch.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
-                    assert ch.execute("PRAGMA user_version").fetchone()[0] == 11
+                    assert ch.execute("PRAGMA user_version").fetchone()[0] >= 11
                     tabs = {r[0] for r in ch.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
                     assert ADMIN_TABLES.issubset(tabs)
                 finally:
@@ -1568,8 +1568,8 @@ def main() -> int:
             assert "resources" in init_r["capabilities"], init_r
 
             tmap = {t["name"]: t for t in tools}
-            assert set(tmap.keys()) == {"read", "grep", "exec", "memory", "media", "graph", "vm", "branch", "admin", "admin_ui_action"}, set(tmap.keys())
-            eager = [t for t in tools if t["name"] not in ("branch", "media", "admin", "admin_ui_action")]
+            assert set(tmap.keys()) == {"read", "grep", "exec", "memory", "media", "graph", "vm", "branch", "admin", "ultracode", "admin_ui_action"}, set(tmap.keys())
+            eager = [t for t in tools if t["name"] not in ("branch", "media", "admin", "ultracode", "admin_ui_action")]
             assert len(eager) == 6
             eager_bytes = len(json.dumps(eager, separators=(",", ":")).encode("utf-8"))
             assert eager_bytes == 3294 and eager_bytes <= 3316, f"Expected exact 3,294 B <= 3,316 B eager tools, got {eager_bytes} B"
@@ -1597,7 +1597,7 @@ def main() -> int:
             assert len(adm_txt.encode("utf-8")) <= ace_mcp.MAX_MCP_UTF8_BYTES
             assert isinstance(adm_res.get("structuredContent"), dict) and adm_res["structuredContent"].get("ok") is True, adm_res
 
-            # 2. --admin-only server mode (strictly 2 tools, 0 eager)
+            # 2. --admin-only server mode (strictly 3 tools: admin, ultracode, admin_ui_action; 0 eager)
             ao_msgs = _mcp_stdio_session(
                 [
                     {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "a6-ao", "version": EXPECTED_VER}}},
@@ -1608,7 +1608,7 @@ def main() -> int:
                 extra_args=["--admin-only"],
             )
             ao_tools = next(m["result"]["tools"] for m in ao_msgs if m.get("id") == 2)
-            assert [t["name"] for t in ao_tools] == ["admin", "admin_ui_action"], [t["name"] for t in ao_tools]
+            assert [t["name"] for t in ao_tools] == ["admin", "ultracode", "admin_ui_action"], [t["name"] for t in ao_tools]
 
             # 3. HTML self-containment, SEP-1865 protocol, exact 5-mode strings & JS syntax check
             raw_html = ADMIN_HTML_PATH.read_bytes()
@@ -1730,7 +1730,7 @@ def main() -> int:
             rule_p = PLUGIN_DIR / "rules" / "admin_mode.md"
             assert rule_p.is_file() and "model_decision" in rule_p.read_text(encoding="utf-8"), f"Missing model_decision rule in {rule_p}"
 
-            return f"eager={eager_bytes}B, --admin-only=2, _ui_nonce+P1-5(sc={rpc_audit_sc_bytes}B/{rpc_state_sc_bytes}B<=8400B)+SEP-1865+CSP+{js_note}, plugin.json+/admin OK"
+            return f"eager={eager_bytes}B, --admin-only={len(ao_tools)}, _ui_nonce+P1-5(sc={rpc_audit_sc_bytes}B/{rpc_state_sc_bytes}B<=8400B)+SEP-1865+CSP+{js_note}, plugin.json+/admin OK"
 
         run_gate("A6", "MCP App UI Panel, Exact 3,294 B Budget, Plugin Schema & /admin Skill", gate_a6, enabled)
 

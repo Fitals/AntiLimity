@@ -1,4 +1,4 @@
-"""AntiLimity v0.1.3 (ACE) — Watcher-Driven O(k) SQLite WAL FTS5 & Structural Query Engine.
+"""AntiLimity v0.1.4 (ACE) — Watcher-Driven O(k) SQLite WAL FTS5 & Structural Query Engine.
 
 Zero external dependencies (Python 3.10-3.14 stdlib sqlite3 with FTS5 trigram).
 Key invariants:
@@ -34,7 +34,7 @@ ACE_VERSION: str = ace_common.ACE_VERSION
 SKIP_DIRS: frozenset[str] = ace_common.ALWAYS_SKIP_DIRS
 
 MAX_FILE_BYTES = 1_048_576  # 1 MiB cap
-SCHEMA_VERSION = "0.1.3-trigram-full"
+SCHEMA_VERSION = "0.1.4-trigram-full"
 
 _CODE_EXTS: frozenset[str] = frozenset({
     ".java", ".py", ".pyw", ".pyi",

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""AntiLimity v0.1.3 (ACE) Hardened Multi-Ecosystem External-Type Oracle 2.0.
+"""AntiLimity v0.1.4 (ACE) Hardened Multi-Ecosystem External-Type Oracle 2.0.
 
 Supports:
   - JVM bytecode (.class / .jar / .jmod): pure-Python stdlib JVMS §4 binary parser
@@ -44,8 +44,8 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 import ace_common
 
-SCHEMA_VERSION: str = "0.1.3"
-GRAPH_SCHEMA_VERSION: str = "0.1.3"
+SCHEMA_VERSION: str = "0.1.4"
+GRAPH_SCHEMA_VERSION: str = "0.1.4"
 _MEM_CACHE_MAX: int = 512
 
 # Zip-bomb, archive traversal & parser hardening ceilings
@@ -2395,7 +2395,7 @@ def format_ext_type_result(res: dict[str, Any] | None, query: str) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
-        description="AntiLimity v0.1.3 (ACE) Multi-Ecosystem External-Type Oracle (.class/.jar/.jmod, .whl/.pyi, .d.ts)"
+        description="AntiLimity v0.1.4 (ACE) Multi-Ecosystem External-Type Oracle (.class/.jar/.jmod, .whl/.pyi, .d.ts)"
     )
     ap.add_argument("type_query", help="FQCN, simple name, py:<mod.Sym>, ts:<pkg.Sym>, or jvm:<FQN>")
     ap.add_argument("--repo", type=Path, default=None, help="Optional repo root for project-local jars/stubs/node_modules")

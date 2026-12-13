@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 440" width="960" height="440" role="img" aria-label="AntiLimity v0.1.3 Local Architecture and 5-Layer Admin Mode Integration">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 476" width="960" height="476" role="img" aria-label="AntiLimity v0.1.4 Local Architecture with Orthogonal UltraCode Overlay across All 5 Local Permissions Modes">
   <defs>
     <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
       <stop offset="0%" stop-color="#0D1117"/>
@@ -6,9 +6,10 @@
     </linearGradient>
     <linearGradient id="agStripe" x1="0%" y1="0%" x2="100%" y2="0%">
       <stop offset="0%" stop-color="#2979FF"/>
-      <stop offset="33%" stop-color="#34A853"/>
-      <stop offset="66%" stop-color="#FBBC05"/>
-      <stop offset="100%" stop-color="#EA4335"/>
+      <stop offset="28%" stop-color="#34A853"/>
+      <stop offset="56%" stop-color="#FBBC05"/>
+      <stop offset="78%" stop-color="#EA4335"/>
+      <stop offset="100%" stop-color="#8B5CF6"/>
     </linearGradient>
     <marker id="arrBlue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
       <path d="M 0 1 L 10 5 L 0 9 z" fill="#4285F4"/>
@@ -16,8 +17,8 @@
     <marker id="arrGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
       <path d="M 0 1 L 10 5 L 0 9 z" fill="#34A853"/>
     </marker>
-    <marker id="arrGold" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-      <path d="M 0 1 L 10 5 L 0 9 z" fill="#FBBC05"/>
+    <marker id="arrPurple" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#A78BFA"/>
     </marker>
   </defs>
 
@@ -25,137 +26,145 @@
     .f { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
     .m { font-family: "Cascadia Code", "JetBrains Mono", Consolas, monospace; }
     .h { font-size: 15px; font-weight: 700; fill: #F0F6FC; }
-    .sub { font-size: 10.5px; fill: #8B949E; }
-    .box-t { font-size: 12.5px; font-weight: 700; fill: #F0F6FC; }
-    .box-s { font-size: 9.5px; fill: #9CA3AF; }
-    .box-xs { font-size: 8.6px; fill: #8B949E; }
-    .chip { font-size: 9px; font-weight: 600; fill: #E6EDF3; }
-    .edge { font-size: 9px; fill: #8B949E; }
-    .badge-b { font-size: 9.8px; font-weight: 700; fill: #58A6FF; }
-    .badge-g { font-size: 9.8px; font-weight: 700; fill: #3FB950; }
-    .badge-y { font-size: 9.8px; font-weight: 700; fill: #F2CC60; }
+    .sub { font-size: 10.2px; fill: #8B949E; }
+    .box-t { font-size: 12.2px; font-weight: 700; fill: #F0F6FC; }
+    .box-s { font-size: 9.2px; fill: #9CA3AF; }
+    .box-xs { font-size: 8.4px; fill: #8B949E; }
+    .chip { font-size: 8.8px; font-weight: 600; fill: #E6EDF3; }
+    .chip-p { font-size: 8.8px; font-weight: 700; fill: #C4B5FD; }
+    .edge { font-size: 8.8px; fill: #8B949E; }
+    .badge-b { font-size: 9.5px; font-weight: 700; fill: #58A6FF; }
+    .badge-g { font-size: 9.5px; font-weight: 700; fill: #3FB950; }
+    .badge-y { font-size: 9.5px; font-weight: 700; fill: #F2CC60; }
+    .badge-p { font-size: 9.5px; font-weight: 700; fill: #A78BFA; }
   </style>
 
   <!-- Outer Frame -->
-  <rect x="0.5" y="0.5" width="959" height="439" rx="14" fill="url(#bg)" stroke="#21262D"/>
+  <rect x="0.5" y="0.5" width="959" height="475" rx="14" fill="url(#bg)" stroke="#21262D"/>
   <rect x="1" y="1" width="958" height="3" rx="1.5" fill="url(#agStripe)"/>
 
   <!-- Header -->
-  <text x="24" y="32" class="f h">AntiLimity v0.1.3 — Local Engine &amp; 5-Layer Admin Mode Topology</text>
-  <text x="24" y="49" class="f sub">Official Antigravity Hooks (incl. Stop) + MCP App UI + Plugin (/admin) + stdio MCP · Zero IDE Patching</text>
-  <line x1="24" y1="62" x2="936" y2="62" stroke="#21262D"/>
+  <text x="24" y="31" class="f h">AntiLimity v0.1.4 — Local Architecture &amp; Orthogonal UltraCode Overlay</text>
+  <text x="24" y="48" class="f sub">5 Official Antigravity Layers (Hooks + Stop + Purple MCP App UI + Plugin + CLI) · Zero IDE Patching</text>
+  <line x1="24" y1="61" x2="936" y2="61" stroke="#21262D"/>
 
-  <!-- Left Column: Antigravity IDE + MCP App UI + Official Plugin + CLI -->
-  <rect x="24" y="74" width="210" height="316" rx="10" fill="#161B22" stroke="#30363D"/>
-  <path d="M 113 114 C 120 88, 138 88, 145 114 C 137 104, 121 104, 113 114 Z" fill="url(#agStripe)"/>
-  <text x="129" y="135" text-anchor="middle" class="f box-t">Google Antigravity</text>
-  <text x="129" y="150" text-anchor="middle" class="f box-s">Unmodified IDE · 0 Patching</text>
-  <line x1="40" y1="160" x2="218" y2="160" stroke="#262C36"/>
+  <!-- Left Column: Antigravity IDE + Unified Purple UI + 5x2 Selector + Plugin + CLI -->
+  <rect x="24" y="73" width="210" height="354" rx="10" fill="#161B22" stroke="#30363D"/>
+  <path d="M 113 108 C 120 84, 138 84, 145 108 C 137 99, 121 99, 113 108 Z" fill="url(#agStripe)"/>
+  <text x="129" y="128" text-anchor="middle" class="f box-t">Google Antigravity</text>
+  <text x="129" y="143" text-anchor="middle" class="f box-s">Unmodified IDE · 0 Patching</text>
+  <line x1="38" y1="153" x2="220" y2="153" stroke="#262C36"/>
 
-  <!-- Layer 1: MCP App UI Panel -->
-  <rect x="36" y="170" width="186" height="62" rx="6" fill="#0D1117" stroke="#2EA043" stroke-opacity="0.6"/>
-  <text x="129" y="187" text-anchor="middle" class="m badge-g">MCP App UI Panel</text>
-  <text x="129" y="203" text-anchor="middle" class="m box-xs">ui://antilimity/admin-panel.html</text>
-  <text x="129" y="219" text-anchor="middle" class="f box-xs">aux_pane · sidebar · _UI_NONCE</text>
+  <!-- Layer 1: Unified Purple MCP App UI -->
+  <rect x="36" y="162" width="186" height="60" rx="6" fill="#0D1117" stroke="#8B5CF6" stroke-opacity="0.75"/>
+  <text x="129" y="179" text-anchor="middle" class="m badge-p">Purple MCP App UI</text>
+  <text x="129" y="195" text-anchor="middle" class="m box-xs">ui://antilimity/admin-panel.html</text>
+  <text x="129" y="211" text-anchor="middle" class="f box-xs">55.9 KB · _UI_NONCE · 0 XSS</text>
+
+  <!-- Orthogonal 5x2 Selector Box -->
+  <rect x="36" y="230" width="186" height="62" rx="6" fill="#141024" stroke="#A78BFA" stroke-opacity="0.65"/>
+  <text x="129" y="247" text-anchor="middle" class="m badge-p">5 Modes + UltraCode</text>
+  <text x="129" y="263" text-anchor="middle" class="m box-xs">Req | Def | Auto | Turbo | Admin</text>
+  <text x="129" y="279" text-anchor="middle" class="f box-xs">Orthogonal #8B5CF6 Overlay</text>
 
   <!-- Layer 2: Official Plugin -->
-  <rect x="36" y="242" width="186" height="48" rx="6" fill="#0D1117" stroke="#1F6FEB" stroke-opacity="0.6"/>
-  <text x="129" y="260" text-anchor="middle" class="m badge-b">Official Plugin (/admin)</text>
-  <text x="129" y="277" text-anchor="middle" class="f box-xs">plugins/antilimity · 0 dup MCP</text>
+  <rect x="36" y="300" width="186" height="52" rx="6" fill="#0D1117" stroke="#1F6FEB" stroke-opacity="0.6"/>
+  <text x="129" y="318" text-anchor="middle" class="m badge-b">Plugin (/admin /ultracode)</text>
+  <text x="129" y="336" text-anchor="middle" class="f box-xs">plugins/antilimity · 0 dup MCP</text>
 
-  <!-- Layer 5: CLI + Model Guarantee -->
-  <rect x="36" y="300" width="186" height="50" rx="6" fill="#0D1117" stroke="#262C36"/>
-  <text x="129" y="318" text-anchor="middle" class="m badge-y">admin.bat · doctor.bat</text>
-  <text x="129" y="336" text-anchor="middle" class="f box-xs">512k Full Model · 0 Net Calls</text>
-
-  <text x="129" y="374" text-anchor="middle" class="m box-xs">Req-&gt;Def-&gt;Auto-&gt;Turbo-&gt;Admin</text>
+  <!-- Layer 5: CLI + Full Model -->
+  <rect x="36" y="360" width="186" height="54" rx="6" fill="#0D1117" stroke="#262C36"/>
+  <text x="129" y="378" text-anchor="middle" class="m badge-y">ultracode · admin · doctor</text>
+  <text x="129" y="396" text-anchor="middle" class="f box-xs">512k Full Model · 0 Net Calls</text>
 
   <!-- Arrows IDE -> QuotaGuard & ACE -->
-  <path d="M 234 150 L 292 150" stroke="#4285F4" stroke-width="1.8" fill="none" marker-end="url(#arrBlue)"/>
-  <text x="263" y="142" text-anchor="middle" class="m edge">Hooks</text>
-  <text x="263" y="166" text-anchor="middle" class="m edge">+ Stop</text>
+  <path d="M 234 156 L 292 156" stroke="#4285F4" stroke-width="1.8" fill="none" marker-end="url(#arrBlue)"/>
+  <text x="263" y="148" text-anchor="middle" class="m edge">Hooks</text>
+  <text x="263" y="171" text-anchor="middle" class="m edge">+ Stop</text>
 
-  <path d="M 234 314 L 292 314" stroke="#34A853" stroke-width="1.8" fill="none" marker-end="url(#arrGreen)"/>
-  <text x="263" y="306" text-anchor="middle" class="m edge">stdio</text>
-  <text x="263" y="330" text-anchor="middle" class="m edge">+ UI</text>
+  <path d="M 234 340 L 292 340" stroke="#34A853" stroke-width="1.8" fill="none" marker-end="url(#arrGreen)"/>
+  <text x="263" y="332" text-anchor="middle" class="m edge">stdio</text>
+  <text x="263" y="355" text-anchor="middle" class="m edge">+ UI</text>
 
-  <!-- Middle Top: QuotaGuard Native C++20 WAL v11 -->
-  <rect x="298" y="74" width="322" height="150" rx="10" fill="#161B22" stroke="#1F6FEB" stroke-opacity="0.65"/>
-  <text x="314" y="96" class="f box-t">QuotaGuard Native</text>
-  <text x="604" y="96" text-anchor="end" class="m badge-b">C++20 /MT</text>
-  <text x="314" y="114" class="m box-s">quota_guard_fast.exe · 15 matchers + Stop</text>
+  <!-- Middle Top: QuotaGuard Native C++20 WAL v12 -->
+  <rect x="298" y="73" width="322" height="168" rx="10" fill="#161B22" stroke="#1F6FEB" stroke-opacity="0.65"/>
+  <text x="314" y="95" class="f box-t">QuotaGuard Native</text>
+  <text x="604" y="95" text-anchor="end" class="m badge-b">C++20 /MT</text>
+  <text x="314" y="113" class="m box-s">quota_guard_fast.exe · 19 matchers + Stop</text>
 
-  <rect x="314" y="124" width="90" height="22" rx="4" fill="#0D1117" stroke="#262C36"/>
-  <text x="359" y="139" text-anchor="middle" class="m chip">PreInv O(d)</text>
-  <rect x="411" y="124" width="96" height="22" rx="4" fill="#0D1117" stroke="#262C36"/>
-  <text x="459" y="139" text-anchor="middle" class="m chip">PreTool SEC11</text>
+  <rect x="314" y="124" width="90" height="22" rx="4" fill="#141024" stroke="#8B5CF6" stroke-opacity="0.7"/>
+  <text x="359" y="139" text-anchor="middle" class="m chip-p">T0-T3 &lt;1ms</text>
+  <rect x="411" y="124" width="96" height="22" rx="4" fill="#141024" stroke="#8B5CF6" stroke-opacity="0.7"/>
+  <text x="459" y="139" text-anchor="middle" class="m chip-p">SEC-11 + 12</text>
   <rect x="514" y="124" width="90" height="22" rx="4" fill="#0D1117" stroke="#262C36"/>
   <text x="559" y="139" text-anchor="middle" class="m chip">Stop cap=2</text>
 
-  <rect x="314" y="153" width="90" height="22" rx="4" fill="#0D1117" stroke="#262C36"/>
-  <text x="359" y="168" text-anchor="middle" class="m chip">WAL v11 32w</text>
-  <rect x="411" y="153" width="96" height="22" rx="4" fill="#0D1117" stroke="#262C36"/>
-  <text x="459" y="168" text-anchor="middle" class="m chip">6-Ext Tier-0</text>
-  <rect x="514" y="153" width="90" height="22" rx="4" fill="#0D1117" stroke="#262C36"/>
-  <text x="559" y="168" text-anchor="middle" class="m chip">14-Lang AST</text>
+  <rect x="314" y="154" width="90" height="22" rx="4" fill="#0D1117" stroke="#262C36"/>
+  <text x="359" y="169" text-anchor="middle" class="m chip">WAL v12 2P</text>
+  <rect x="411" y="154" width="96" height="22" rx="4" fill="#141024" stroke="#8B5CF6" stroke-opacity="0.7"/>
+  <text x="459" y="169" text-anchor="middle" class="m chip-p">A-&gt;B-&gt;A SHA</text>
+  <rect x="514" y="154" width="90" height="22" rx="4" fill="#0D1117" stroke="#262C36"/>
+  <text x="559" y="169" text-anchor="middle" class="m chip">6-Ext + AST</text>
 
-  <text x="314" y="196" class="m box-s">3 OS DLLs · /DEBUG:NONE · forbid_os_elev</text>
-  <text x="314" y="213" class="m box-s">9.0ms non-admin Stop · 97/97 SEC-11 parity</text>
+  <text x="314" y="198" class="m box-s">3 OS DLLs · /DEBUG:NONE · 846.8 KB</text>
+  <text x="314" y="216" class="m box-s">0 B T0 steer · 280/280 SEC-12 deny</text>
+  <text x="314" y="232" class="m box-xs">2-probe TOCTOU WAL · UTF-8 ? glob · Win32 ext</text>
 
   <!-- Middle Bottom: ACE Semantic MCP Server -->
-  <rect x="298" y="238" width="322" height="152" rx="10" fill="#161B22" stroke="#2EA043" stroke-opacity="0.65"/>
-  <text x="314" y="260" class="f box-t">ACE MCP Server</text>
-  <text x="604" y="260" text-anchor="end" class="m badge-g">3,294 B eager</text>
-  <text x="314" y="278" class="m box-s">ace_mcp.py · 6 eager (0 B bloat) · &lt;= 9.6 KB</text>
+  <rect x="298" y="254" width="322" height="173" rx="10" fill="#161B22" stroke="#2EA043" stroke-opacity="0.65"/>
+  <text x="314" y="276" class="f box-t">ACE MCP Server</text>
+  <text x="604" y="276" text-anchor="end" class="m badge-g">3,294 B eager</text>
+  <text x="314" y="294" class="m box-s">ace_mcp.py · 6 eager (+0 B) · &lt;= 9.6 KB</text>
 
-  <rect x="314" y="288" width="48" height="22" rx="4" fill="#0D1117" stroke="#262C36"/>
-  <text x="338" y="303" text-anchor="middle" class="m chip">read</text>
-  <rect x="369" y="288" width="48" height="22" rx="4" fill="#0D1117" stroke="#262C36"/>
-  <text x="393" y="303" text-anchor="middle" class="m chip">grep</text>
-  <rect x="424" y="288" width="52" height="22" rx="4" fill="#0D1117" stroke="#262C36"/>
-  <text x="450" y="303" text-anchor="middle" class="m chip">graph</text>
-  <rect x="483" y="288" width="48" height="22" rx="4" fill="#0D1117" stroke="#262C36"/>
-  <text x="507" y="303" text-anchor="middle" class="m chip">exec</text>
-  <rect x="538" y="288" width="66" height="22" rx="4" fill="#0D1117" stroke="#262C36"/>
-  <text x="571" y="303" text-anchor="middle" class="m chip">mem / vm</text>
+  <rect x="314" y="305" width="48" height="22" rx="4" fill="#0D1117" stroke="#262C36"/>
+  <text x="338" y="320" text-anchor="middle" class="m chip">read</text>
+  <rect x="369" y="305" width="48" height="22" rx="4" fill="#0D1117" stroke="#262C36"/>
+  <text x="393" y="320" text-anchor="middle" class="m chip">grep</text>
+  <rect x="424" y="305" width="52" height="22" rx="4" fill="#0D1117" stroke="#262C36"/>
+  <text x="450" y="320" text-anchor="middle" class="m chip">graph</text>
+  <rect x="483" y="305" width="48" height="22" rx="4" fill="#0D1117" stroke="#262C36"/>
+  <text x="507" y="320" text-anchor="middle" class="m chip">exec</text>
+  <rect x="538" y="305" width="66" height="22" rx="4" fill="#0D1117" stroke="#262C36"/>
+  <text x="571" y="320" text-anchor="middle" class="m chip">mem / vm</text>
 
-  <rect x="314" y="317" width="84" height="22" rx="4" fill="#0D1117" stroke="#2EA043" stroke-opacity="0.65"/>
-  <text x="356" y="332" text-anchor="middle" class="m chip">admin lazy</text>
-  <rect x="405" y="317" width="112" height="22" rx="4" fill="#0D1117" stroke="#2EA043" stroke-opacity="0.65"/>
-  <text x="461" y="332" text-anchor="middle" class="m chip">admin_ui_action</text>
-  <rect x="524" y="317" width="80" height="22" rx="4" fill="#0D1117" stroke="#262C36"/>
-  <text x="564" y="332" text-anchor="middle" class="m chip">branch/med</text>
+  <rect x="314" y="335" width="90" height="22" rx="4" fill="#141024" stroke="#8B5CF6" stroke-opacity="0.8"/>
+  <text x="359" y="350" text-anchor="middle" class="m chip-p">ultracode</text>
+  <rect x="411" y="335" width="106" height="22" rx="4" fill="#0D1117" stroke="#2EA043" stroke-opacity="0.65"/>
+  <text x="464" y="350" text-anchor="middle" class="m chip">admin + ui_act</text>
+  <rect x="524" y="335" width="80" height="22" rx="4" fill="#0D1117" stroke="#262C36"/>
+  <text x="564" y="350" text-anchor="middle" class="m chip">branch/med</text>
 
-  <text x="314" y="360" class="m box-s">128-bit _UI_NONCE · 0 DOM XSS · SEP-1865</text>
-  <text x="314" y="377" class="m box-s">resources/read -&gt; admin-panel.html (45.7 KB)</text>
+  <text x="314" y="379" class="m box-s">11 tools total · --admin-only: 3 lazy</text>
+  <text x="314" y="397" class="m box-s">128-bit _UI_NONCE · SEP-1865 Purple UI</text>
+  <text x="314" y="414" class="m box-xs">Server-confirmed #8B5CF6 across 5/5 modes</text>
 
   <!-- Arrows Middle -> Right Subsystems -->
-  <path d="M 620 150 L 668 150" stroke="#FBBC05" stroke-width="1.8" fill="none" marker-end="url(#arrGold)"/>
-  <path d="M 620 314 L 668 314" stroke="#34A853" stroke-width="1.8" fill="none" marker-end="url(#arrGreen)"/>
-  <path d="M 644 150 L 644 314" stroke="#30363D" stroke-width="1.4" stroke-dasharray="4 3" fill="none"/>
+  <path d="M 620 156 L 668 156" stroke="#A78BFA" stroke-width="1.8" fill="none" marker-end="url(#arrPurple)"/>
+  <path d="M 620 340 L 668 340" stroke="#34A853" stroke-width="1.8" fill="none" marker-end="url(#arrGreen)"/>
+  <path d="M 644 156 L 644 340" stroke="#30363D" stroke-width="1.4" stroke-dasharray="4 3" fill="none"/>
 
-  <!-- Right Column Top: Admin Engine & SQLite WAL v11 -->
-  <rect x="674" y="74" width="262" height="150" rx="10" fill="#161B22" stroke="#D29922" stroke-opacity="0.6"/>
-  <text x="690" y="96" class="f box-t">Admin &amp; WAL v11</text>
-  <text x="920" y="96" text-anchor="end" class="m badge-y">ace_admin.py</text>
-  <text x="690" y="118" class="m box-s">· state.db (WAL v11, 5 admin_*)</text>
-  <text x="690" y="137" class="m box-s">· ace_state.db (Ledger + rehydrate)</text>
-  <text x="690" y="156" class="m box-s">· Tier A SHA-256 + pre_rollback</text>
-  <text x="690" y="175" class="m box-s">· 2-Err Pivot -&gt; RECOVER / BLOCK</text>
-  <text x="690" y="194" class="m box-s">· PCSC v2.2 Anchor (1,095 B)</text>
-  <text x="690" y="213" class="m box-s">· 10-Eco Verify Detect (3.7 ms)</text>
+  <!-- Right Column Top: UltraCode & Admin Engine + WAL v12 -->
+  <rect x="674" y="73" width="262" height="168" rx="10" fill="#161B22" stroke="#8B5CF6" stroke-opacity="0.75"/>
+  <text x="690" y="95" class="f box-t">UltraCode &amp; Admin</text>
+  <text x="920" y="95" text-anchor="end" class="m badge-p">WAL v12</text>
+  <text x="690" y="117" class="m box-s">· T0-T3 + context_pack (28.65x)</text>
+  <text x="690" y="137" class="m box-s">· Mission Anchor + PCSC v2.3</text>
+  <text x="690" y="157" class="m box-s">· Kahn DAG Workstreams + CoW</text>
+  <text x="690" y="177" class="m box-s">· SEC-12A..12C (never_elev=1)</text>
+  <text x="690" y="197" class="m box-s">· Tier A SHA-256 + pre_rollback</text>
+  <text x="690" y="217" class="m box-s">· A-&gt;B-&gt;A Pivot + 25.9ms Rehydr</text>
 
   <!-- Right Column Bottom: Semantic, Watcher & Isolation -->
-  <rect x="674" y="238" width="262" height="152" rx="10" fill="#161B22" stroke="#30363D"/>
-  <text x="690" y="260" class="f box-t">Semantic &amp; Isolation</text>
-  <text x="920" y="260" text-anchor="end" class="m badge-g">~/.gemini</text>
-  <text x="690" y="282" class="m box-s">· Win32 Watcher (&lt; 5ms 5k SLA)</text>
-  <text x="690" y="301" class="m box-s">· AST-snap Contracts + Manifest</text>
-  <text x="690" y="320" class="m box-s">· Graph 2.5 + FTS5 + Verifier 2.5</text>
-  <text x="690" y="339" class="m box-s">· Pure-Py 3-Way CoW + Gate 1.5</text>
-  <text x="690" y="358" class="m box-s">· 4x Job-Obj VM + Oracle 2.0</text>
-  <text x="690" y="377" class="m box-s">· 287 Security Checks (0 Bypass)</text>
+  <rect x="674" y="254" width="262" height="173" rx="10" fill="#161B22" stroke="#30363D"/>
+  <text x="690" y="276" class="f box-t">Semantic &amp; Isolation</text>
+  <text x="920" y="276" text-anchor="end" class="m badge-g">~/.gemini</text>
+  <text x="690" y="299" class="m box-s">· Win32 Watcher (&lt; 5ms 5k SLA)</text>
+  <text x="690" y="319" class="m box-s">· AST-snap Contracts + Manifest</text>
+  <text x="690" y="339" class="m box-s">· Graph 2.5 + FTS5 + Verifier 2.5</text>
+  <text x="690" y="359" class="m box-s">· Pure-Py 3-Way CoW + Gate 1.5</text>
+  <text x="690" y="379" class="m box-s">· 4x Job-Obj VM + Oracle 2.0</text>
+  <text x="690" y="399" class="m box-s">· 5x2 Orthogonality (0 Bypass)</text>
 
   <!-- Footer -->
-  <text x="24" y="418" class="m sub">All WAL v11 DBs, SHA-256 checkpoints, FTS5 indexes, and PCSC v2.2 capsules stay strictly local. Spec: docs/ARCHITECTURE.md</text>
+  <text x="24" y="454" class="m sub">All WAL v12 DBs, SHA-256 checkpoints, missions, FTS5 indexes, and PCSC v2.3 capsules stay strictly local. Spec: docs/ARCHITECTURE.md</text>
 </svg>

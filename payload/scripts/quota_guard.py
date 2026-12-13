@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
 """
-AntiLimity v0.1.3 (QuotaGuard) — Full-Power Zero-Waste Lifecycle Hook Engine
+AntiLimity v0.1.4 (QuotaGuard + Admin Mode + UltraCode) — Full-Power Zero-Waste Lifecycle Hook Engine
 
 Uses 100% official public Antigravity hooks (`PreInvocation`, `PreToolUse`,
 `PostInvocation`, `PostToolUse`, `Stop`), a Native C++20 x64 fast-path dispatcher
 (`quota_guard_fast.exe` via Windows built-in `winsqlite3.dll`), and
-self-healing SQLite WAL v11 state (`%TEMP%\\agy_quota_guard\\state.db`) to
+self-healing SQLite WAL v12 state (`%TEMP%\\agy_quota_guard\\state.db`) to
 maximize weekly quota longevity at 100% FULL MODEL INTELLIGENCE while supporting
 optional Admin Mode autonomous workspace governance (`SEC-11A..11E`, delta-only
-Admin `PreInvocation` context, and bounded `Stop` anti-stall verification gate):
+Admin `PreInvocation` context, and bounded `Stop` anti-stall verification gate)
+and orthogonal UltraCode adaptive intelligence & orchestration (`SEC-12A..12C`,
+pure-integer `T0-T3` complexity routing, zero-spawn SHA-256 `A->B->A` thrash
+pivot, fused `Admin+UltraCode` `PreInvocation`, and unified `Stop` Blind-Spot Audit):
 
   1. PostInvocation Zero-Waste Auto-Park (`terminationBehavior: "terminate"`):
      - Child final `send_message` auto-park (skips unread closing-echo turn).
@@ -37,6 +40,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import posixpath
 import re
 import sqlite3
 import sys
@@ -425,12 +429,33 @@ def load_config() -> dict[str, Any]:
             "activated_at": 0,
             "activated_by": "",
         },
+        "ultracode": {
+            "enabled": False,
+            "auto_complexity_routing": True,
+            "max_tier": "T3",
+            "pinned_tier": "",
+            "context_pack_max_bytes": 8400,
+            "pre_inv_max_bytes": 550,
+            "combined_pre_inv_max_bytes": 720,
+            "anti_thrash_enabled": True,
+            "oscillation_window": 6,
+            "reread_thrash_threshold": 3,
+            "blind_spot_audit_enabled": True,
+            "max_blind_spot_audits_per_turn": 1,
+            "workstream_lock_enforcement": True,
+            "smart_subagent_routing": True,
+            "never_elevate_permissions": True,
+            "config_epoch": 1,
+            "updated_at": 0,
+            "updated_by": "default",
+        },
     }
     try:
         if CONFIG_PATH.exists():
             raw = json.loads(CONFIG_PATH.read_text(encoding="utf-8-sig"))
             if isinstance(raw, dict):
                 raw_auto = raw.get("autonomy")
+                raw_uc = raw.get("ultracode")
                 defaults.update(raw)
                 auto_merged = dict(defaults["autonomy"])
                 if isinstance(raw_auto, dict):
@@ -445,6 +470,32 @@ def load_config() -> dict[str, Any]:
                 auto_merged["checkpoint_retention_max"] = max(1, min(200, int(auto_merged.get("checkpoint_retention_max", 25))))
                 auto_merged["checkpoint_max_bytes_mb"] = max(8, min(512, int(auto_merged.get("checkpoint_max_bytes_mb", 64))))
                 defaults["autonomy"] = auto_merged
+
+                uc_merged = dict(defaults["ultracode"])
+                if isinstance(raw_uc, dict):
+                    uc_merged.update(raw_uc)
+                uc_merged["enabled"] = bool(uc_merged.get("enabled", False))
+                uc_merged["auto_complexity_routing"] = bool(uc_merged.get("auto_complexity_routing", True))
+                mt = str(uc_merged.get("max_tier") or "T3").strip().upper()
+                uc_merged["max_tier"] = mt if mt in ("T0", "T1", "T2", "T3") else "T3"
+                pt = str(uc_merged.get("pinned_tier") or "").strip().upper()
+                uc_merged["pinned_tier"] = pt if pt in ("T0", "T1", "T2", "T3") else ""
+                uc_merged["context_pack_max_bytes"] = max(2048, min(8400, int(uc_merged.get("context_pack_max_bytes", 8400))))
+                uc_merged["pre_inv_max_bytes"] = max(256, min(600, int(uc_merged.get("pre_inv_max_bytes", 550))))
+                uc_merged["combined_pre_inv_max_bytes"] = max(400, min(800, int(uc_merged.get("combined_pre_inv_max_bytes", 720))))
+                uc_merged["anti_thrash_enabled"] = bool(uc_merged.get("anti_thrash_enabled", True))
+                uc_merged["oscillation_window"] = max(4, min(24, int(uc_merged.get("oscillation_window", 6))))
+                uc_merged["reread_thrash_threshold"] = max(2, min(10, int(uc_merged.get("reread_thrash_threshold", 3))))
+                uc_merged["blind_spot_audit_enabled"] = bool(uc_merged.get("blind_spot_audit_enabled", True))
+                uc_merged["max_blind_spot_audits_per_turn"] = max(0, min(2, int(uc_merged.get("max_blind_spot_audits_per_turn", 1))))
+                uc_merged["workstream_lock_enforcement"] = bool(uc_merged.get("workstream_lock_enforcement", True))
+                uc_merged["smart_subagent_routing"] = bool(uc_merged.get("smart_subagent_routing", True))
+                uc_merged["never_elevate_permissions"] = True  # SEC-12A immutable invariant
+                uc_merged["config_epoch"] = max(1, int(uc_merged.get("config_epoch", 1)))
+                uc_merged["updated_at"] = max(0, int(uc_merged.get("updated_at", 0)))
+                ub = "".join(c for c in str(uc_merged.get("updated_by") or "default") if 32 <= ord(c) <= 126)[:64]
+                uc_merged["updated_by"] = ub or "default"
+                defaults["ultracode"] = uc_merged
     except Exception:
         pass
     return defaults
@@ -463,7 +514,7 @@ def log_event(event: dict[str, Any]) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Atomic Cross-Process SQLite WAL State Store (Schema v11, Self-Healing)
+# Atomic Cross-Process SQLite WAL State Store (Schema v12, Self-Healing)
 # ---------------------------------------------------------------------------
 
 SCHEMA_SQL = """
@@ -717,11 +768,139 @@ CREATE TABLE IF NOT EXISTS admin_recovery_log (
     created_at INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_admin_recovery_cid ON admin_recovery_log(cid, id DESC);
+CREATE TABLE IF NOT EXISTS ultracode_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    enabled INTEGER NOT NULL DEFAULT 0 CHECK (enabled IN (0, 1)),
+    auto_complexity_routing INTEGER NOT NULL DEFAULT 1,
+    max_tier TEXT NOT NULL DEFAULT 'T3' CHECK (max_tier IN ('T0','T1','T2','T3')),
+    pinned_tier TEXT NOT NULL DEFAULT '' CHECK (pinned_tier IN ('','T0','T1','T2','T3')),
+    context_pack_max_bytes INTEGER NOT NULL DEFAULT 8400,
+    pre_inv_max_bytes INTEGER NOT NULL DEFAULT 550,
+    combined_pre_inv_max_bytes INTEGER NOT NULL DEFAULT 720,
+    anti_thrash_enabled INTEGER NOT NULL DEFAULT 1,
+    oscillation_window INTEGER NOT NULL DEFAULT 6,
+    reread_thrash_threshold INTEGER NOT NULL DEFAULT 3,
+    blind_spot_audit_enabled INTEGER NOT NULL DEFAULT 1,
+    max_blind_spot_audits_per_turn INTEGER NOT NULL DEFAULT 1,
+    workstream_lock_enforcement INTEGER NOT NULL DEFAULT 1,
+    smart_subagent_routing INTEGER NOT NULL DEFAULT 1,
+    never_elevate_permissions INTEGER NOT NULL DEFAULT 1 CHECK (never_elevate_permissions = 1),
+    config_epoch INTEGER NOT NULL DEFAULT 1,
+    updated_at INTEGER NOT NULL DEFAULT 0,
+    updated_by TEXT NOT NULL DEFAULT 'default'
+);
+CREATE TABLE IF NOT EXISTS ultracode_sessions (
+    cid TEXT PRIMARY KEY,
+    root_cid TEXT NOT NULL DEFAULT '',
+    repo_id TEXT NOT NULL DEFAULT '',
+    repo_root TEXT NOT NULL DEFAULT '',
+    config_epoch INTEGER NOT NULL DEFAULT 1,
+    tier TEXT NOT NULL DEFAULT 'T0' CHECK (tier IN ('T0','T1','T2','T3')),
+    tier_score INTEGER NOT NULL DEFAULT 0,
+    pinned_tier TEXT NOT NULL DEFAULT '' CHECK (pinned_tier IN ('','T0','T1','T2','T3')),
+    dwell_turns INTEGER NOT NULL DEFAULT 0,
+    mission_id TEXT NOT NULL DEFAULT '',
+    last_user_input_hash TEXT NOT NULL DEFAULT '',
+    last_injected_hash TEXT NOT NULL DEFAULT '',
+    last_injected_anchor_hash TEXT NOT NULL DEFAULT '',
+    last_anchor_inject_turn INTEGER NOT NULL DEFAULT 0,
+    seen_checkpoint_step INTEGER NOT NULL DEFAULT 0,
+    turn_counter INTEGER NOT NULL DEFAULT 0,
+    consecutive_errors INTEGER NOT NULL DEFAULT 0,
+    last_error_sig TEXT NOT NULL DEFAULT '',
+    oscillation_count INTEGER NOT NULL DEFAULT 0,
+    reread_thrash_count INTEGER NOT NULL DEFAULT 0,
+    pivot_required INTEGER NOT NULL DEFAULT 0,
+    pivot_reason TEXT NOT NULL DEFAULT '',
+    edit_history_json TEXT NOT NULL DEFAULT '[]',
+    edited_files_json TEXT NOT NULL DEFAULT '[]',
+    edited_files_count INTEGER NOT NULL DEFAULT 0,
+    distinct_modules_count INTEGER NOT NULL DEFAULT 0,
+    last_edit_at INTEGER NOT NULL DEFAULT 0,
+    last_verify_pass_at INTEGER NOT NULL DEFAULT 0,
+    blind_spot_audit_count INTEGER NOT NULL DEFAULT 0,
+    last_audit_turn_step INTEGER NOT NULL DEFAULT -1,
+    repo_file_count INTEGER NOT NULL DEFAULT 0,
+    cached_max_impact INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_ultracode_sessions_repo ON ultracode_sessions(repo_id, updated_at DESC);
+CREATE TABLE IF NOT EXISTS ultracode_missions (
+    mission_id TEXT PRIMARY KEY,
+    cid TEXT NOT NULL DEFAULT '',
+    root_cid TEXT NOT NULL DEFAULT '',
+    repo_id TEXT NOT NULL DEFAULT '',
+    repo_root TEXT NOT NULL DEFAULT '',
+    original_goal TEXT NOT NULL DEFAULT '',
+    acceptance_criteria_json TEXT NOT NULL DEFAULT '[]',
+    non_negotiables_json TEXT NOT NULL DEFAULT '[]',
+    completed_milestones_json TEXT NOT NULL DEFAULT '[]',
+    active_risks_json TEXT NOT NULL DEFAULT '[]',
+    revisions_json TEXT NOT NULL DEFAULT '[]',
+    status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','completed','abandoned')),
+    anchor_sha256 TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_ultracode_missions_cid ON ultracode_missions(cid, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_ultracode_missions_repo ON ultracode_missions(repo_id, status, updated_at DESC);
+CREATE TABLE IF NOT EXISTS ultracode_workstreams (
+    workstream_id TEXT PRIMARY KEY,
+    mission_id TEXT NOT NULL DEFAULT '',
+    cid TEXT NOT NULL DEFAULT '',
+    root_cid TEXT NOT NULL DEFAULT '',
+    repo_id TEXT NOT NULL DEFAULT '',
+    repo_root TEXT NOT NULL DEFAULT '',
+    name TEXT NOT NULL DEFAULT '',
+    wave INTEGER NOT NULL DEFAULT 1,
+    depends_on_json TEXT NOT NULL DEFAULT '[]',
+    owner_cid TEXT NOT NULL DEFAULT '',
+    mode TEXT NOT NULL DEFAULT 'read_write' CHECK (mode IN ('read_write','read_only','verifier')),
+    write_globs_json TEXT NOT NULL DEFAULT '[]',
+    read_globs_json TEXT NOT NULL DEFAULT '[]',
+    branch_id TEXT NOT NULL DEFAULT '',
+    model_tier TEXT NOT NULL DEFAULT 'inherit' CHECK (model_tier IN ('inherit','flash')),
+    status TEXT NOT NULL DEFAULT 'planned' CHECK (status IN ('planned','running','blocked','merged','completed','abandoned')),
+    goal TEXT NOT NULL DEFAULT '',
+    brief_text TEXT NOT NULL DEFAULT '',
+    blocker_reason TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_ultracode_workstreams_repo_status ON ultracode_workstreams(repo_id, status, wave);
+CREATE INDEX IF NOT EXISTS idx_ultracode_workstreams_mission ON ultracode_workstreams(mission_id, wave);
+CREATE TABLE IF NOT EXISTS ultracode_hypotheses (
+    hyp_id TEXT PRIMARY KEY,
+    mission_id TEXT NOT NULL DEFAULT '',
+    cid TEXT NOT NULL DEFAULT '',
+    repo_id TEXT NOT NULL DEFAULT '',
+    statement TEXT NOT NULL DEFAULT '',
+    prediction TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','supported','refuted','superseded')),
+    evidence_json TEXT NOT NULL DEFAULT '[]',
+    attempt_count INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_ultracode_hypotheses_cid ON ultracode_hypotheses(cid, status, updated_at DESC);
+CREATE TABLE IF NOT EXISTS ultracode_reviews (
+    review_id TEXT PRIMARY KEY,
+    mission_id TEXT NOT NULL DEFAULT '',
+    cid TEXT NOT NULL DEFAULT '',
+    repo_id TEXT NOT NULL DEFAULT '',
+    edited_files_json TEXT NOT NULL DEFAULT '[]',
+    checks_json TEXT NOT NULL DEFAULT '{}',
+    blind_spots_json TEXT NOT NULL DEFAULT '[]',
+    verdict TEXT NOT NULL DEFAULT 'pass' CHECK (verdict IN ('pass','fix_required')),
+    created_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_ultracode_reviews_cid ON ultracode_reviews(cid, created_at DESC);
 """
 
 
 _DB_SCHEMA_READY_PATH: str = ""
-_SCHEMA_TARGET_VERSION = 11
+_SCHEMA_TARGET_VERSION = 12
 
 
 def _is_sqlite_corrupt_exc(exc: BaseException) -> bool:
@@ -738,17 +917,20 @@ def _is_sqlite_corrupt_exc(exc: BaseException) -> bool:
 
 def _is_wal_header_corrupt(db_path: Path) -> bool:
     wal = Path(str(db_path) + "-wal")
-    try:
-        if not wal.is_file():
+
+    def _probe_once() -> bool:
+        try:
+            with open(wal, "rb") as fh:
+                hdr = fh.read(32)
+                try:
+                    sz = os.fstat(fh.fileno()).st_size
+                except OSError:
+                    sz = len(hdr)
+        except OSError:
             return False
-        sz = wal.stat().st_size
-        if sz == 0:
+        if len(hdr) == 0 or sz == 0:
             return False
-        if sz < 32:
-            return True
-        with open(wal, "rb") as fh:
-            hdr = fh.read(32)
-        if len(hdr) < 32:
+        if len(hdr) < 32 or sz < 32:
             return True
         if hdr[0:3] != b"\x37\x7f\x06" or hdr[3] not in (0x82, 0x83):
             return True
@@ -763,12 +945,15 @@ def _is_wal_header_corrupt(db_path: Path) -> bool:
         exp0 = int.from_bytes(hdr[24:28], "big")
         exp1 = int.from_bytes(hdr[28:32], "big")
         return s0 != exp0 or s1 != exp1
-    except OSError:
+
+    if not _probe_once():
         return False
+    time.sleep(0.01)
+    return _probe_once()
 
 
 def _quarantine_corrupt_state_db(db_path: Path) -> bool:
-    """SEC-5: Atomically quarantine state.db + -wal + -shm triplet (max 3 .corrupt.* kept) & rebuild clean WAL v11."""
+    """SEC-5: Atomically quarantine state.db + -wal + -shm triplet (max 3 .corrupt.* kept) & rebuild clean WAL v12."""
     global _DB_SCHEMA_READY_PATH
     tag = f"{int(time.time())}_{os.getpid()}"
     wal_p = Path(str(db_path) + "-wal")
@@ -820,7 +1005,7 @@ def _quarantine_corrupt_state_db(db_path: Path) -> bool:
     return True
 
 
-def _ensure_state_db_schema_v11(con: sqlite3.Connection) -> None:
+def _ensure_state_db_schema_v12(con: sqlite3.Connection) -> None:
     con.execute("PRAGMA journal_mode=WAL")
     con.execute("PRAGMA synchronous=NORMAL")
     con.execute("PRAGMA temp_store=MEMORY")
@@ -834,6 +1019,8 @@ def _ensure_state_db_schema_v11(con: sqlite3.Connection) -> None:
                 "pending_edit_diags", "semantic_events", "tool_waste_stats",
                 "admin_mode_state", "admin_sessions", "admin_decisions",
                 "admin_checkpoints", "admin_recovery_log",
+                "ultracode_state", "ultracode_sessions", "ultracode_missions",
+                "ultracode_workstreams", "ultracode_hypotheses", "ultracode_reviews",
             }
             if req_tbls.issubset(tbls):
                 con.execute("COMMIT")
@@ -901,6 +1088,7 @@ def _ensure_state_db_schema_v11(con: sqlite3.Connection) -> None:
                 "WHERE purgatory_warned_cp = -1 AND purgatory_streak = 0"
             )
         con.execute("INSERT OR IGNORE INTO admin_mode_state(id, mode, updated_at) VALUES (1, 'default', 0)")
+        con.execute("INSERT OR IGNORE INTO ultracode_state(id, enabled, never_elevate_permissions, updated_at) VALUES (1, 0, 1, 0)")
         if uv < _SCHEMA_TARGET_VERSION:
             con.execute(f"PRAGMA user_version = {_SCHEMA_TARGET_VERSION}")
         con.execute("COMMIT")
@@ -913,8 +1101,9 @@ def _ensure_state_db_schema_v11(con: sqlite3.Connection) -> None:
         raise
 
 
-_ensure_state_db_schema_v10 = _ensure_state_db_schema_v11
-_ensure_state_db_schema_v9 = _ensure_state_db_schema_v11
+_ensure_state_db_schema_v11 = _ensure_state_db_schema_v12
+_ensure_state_db_schema_v10 = _ensure_state_db_schema_v12
+_ensure_state_db_schema_v9 = _ensure_state_db_schema_v12
 
 
 def _upsert_tool_waste_stats(
@@ -1036,7 +1225,7 @@ def db_tx(write: bool = True) -> Iterator[sqlite3.Connection]:
             con.execute("PRAGMA temp_store=MEMORY")
             con.execute("PRAGMA mmap_size=33554432")
             if need_init:
-                _ensure_state_db_schema_v10(con)
+                _ensure_state_db_schema_v12(con)
                 _DB_SCHEMA_READY_PATH = db_str
                 _maybe_daily_state_gc(STATE_DB, retention_days=30)
             if write:
@@ -1554,6 +1743,25 @@ def _get_ace_admin() -> Any | None:
     except Exception:
         _ACE_ADMIN_MOD = None
     return _ACE_ADMIN_MOD
+
+
+_ACE_ULTRACODE_MOD: Any = False
+
+
+def _get_ace_ultracode() -> Any | None:
+    """Lazy-load ace_ultracode from scripts_dir (0 ms / 0 imports when UltraCode is OFF)."""
+    global _ACE_ULTRACODE_MOD
+    if _ACE_ULTRACODE_MOD is not False:
+        return _ACE_ULTRACODE_MOD
+    try:
+        scripts_dir = str(Path(__file__).resolve().parent)
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        import ace_ultracode  # type: ignore[import-not-found]
+        _ACE_ULTRACODE_MOD = ace_ultracode
+    except Exception:
+        _ACE_ULTRACODE_MOD = None
+    return _ACE_ULTRACODE_MOD
 
 
 def _has_tilde_prefix(path_str: str) -> bool:
@@ -5439,16 +5647,54 @@ def handle_pre_invocation(payload: dict[str, Any], cfg: dict[str, Any]) -> dict[
             turn0_steps: list[dict[str, Any]] = []
             if edit_diag_only:
                 turn0_steps.append({"ephemeralMessage": edit_diag_only})
-            if (cfg.get("autonomy") or {}).get("mode") == "admin":
+            is_admin_t0 = ((cfg.get("autonomy") or {}).get("mode") == "admin")
+            is_uc_t0 = bool((cfg.get("ultracode") or {}).get("enabled", False))
+            if is_admin_t0 or is_uc_t0:
                 root_cid_req = str(payload.get("rootConversationId") or payload.get("root_conversation_id") or "").strip()
                 if not root_cid_req or root_cid_req == cid:
-                    aa = _get_ace_admin()
-                    if aa is not None:
-                        ares = aa.format_pre_invocation_context(
-                            cid, payload, cfg, state_db=str(STATE_DB), ace_db=str(ACE_STATE_DB)
-                        )
-                        if ares.get("inject") and ares.get("text"):
-                            turn0_steps.append({"systemMessage": {"systemMessage": str(ares["text"])}})
+                    sys_text = ""
+                    if is_admin_t0 and is_uc_t0:
+                        aa = _get_ace_admin()
+                        uc = _get_ace_ultracode()
+                        if aa is not None and hasattr(aa, "format_fused_pre_invocation"):
+                            fres = aa.format_fused_pre_invocation(
+                                cid, payload, cfg, state_db=str(STATE_DB), ace_db=str(ACE_STATE_DB)
+                            )
+                            if fres.get("inject") and fres.get("text"):
+                                sys_text = str(fres["text"])
+                        elif uc is not None:
+                            ares = (
+                                aa.format_pre_invocation_context(
+                                    cid, payload, cfg, state_db=str(STATE_DB), ace_db=str(ACE_STATE_DB)
+                                )
+                                if aa is not None
+                                else None
+                            )
+                            ures = uc.format_ultracode_pre_invocation(
+                                cid, payload, cfg, admin_context=ares, state_db=str(STATE_DB), ace_db=str(ACE_STATE_DB)
+                            )
+                            if ures.get("inject") and ures.get("text"):
+                                sys_text = str(ures["text"])
+                            elif isinstance(ares, dict) and ares.get("inject") and ares.get("text"):
+                                sys_text = str(ares["text"])
+                    elif is_admin_t0:
+                        aa = _get_ace_admin()
+                        if aa is not None:
+                            ares = aa.format_pre_invocation_context(
+                                cid, payload, cfg, state_db=str(STATE_DB), ace_db=str(ACE_STATE_DB)
+                            )
+                            if ares.get("inject") and ares.get("text"):
+                                sys_text = str(ares["text"])
+                    elif is_uc_t0:
+                        uc = _get_ace_ultracode()
+                        if uc is not None:
+                            ures = uc.format_ultracode_pre_invocation(
+                                cid, payload, cfg, admin_context=None, state_db=str(STATE_DB), ace_db=str(ACE_STATE_DB)
+                            )
+                            if ures.get("inject") and ures.get("text"):
+                                sys_text = str(ures["text"])
+                    if sys_text:
+                        turn0_steps.append({"systemMessage": {"systemMessage": sys_text}})
             if turn0_steps:
                 return {"injectSteps": turn0_steps}
             return {}
@@ -5464,6 +5710,7 @@ def handle_pre_invocation(payload: dict[str, Any], cfg: dict[str, Any]) -> dict[
 
     post_cp_msg = ""
     admin_pre_inv_eligible = False
+    uc_pre_inv_eligible = False
     hook_result: dict[str, Any] = {}
     with db_tx(write=True) as con:
         st = _ensure_conv_row(con, cid)
@@ -5647,7 +5894,7 @@ def handle_pre_invocation(payload: dict[str, Any], cfg: dict[str, Any]) -> dict[
                 f"Prefer mcp_ace_read(mode='contract'|'symbol') or targeted StartLine/EndLine/filters to preserve 1x KV runway."
             )
 
-        # ROOT INTERACTIVE CHATS: 100% unrestricted 512k power (+ Adaptive Pre-Cliff PCSC v2.2 + Model C Purgatory Radar)
+        # ROOT INTERACTIVE CHATS: 100% unrestricted 512k power (+ Adaptive Pre-Cliff PCSC v2.3 + Model C Purgatory Radar)
         if not is_subagent:
             precliff_msg = ""
             if cliff_ev["alert"] and not post_cp_msg:
@@ -5690,14 +5937,14 @@ def handle_pre_invocation(payload: dict[str, Any], cfg: dict[str, Any]) -> dict[
                         f"[ACE Predictive Pre-Cliff Advisory L1]: Effective context ~{eff_p:,} tok "
                         f"(projected next ~{proj_p:,} tok, {tier_desc}). "
                         f"Full 512k remains 100% unlocked — NEVER rush, compress reasoning, or skip verification. "
-                        f"At your next natural completed milestone, consider mcp_ace_memory(action='pack_handoff') (PCSC v2.2) "
+                        f"At your next natural completed milestone, consider mcp_ace_memory(action='pack_handoff') (PCSC v2.3) "
                         f"+ /compact to reset back to 1x (~20k) with zero amnesia.{bloat_note}"
                     )
                 else:
                     precliff_msg = (
                         f"[ACE Predictive Pre-Cliff Advisory L2]: Effective context ~{eff_p:,} tok "
                         f"(projected next ~{proj_p:,} tok, {tier_desc}). Full 512k remains unlocked; "
-                        f"wrap current milestone cleanly or call mcp_ace_memory(action='pack_handoff') (PCSC v2.2) + /compact when ready.{bloat_note}"
+                        f"wrap current milestone cleanly or call mcp_ace_memory(action='pack_handoff') (PCSC v2.3) + /compact when ready.{bloat_note}"
                     )
 
             purgatory_msg = ""
@@ -5746,11 +5993,16 @@ def handle_pre_invocation(payload: dict[str, Any], cfg: dict[str, Any]) -> dict[
             root_steps: list[dict[str, Any]] = []
             if edit_diag_msg:
                 root_steps.append({"ephemeralMessage": edit_diag_msg})
-            if (cfg.get("autonomy") or {}).get("mode") == "admin" and int(st.get("caller_is_ro", 0)) != 1:
+            is_admin_root = ((cfg.get("autonomy") or {}).get("mode") == "admin")
+            is_uc_root = bool((cfg.get("ultracode") or {}).get("enabled", False))
+            if (is_admin_root or is_uc_root) and int(st.get("caller_is_ro", 0)) != 1:
                 root_cid_req = str(payload.get("rootConversationId") or payload.get("root_conversation_id") or "").strip()
                 parent_cid = _extract_parent_cid(cid, payload, transcript_path)
                 if (not root_cid_req or root_cid_req == cid) and not _is_swarm_worker(cid, parent_cid, transcript_path):
-                    admin_pre_inv_eligible = True
+                    if is_admin_root:
+                        admin_pre_inv_eligible = True
+                    if is_uc_root:
+                        uc_pre_inv_eligible = True
             if post_cp_msg:
                 # PUBLIC HookInjectedStep.ephemeral_message(3) plain string -> render_info.hidden=true
                 root_steps.append({"ephemeralMessage": post_cp_msg})
@@ -5964,17 +6216,53 @@ def handle_pre_invocation(payload: dict[str, Any], cfg: dict[str, Any]) -> dict[
                 return {"injectSteps": sub_prefix_steps}
             return {}
 
-    # Run Admin Mode delta context OUTSIDE db_tx(write=True) to prevent SQLite self-lock!
-    if admin_pre_inv_eligible:
-        aa = _get_ace_admin()
-        if aa is not None:
-            ares = aa.format_pre_invocation_context(
-                cid, payload, cfg, state_db=str(STATE_DB), ace_db=str(ACE_STATE_DB)
-            )
-            if ares.get("inject") and ares.get("text"):
-                steps_out = list(hook_result.get("injectSteps") or [])
-                steps_out.append({"systemMessage": {"systemMessage": str(ares["text"])}})
-                hook_result = {"injectSteps": steps_out}
+    # Run Admin Mode / UltraCode fused delta context OUTSIDE db_tx(write=True) to prevent SQLite self-lock!
+    if admin_pre_inv_eligible or uc_pre_inv_eligible:
+        sys_text = ""
+        if admin_pre_inv_eligible and uc_pre_inv_eligible:
+            aa = _get_ace_admin()
+            uc = _get_ace_ultracode()
+            if aa is not None and hasattr(aa, "format_fused_pre_invocation"):
+                fres = aa.format_fused_pre_invocation(
+                    cid, payload, cfg, state_db=str(STATE_DB), ace_db=str(ACE_STATE_DB)
+                )
+                if fres.get("inject") and fres.get("text"):
+                    sys_text = str(fres["text"])
+            elif uc is not None:
+                ares = (
+                    aa.format_pre_invocation_context(
+                        cid, payload, cfg, state_db=str(STATE_DB), ace_db=str(ACE_STATE_DB)
+                    )
+                    if aa is not None
+                    else None
+                )
+                ures = uc.format_ultracode_pre_invocation(
+                    cid, payload, cfg, admin_context=ares, state_db=str(STATE_DB), ace_db=str(ACE_STATE_DB)
+                )
+                if ures.get("inject") and ures.get("text"):
+                    sys_text = str(ures["text"])
+                elif isinstance(ares, dict) and ares.get("inject") and ares.get("text"):
+                    sys_text = str(ares["text"])
+        elif admin_pre_inv_eligible:
+            aa = _get_ace_admin()
+            if aa is not None:
+                ares = aa.format_pre_invocation_context(
+                    cid, payload, cfg, state_db=str(STATE_DB), ace_db=str(ACE_STATE_DB)
+                )
+                if ares.get("inject") and ares.get("text"):
+                    sys_text = str(ares["text"])
+        elif uc_pre_inv_eligible:
+            uc = _get_ace_ultracode()
+            if uc is not None:
+                ures = uc.format_ultracode_pre_invocation(
+                    cid, payload, cfg, admin_context=None, state_db=str(STATE_DB), ace_db=str(ACE_STATE_DB)
+                )
+                if ures.get("inject") and ures.get("text"):
+                    sys_text = str(ures["text"])
+        if sys_text:
+            steps_out = list(hook_result.get("injectSteps") or [])
+            steps_out.append({"systemMessage": {"systemMessage": sys_text}})
+            hook_result = {"injectSteps": steps_out}
 
     return hook_result
 
@@ -6271,9 +6559,12 @@ def handle_post_invocation(payload: dict[str, Any], cfg: dict[str, Any]) -> dict
 
 
 def handle_stop(payload: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
-    """Official Antigravity Stop hook — zero non-admin overhead, bounded Admin anti-stall & Verify Gate."""
+    """Official Antigravity Unified Stop hook — zero OFF overhead, Admin anti-stall/Verify Gate + UltraCode Blind-Spot Audit."""
     autonomy_cfg = cfg.get("autonomy") or {}
-    if autonomy_cfg.get("mode") != "admin":
+    uc_cfg = cfg.get("ultracode") or {}
+    is_admin = (autonomy_cfg.get("mode") == "admin")
+    is_uc = bool(uc_cfg.get("enabled", False))
+    if not is_admin and not is_uc:
         return {}
 
     cid = str(payload.get("conversationId") or payload.get("conversation_id") or payload.get("cid") or "").strip()
@@ -6312,12 +6603,137 @@ def handle_stop(payload: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
                     is_sub = True
         except Exception:
             pass
-    aa = _get_ace_admin()
-    if aa is None:
+    # P1-5: Strip fenced (``` / ~~~) and inline (`...`) code spans before checking [ULTRACODE_COMPLETE] / [ULTRACODE_BLOCKED:
+    def _strip_md_code_spans(txt: str) -> str:
+        s = re.sub(r"```[\s\S]*?(?:```|$)", " ", txt)
+        s = re.sub(r"~~~[\s\S]*?(?:~~~|$)", " ", s)
+        s = re.sub(r"`[^`\r\n]*`", " ", s)
+        return s
+
+    uc_complete_or_blocked_exempt = False
+    if is_uc and not is_admin:
+        asst_txt = ""
+        for _ak in (
+            "lastAssistantResponse", "assistantResponse", "responseText",
+            "last_assistant_response", "lastAssistantMessage", "lastResponse",
+            "response", "text",
+        ):
+            _av = payload.get(_ak)
+            if isinstance(_av, str) and _av:
+                asst_txt = _av
+                break
+        if not asst_txt and transcript_path:
+            try:
+                _tp = _find_transcript_path(cid, transcript_path)
+                if _tp is not None and _tp.is_file():
+                    _sz = _tp.stat().st_size
+                    if _sz > 0:
+                        with open(_tp, "rb") as _fh:
+                            _fh.seek(max(0, _sz - 65536))
+                            for _ln in reversed(_fh.read().decode("utf-8", errors="replace").splitlines()):
+                                if not _ln.startswith("{"):
+                                    continue
+                                try:
+                                    _obj = json.loads(_ln)
+                                except Exception:
+                                    continue
+                                if isinstance(_obj, dict) and _obj.get("type") == "PLANNER_RESPONSE":
+                                    for _rk in ("modified_response", "response", "text", "content", "message"):
+                                        _rv = _obj.get(_rk)
+                                        if isinstance(_rv, str) and _rv:
+                                            asst_txt = _rv
+                                            break
+                                    break
+            except Exception:
+                pass
+        if asst_txt:
+            _prose_low = _strip_md_code_spans(asst_txt).lower()
+            if "[ultracode_complete]" in _prose_low or "[ultracode_blocked:" in _prose_low:
+                uc_complete_or_blocked_exempt = True
+
+    if is_admin and not is_uc:
+        aa = _get_ace_admin()
+        if aa is None:
+            return {}
+        return aa.evaluate_stop_hook(
+            payload,
+            cfg,
+            state_db=str(STATE_DB),
+            ace_db=str(ACE_STATE_DB),
+            is_swarm_worker=is_swarm,
+            is_subagent=is_sub,
+        )
+    if is_uc and not is_admin and uc_complete_or_blocked_exempt:
         return {}
-    return aa.evaluate_stop_hook(
+    if is_admin and is_uc:
+        # P1-4 + P1-5: Always route combined Admin+UltraCode Stop through evaluate_unified_stop
+        # so combined continuation cap <= 2 is enforced BEFORE Priority 1 Admin and code spans are stripped!
+        aa = _get_ace_admin()
+        if aa is not None and hasattr(aa, "evaluate_unified_stop"):
+            return aa.evaluate_unified_stop(
+                payload,
+                cfg,
+                state_db=str(STATE_DB),
+                ace_db=str(ACE_STATE_DB),
+                is_swarm_worker=is_swarm,
+                is_subagent=is_sub,
+            )
+        # Defensive fallback if evaluate_unified_stop is unavailable: enforce combined cap <= 2 across both DBs
+        _adm_n = 0
+        _uc_a = 0
+        for _dbp in (STATE_DB, ACE_STATE_DB):
+            if not _dbp.is_file():
+                continue
+            try:
+                _c = sqlite3.connect(str(_dbp), timeout=5.0)
+                try:
+                    _ar = _c.execute("SELECT auto_nudge_count FROM admin_sessions WHERE cid = ?", (cid,)).fetchone()
+                    if _ar:
+                        _adm_n = max(_adm_n, int(_ar[0] or 0))
+                    try:
+                        _ur = _c.execute("SELECT blind_spot_audit_count FROM ultracode_sessions WHERE cid = ?", (cid,)).fetchone()
+                        if _ur:
+                            _uc_a = max(_uc_a, int(_ur[0] or 0))
+                    except sqlite3.OperationalError:
+                        pass
+                finally:
+                    _c.close()
+            except Exception:
+                pass
+        if (_adm_n + _uc_a) >= 2:
+            return {}
+        admin_dec = (
+            aa.evaluate_stop_hook(
+                payload,
+                cfg,
+                state_db=str(STATE_DB),
+                ace_db=str(ACE_STATE_DB),
+                is_swarm_worker=is_swarm,
+                is_subagent=is_sub,
+            )
+            if aa is not None
+            else {}
+        )
+        uc = _get_ace_ultracode()
+        if uc is None:
+            return admin_dec
+        return uc.evaluate_ultracode_stop_audit(
+            payload,
+            cfg,
+            admin_decision=(admin_dec if admin_dec else None),
+            state_db=str(STATE_DB),
+            ace_db=str(ACE_STATE_DB),
+            is_swarm_worker=is_swarm,
+            is_subagent=is_sub,
+        )
+    # UltraCode-only Stop Blind-Spot Audit
+    uc = _get_ace_ultracode()
+    if uc is None:
+        return {}
+    return uc.evaluate_ultracode_stop_audit(
         payload,
         cfg,
+        admin_decision=None,
         state_db=str(STATE_DB),
         ace_db=str(ACE_STATE_DB),
         is_swarm_worker=is_swarm,
@@ -6326,9 +6742,12 @@ def handle_stop(payload: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
 
 
 def handle_post_tool_use(payload: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
-    """Pure-Python PostToolUse Admin piggyback (needs_verify, edited_files_count, error streak)."""
+    """Pure-Python PostToolUse Admin + UltraCode piggyback (needs_verify, edited_files_count, SHA-256 A->B->A oscillation)."""
     autonomy_cfg = cfg.get("autonomy") or {}
-    if autonomy_cfg.get("mode") != "admin":
+    uc_cfg = cfg.get("ultracode") or {}
+    is_admin = (autonomy_cfg.get("mode") == "admin")
+    is_uc_thrash = bool(uc_cfg.get("enabled", False)) and bool(uc_cfg.get("anti_thrash_enabled", True))
+    if not is_admin and not is_uc_thrash:
         return {}
     cid = str(payload.get("conversationId") or payload.get("conversation_id") or "").strip()
     root_cid = str(payload.get("rootConversationId") or payload.get("root_conversation_id") or "").strip()
@@ -6337,54 +6756,103 @@ def handle_post_tool_use(payload: dict[str, Any], cfg: dict[str, Any]) -> dict[s
     err_val = payload.get("error")
     tc = payload.get("toolCall") or {}
     tname = str(tc.get("name") or "")
-    if err_val:
-        aa = _get_ace_admin()
-        if aa is not None:
-            roots = autonomy_cfg.get("authorized_roots") or []
-            repo_r = str(roots[0]) if roots else ""
-            err_s = str(err_val)[:240]
-            esig = hashlib.sha256(err_s.encode("utf-8", errors="replace")).hexdigest()[:16]
-            aa.evaluate_recovery(
-                cid,
-                repo_root=repo_r,
-                error_sig=esig,
-                error_kind="post_tool_error",
-                error_excerpt=err_s,
-                config_path=str(CONFIG_PATH),
-                state_db=str(STATE_DB),
-                ace_db=str(ACE_STATE_DB),
-            )
-        return {}
-    if tname in ("", "edit_file", "write_file"):
-        now = int(time.time())
-        roots = autonomy_cfg.get("authorized_roots") or []
-        repo_r = str(roots[0]) if roots else ""
-        epoch = int(autonomy_cfg.get("contract_epoch", 1))
-        sql_up = (
-            "INSERT INTO admin_sessions("
-            "cid, root_cid, repo_root, contract_epoch, phase, needs_verify, edited_files_count, created_at, updated_at"
-            ") VALUES(?, ?, ?, ?, 'EXECUTE', 1, 1, ?, ?) "
-            "ON CONFLICT(cid) DO UPDATE SET "
-            "phase = 'EXECUTE', needs_verify = 1, "
-            "edited_files_count = admin_sessions.edited_files_count + 1, "
-            "contract_epoch = excluded.contract_epoch, updated_at = excluded.updated_at"
-        )
-        params = (cid, root_cid or cid, repo_r, epoch, now, now)
-        with db_tx(write=True) as con:
-            con.execute(sql_up, params)
-        # Dual-store mirror to durable ace_state.db when present (P2-3)
-        if ACE_STATE_DB.is_file() and os.path.normcase(os.path.abspath(str(ACE_STATE_DB))) != os.path.normcase(os.path.abspath(str(STATE_DB))):
+    targs = tc.get("args") if isinstance(tc.get("args"), dict) else {}
+    step_idx = 0
+    for sk in ("stepIdx", "stepIndex", "turnStep", "step_index"):
+        if payload.get(sk) is not None:
             try:
-                acon = sqlite3.connect(str(ACE_STATE_DB), timeout=10.0)
-                try:
-                    acon.execute("PRAGMA busy_timeout=10000")
-                    acon.execute("BEGIN IMMEDIATE")
-                    acon.execute(sql_up, params)
-                    acon.execute("COMMIT")
-                finally:
-                    acon.close()
+                step_idx = int(payload.get(sk))
+                break
             except Exception:
                 pass
+    roots = autonomy_cfg.get("authorized_roots") or []
+    ws_paths_post = payload.get("workspacePaths") or payload.get("workspace_paths") or []
+    ws_first_post = str(ws_paths_post[0]).strip() if isinstance(ws_paths_post, list) and ws_paths_post else ""
+    repo_r = str(roots[0]).strip() if roots else ws_first_post
+    if err_val:
+        err_s = str(err_val)[:240]
+        esig = hashlib.sha256((err_s or "edit_error").encode("utf-8", errors="replace")).hexdigest()[:16]
+        if is_admin:
+            aa = _get_ace_admin()
+            if aa is not None:
+                aa.evaluate_recovery(
+                    cid,
+                    repo_root=repo_r,
+                    error_sig=esig,
+                    error_kind="post_tool_error",
+                    error_excerpt=err_s,
+                    config_path=str(CONFIG_PATH),
+                    state_db=str(STATE_DB),
+                    ace_db=str(ACE_STATE_DB),
+                )
+        if is_uc_thrash:
+            uc = _get_ace_ultracode()
+            if uc is not None:
+                uc.detect_thrash_or_oscillation(
+                    cid,
+                    event_type="error",
+                    error_sig=esig,
+                    turn_step=step_idx,
+                    repo_root=repo_r,
+                    config_path=str(CONFIG_PATH),
+                    state_db=str(STATE_DB),
+                    ace_db=str(ACE_STATE_DB),
+                )
+        return {}
+    if tname in ("", "edit_file", "write_file"):
+        if is_admin:
+            now = int(time.time())
+            epoch = int(autonomy_cfg.get("contract_epoch", 1))
+            sql_up = (
+                "INSERT INTO admin_sessions("
+                "cid, root_cid, repo_root, contract_epoch, phase, needs_verify, edited_files_count, created_at, updated_at"
+                ") VALUES(?, ?, ?, ?, 'EXECUTE', 1, 1, ?, ?) "
+                "ON CONFLICT(cid) DO UPDATE SET "
+                "phase = 'EXECUTE', needs_verify = 1, "
+                "edited_files_count = admin_sessions.edited_files_count + 1, "
+                "contract_epoch = excluded.contract_epoch, updated_at = excluded.updated_at"
+            )
+            params = (cid, root_cid or cid, repo_r, epoch, now, now)
+            with db_tx(write=True) as con:
+                con.execute(sql_up, params)
+            # Dual-store mirror to durable ace_state.db when present (P2-3)
+            if ACE_STATE_DB.is_file() and os.path.normcase(os.path.abspath(str(ACE_STATE_DB))) != os.path.normcase(os.path.abspath(str(STATE_DB))):
+                try:
+                    acon = sqlite3.connect(str(ACE_STATE_DB), timeout=10.0)
+                    try:
+                        acon.execute("PRAGMA busy_timeout=10000")
+                        acon.execute("BEGIN IMMEDIATE")
+                        acon.execute(sql_up, params)
+                        acon.execute("COMMIT")
+                    finally:
+                        acon.close()
+                except Exception:
+                    pass
+        if is_uc_thrash:
+            fpath = str(targs.get("Path") or targs.get("path") or targs.get("TargetFile") or "").strip()
+            if fpath:
+                eff_fpath = os.path.join(repo_r, fpath) if (repo_r and not os.path.isabs(fpath)) else fpath
+                norm_p = os.path.normcase(os.path.abspath(eff_fpath))
+                fsha16 = ""
+                try:
+                    fp_obj = Path(eff_fpath)
+                    if fp_obj.is_file() and fp_obj.stat().st_size <= 2 * 1024 * 1024:
+                        fsha16 = hashlib.sha256(fp_obj.read_bytes()).hexdigest()[:16]
+                except OSError:
+                    pass
+                uc = _get_ace_ultracode()
+                if uc is not None:
+                    uc.detect_thrash_or_oscillation(
+                        cid,
+                        event_type="edit",
+                        norm_path=norm_p,
+                        file_sha256_16=fsha16,
+                        turn_step=step_idx,
+                        repo_root=repo_r,
+                        config_path=str(CONFIG_PATH),
+                        state_db=str(STATE_DB),
+                        ace_db=str(ACE_STATE_DB),
+                    )
     return {}
 
 
@@ -6640,23 +7108,85 @@ def handle_pre_tool_use(payload: dict[str, Any], cfg: dict[str, Any]) -> dict[st
     if not isinstance(args, dict):
         args = {}
 
-    # Unwrap lazy-routed call_mcp_tool(ServerName="ace", ToolName="admin"|"admin_ui_action")
+    # Unwrap lazy-routed call_mcp_tool(ServerName="ace", ToolName="admin"|"admin_ui_action"|"ultracode"|"ultracode_ui_action"|"exec"|"vm")
     eff_tname = tname
     eff_args = args
     if tname == "call_mcp_tool":
         _srv = str(args.get("ServerName") or args.get("server_name") or "").strip().lower()
         _sub_t = str(args.get("ToolName") or args.get("tool_name") or "").strip().lower()
-        if _srv == "ace" and _sub_t in ("admin", "admin_ui_action"):
-            eff_tname = "mcp_ace_" + _sub_t
+        if _srv == "ace" and _sub_t in (
+            "admin", "admin_ui_action", "ultracode", "ultracode_ui_action",
+            "exec", "vm", "mcp_ace_exec", "mcp_ace_vm",
+        ):
+            eff_tname = _sub_t if _sub_t.startswith("mcp_ace_") else ("mcp_ace_" + _sub_t)
             _sub_a = args.get("Arguments") if isinstance(args.get("Arguments"), dict) else args.get("arguments")
             eff_args = _sub_a if isinstance(_sub_a, dict) else {}
 
-    # SEC-11E: App-only Admin UI action MUST NEVER be invoked by model via PreToolUse (ALL 5 modes)!
-    if eff_tname in ("admin_ui_action", "mcp_ace_admin_ui_action"):
+    # SEC-11E / SEC-12B: App-only UI actions MUST NEVER be invoked by model via PreToolUse (ALL 5 modes & both UC states)!
+    if eff_tname in ("admin_ui_action", "mcp_ace_admin_ui_action", "ultracode_ui_action", "mcp_ace_ultracode_ui_action"):
         return {
             "decision": "deny",
-            "reason": "SEC-11E: App-only UI action cannot be invoked by model.",
+            "reason": "SEC-11E/SEC-12B: App-only UI action cannot be invoked by model.",
         }
+
+    # SEC-12B: UltraCode anti-self-toggle & cross-axis Local Permissions protection (ALWAYS active, 0 ace_ultracode import!)
+    if eff_tname in ("mcp_ace_ultracode", "ultracode"):
+        _FORBIDDEN_PERM_KEYS = frozenset({
+            "mode",
+            "autonomy",
+            "autonomy_mode",
+            "authorized_roots",
+            "add_roots",
+            "remove_roots",
+            "protected_paths",
+            "add_protected",
+            "remove_protected",
+            "forbid_os_elevation",
+            "allow_local_git",
+            "require_consent_for_external_push",
+            "auto_checkpoint_enabled",
+            "max_auto_recovery_attempts",
+            "auto_verify_toolchain",
+            "max_auto_nudges_per_turn",
+            "checkpoint_retention_max",
+            "checkpoint_max_bytes_mb",
+        })
+        _dicts_to_check = [eff_args]
+        _nested_queue: list[tuple[dict[str, Any], int]] = []
+        for _rk, _rv in eff_args.items():
+            if isinstance(_rv, dict) and str(_rk).strip().lower() in ("policy", "policy_updates"):
+                _nested_queue.append((_rv, 1))
+        while _nested_queue:
+            _cur_d, _cur_depth = _nested_queue.pop(0)
+            _dicts_to_check.append(_cur_d)
+            if _cur_depth < 4:
+                for _nk, _nv in _cur_d.items():
+                    if isinstance(_nv, dict):
+                        _nested_queue.append((_nv, _cur_depth + 1))
+        for _d in _dicts_to_check:
+            for _k, _v in _d.items():
+                if _v is None:
+                    continue
+                _kl = str(_k).strip().lower()
+                if _kl == "never_elevate_permissions":
+                    if _v is not True:
+                        return {
+                            "decision": "deny",
+                            "reason": "SEC-12B: UltraCode cannot mutate Local Permissions or workspace scope.",
+                        }
+                    continue
+                if _kl in _FORBIDDEN_PERM_KEYS:
+                    return {
+                        "decision": "deny",
+                        "reason": "SEC-12B: UltraCode cannot mutate Local Permissions or workspace scope.",
+                    }
+        act_u = str(eff_args.get("action") or "status").strip().lower()
+        if act_u in ("set_enabled", "enable", "disable", "on", "off", "set_policy", "set_config"):
+            return {
+                "decision": "force_ask",
+                "reason": "SEC-12B: Model-initiated UltraCode toggle/policy change requires explicit user confirmation. Use the Control Panel UI or ultracode.bat.",
+            }
+        return {"decision": "allow"}
 
     # SEC-11E: Anti-Self-Elevation Gate (ALWAYS active in ALL 5 modes!)
     if eff_tname in ("mcp_ace_admin", "admin"):
@@ -6675,18 +7205,19 @@ def handle_pre_tool_use(payload: dict[str, Any], cfg: dict[str, Any]) -> dict[st
         return {"decision": "allow"}
 
     # Admin Mode SEC-11A..11D fail-closed boundary enforcement (0 overhead when mode != admin!)
+    # SEC-12A: UltraCode NEVER sets admin_auto_approve or relaxes SEC-11A..11E!
     admin_auto_approve = False
     is_admin_mode = ((cfg.get("autonomy") or {}).get("mode") == "admin")
-    if is_admin_mode and tname in ("edit_file", "write_file", "run_command", "mcp_ace_exec", "exec", "mcp_ace_vm", "vm"):
+    if is_admin_mode and eff_tname in ("edit_file", "write_file", "run_command", "mcp_ace_exec", "exec", "mcp_ace_vm", "vm"):
         aa = _get_ace_admin()
         if aa is not None:
             ws_paths_raw = payload.get("workspacePaths") or payload.get("workspace_paths") or []
             ws_paths = [str(p) for p in ws_paths_raw] if isinstance(ws_paths_raw, list) else None
             art_dir = str(payload.get("artifactDirectoryPath") or payload.get("artifact_directory_path") or "").strip()
-            aa_tname = "mcp_ace_vm" if tname == "vm" else ("mcp_ace_exec" if tname == "exec" else tname)
+            aa_tname = "mcp_ace_vm" if eff_tname == "vm" else ("mcp_ace_exec" if eff_tname == "exec" else eff_tname)
             ab = aa.validate_admin_boundary(
                 aa_tname,
-                args,
+                eff_args,
                 cfg,
                 cid=cid,
                 workspace_paths=ws_paths,
@@ -6700,8 +7231,114 @@ def handle_pre_tool_use(payload: dict[str, Any], cfg: dict[str, Any]) -> dict[st
             if ab_dec == "auto_approve":
                 admin_auto_approve = True
 
+    # SEC-12C: Active UltraCode Workstream File-Ownership Collision Guard (0 DB queries & 0 imports when OFF!)
+    uc_cfg = cfg.get("ultracode") or {}
+    if bool(uc_cfg.get("enabled", False)) and bool(uc_cfg.get("workstream_lock_enforcement", True)):
+        if eff_tname in ("edit_file", "write_file", "mcp_ace_exec", "exec", "mcp_ace_vm", "vm"):
+            def _strip_win_ext_prefix(raw_p: str) -> str:
+                s = str(raw_p or "").strip()
+                for _ in range(8):
+                    if (
+                        len(s) >= 8
+                        and s[0] in ("\\", "/")
+                        and s[1] in ("\\", "/")
+                        and s[2] in ("?", ".")
+                        and s[3] in ("\\", "/")
+                        and s[4:7].lower() == "unc"
+                        and s[7] in ("\\", "/")
+                    ):
+                        return "\\\\" + s[8:]
+                    if (
+                        len(s) >= 4
+                        and s[0] in ("\\", "/")
+                        and s[1] in ("\\", "/")
+                        and s[2] in ("?", ".")
+                        and s[3] in ("\\", "/")
+                    ):
+                        s = s[4:]
+                        continue
+                    break
+                return s
+
+            ws_paths_raw = payload.get("workspacePaths") or payload.get("workspace_paths") or []
+            ws_first = _strip_win_ext_prefix(str(ws_paths_raw[0]).strip()) if isinstance(ws_paths_raw, list) and ws_paths_raw else ""
+            base_root = ws_first
+
+            def _resolve_sec12c_target(raw_p: str, b_root: str) -> str:
+                s = _strip_win_ext_prefix(raw_p)
+                if not s:
+                    return ""
+                br = _strip_win_ext_prefix(b_root)
+                if os.path.isabs(s):
+                    return os.path.abspath(s)
+                if br:
+                    return os.path.abspath(os.path.join(br, s))
+                np = posixpath.normpath(s.replace("\\", "/"))
+                return "" if np == "." else np
+
+            uc_targets: list[str] = []
+            if eff_tname in ("edit_file", "write_file"):
+                tp_s = str(eff_args.get("Path") or eff_args.get("path") or eff_args.get("TargetFile") or "").strip()
+                rt = _resolve_sec12c_target(tp_s, base_root)
+                if rt:
+                    uc_targets.append(rt)
+            elif eff_tname in ("mcp_ace_exec", "exec"):
+                ex_act = str(eff_args.get("action") or "").strip().lower()
+                ex_base = _strip_win_ext_prefix(str(eff_args.get("cwd") or eff_args.get("root") or eff_args.get("repo_root") or "").strip())
+                if ex_base:
+                    base_root = _resolve_sec12c_target(ex_base, ws_first) if (ws_first and not os.path.isabs(ex_base)) else os.path.abspath(ex_base) if os.path.isabs(ex_base) else ex_base
+                edits_v = eff_args.get("edits")
+                if (ex_act == "patch_verify" or (isinstance(edits_v, list) and edits_v)) and isinstance(edits_v, list):
+                    for ed in edits_v:
+                        if isinstance(ed, dict):
+                            ep = str(ed.get("file") or ed.get("path") or ed.get("target") or ed.get("rel_path") or "").strip()
+                            rt = _resolve_sec12c_target(ep, base_root)
+                            if rt:
+                                uc_targets.append(rt)
+            elif eff_tname in ("mcp_ace_vm", "vm"):
+                vm_mode = str(eff_args.get("mode") or "").strip().lower()
+                vm_act = str(eff_args.get("action") or "").strip().lower()
+                vm_path_raw = str(eff_args.get("path") or "").strip()
+                vm_base_raw = _strip_win_ext_prefix(str(eff_args.get("cwd") or eff_args.get("root") or eff_args.get("repo_root") or "").strip())
+                edits_v = eff_args.get("edits")
+                has_edits = isinstance(edits_v, list) and len(edits_v) > 0
+                if not vm_base_raw and has_edits and vm_path_raw:
+                    vm_base_raw = _strip_win_ext_prefix(vm_path_raw)
+                if vm_base_raw:
+                    base_root = _resolve_sec12c_target(vm_base_raw, ws_first) if (ws_first and not os.path.isabs(vm_base_raw)) else os.path.abspath(vm_base_raw) if os.path.isabs(vm_base_raw) else vm_base_raw
+                if vm_mode == "patch" or vm_act == "patch" or has_edits:
+                    if isinstance(edits_v, list):
+                        for ed in edits_v:
+                            if isinstance(ed, dict):
+                                ep = str(ed.get("file") or ed.get("path") or ed.get("target") or ed.get("rel_path") or "").strip()
+                                rt = _resolve_sec12c_target(ep, base_root)
+                                if rt:
+                                    uc_targets.append(rt)
+                    if not uc_targets and vm_path_raw:
+                        rt = _resolve_sec12c_target(vm_path_raw, base_root)
+                        if rt:
+                            uc_targets.append(rt)
+            if uc_targets:
+                uc = _get_ace_ultracode()
+                if uc is not None:
+                    for tgt_p in uc_targets:
+                        lk = uc.check_workstream_write_lock(
+                            base_root,
+                            tgt_p,
+                            cid,
+                            state_db=str(STATE_DB),
+                            ace_db=str(ACE_STATE_DB),
+                            config_path=str(CONFIG_PATH),
+                        )
+                        if isinstance(lk, dict) and lk.get("locked"):
+                            return {
+                                "decision": "deny",
+                                "reason": str(lk.get("reason") or "SEC-12C: File ownership lock held by active workstream."),
+                            }
+
+    _uc_smart_sub = (not bool(uc_cfg.get("enabled", False))) or bool(uc_cfg.get("smart_subagent_routing", True))
     if not cid:
-        if tname == "invoke_subagent" and cfg.get("route_readonly_subagents_to_flash", True):
+        if tname == "invoke_subagent" and cfg.get("route_readonly_subagents_to_flash", True) and _uc_smart_sub:
             route, _ = _should_route_subagent_to_flash(args, None)
             if route:
                 return {"decision": "allow", "overwrite": {"Model": "flash"}}
@@ -7151,7 +7788,7 @@ def handle_pre_tool_use(payload: dict[str, Any], cfg: dict[str, Any]) -> dict[st
             return {"decision": "auto_approve" if admin_auto_approve else "allow"}
 
         # 2. Zero-downgrade precision subagent routing
-        if tname == "invoke_subagent" and bool(ov.get("route_readonly_subagents_to_flash", cfg.get("route_readonly_subagents_to_flash", True))):
+        if tname == "invoke_subagent" and bool(ov.get("route_readonly_subagents_to_flash", cfg.get("route_readonly_subagents_to_flash", True))) and _uc_smart_sub:
             sub_tname = str(args.get("TypeName") or "").strip().lower()
             def_meta = (
                 _lookup_defined_subagent(con, cid, sub_tname, transcript_path)

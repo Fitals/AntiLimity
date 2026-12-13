@@ -9,10 +9,11 @@ labels: bug
 A clear, concise description of the issue.
 
 ## Environment
-- **AntiLimity version**: (e.g. `v0.1.3`)
+- **AntiLimity version**: (e.g. `v0.1.4`)
 - **Install method**: Release ZIP / `git clone`
 - **Profile**: Clean Engine / Full Engineering Profile
 - **Autonomy mode**: `request_review` / `default` / `auto` / `turbo` / `admin`
+- **UltraCode**: `OFF` / `ON` (tier: `T0` / `T1` / `T2` / `T3`)
 - **Windows version**: (e.g. Windows 11 23H2)
 - **Python version**: (`python --version`)
 - **Hook engine**: Native C++20 (`quota_guard_fast.exe`) / Python fallback

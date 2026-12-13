@@ -10,7 +10,7 @@
 $ErrorActionPreference = "Stop"
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $OutputEncoding = [System.Text.Encoding]::UTF8
-$AntiLimityVersion = "0.1.3"
+$AntiLimityVersion = "0.1.4"
 $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 
 if ([string]::IsNullOrWhiteSpace($TargetHome)) {
@@ -227,9 +227,9 @@ $installedScripts = @(
     "ace_admin.py", "ace_branch.py", "ace_branch_runner.py", "ace_common.py",
     "ace_contracts.py", "ace_ext_oracle.py", "ace_fts.py", "ace_graph.py",
     "ace_mcp.py", "ace_outliner.py", "ace_pcsc.py", "ace_ps_rewrite.py",
-    "ace_verify.py", "ace_vm.py", "agy_quota_audit.py", "quota_guard.py",
-    "quota_guard_runner.py", "quota_media_sheets.py", "quota_guard_fast.exe",
-    "quota_guard_events.jsonl"
+    "ace_ultracode.py", "ace_verify.py", "ace_vm.py", "agy_quota_audit.py",
+    "quota_guard.py", "quota_guard_runner.py", "quota_media_sheets.py",
+    "quota_guard_fast.exe", "quota_guard_events.jsonl"
 )
 foreach ($sf in $installedScripts) {
     $p = Join-Path $ScriptsDir $sf
@@ -268,7 +268,7 @@ foreach ($rf in @("game-re-checklists.md", "multi-agent-orchestration.md", "glsl
     $p = Join-Path $RulesDir $rf
     Remove-FileBestEffort $p
 }
-foreach ($sk in @("ace-context-engine", "admin", "deep-review", "root-cause-debug")) {
+foreach ($sk in @("ace-context-engine", "admin", "ultracode", "deep-review", "root-cause-debug")) {
     $p = Join-Path $SkillsDir $sk
     if (Test-Path -LiteralPath $p) {
         Clear-ReadOnlyTree $p

@@ -4,10 +4,10 @@ This Git repository intentionally contains **100% pure, auditable source code** 
 
 ## How Prebuilt Artifacts Are Supplied
 
-1. **GitHub Releases (`AntiLimity-v0.1.3-win64.zip`) — Instant Offline Install**:
+1. **GitHub Releases (`AntiLimity-v0.1.4-win64.zip`) — Instant Offline Install**:
    - Built automatically by GitHub Actions (`.github/workflows/ci.yml`) and `scripts/build_release.py` with reproducible `SHA256SUMS.txt`.
    - Bundles:
-     - `payload/scripts/quota_guard_fast.exe` — C++20 native hook accelerator (WAL v11, Admin Mode `SEC-11A..11E` fail-closed boundary guard + `Stop` anti-stall hook, `O(delta)` transcript cursor, zero-spawn inline `.json`/`.toml`/`.xml`/`.svg`/`.yaml` validators, semantic anti-thrash, static `/MT` CRT, `/DEBUG:NONE /OPT:REF /OPT:ICF`, imports strictly `KERNEL32.dll`, `bcrypt.dll`, `winsqlite3.dll`).
+     - `payload/scripts/quota_guard_fast.exe` — C++20 native hook accelerator (WAL v12 with 5 `admin_*` + 6 `ultracode_*` tables, Admin Mode `SEC-11A..11E` fail-closed boundary guard, UltraCode `SEC-12A..12C` permission orthogonality & active workstream lock guard, `<1 ms` pure-integer `T0-T3` complexity classifier, zero-spawn SHA-256 `A->B->A` oscillation detector, fused `Admin+UltraCode` `PreInvocation` & unified `Stop` hook, `O(delta)` transcript cursor, inline `.json`/`.toml`/`.xml`/`.svg`/`.yaml` validators, static `/MT` CRT, `/DEBUG:NONE /OPT:REF /OPT:ICF`, imports strictly `KERNEL32.dll`, `bcrypt.dll`, `winsqlite3.dll`).
      - `payload/scripts/vendor_py312/` — offline Python 3.12 `tree-sitter` + 14 language grammars (C, C++, C#, GLSL, Go, Java, JavaScript, JSON, Kotlin, Lua, Python, Rust, TypeScript, TSX) + `MANIFEST.sha256` for atomic lock-safe upgrades.
 
 2. **Raw `git clone` Install (Zero Binaries Needed!)**:
@@ -37,5 +37,5 @@ python -B -m pip install --only-binary=:all: --no-compile --target build\prebuil
 ### Build Full Release ZIP & Checksums
 ```bat
 python -B scripts\build_release.py --prebuilt-dir build\prebuilt
-python -B scripts\check_repo_hygiene.py --check-zip dist\AntiLimity-v0.1.3-win64.zip
+python -B scripts\check_repo_hygiene.py --check-zip dist\AntiLimity-v0.1.4-win64.zip
 ```

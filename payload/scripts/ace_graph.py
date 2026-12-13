@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""AntiLimity v0.1.3 (ACE) Hybrid Semantic Code Graph 2.5, Compound Query Engine & Repo World Model 2.0.
+"""AntiLimity v0.1.4 (ACE) Hybrid Semantic Code Graph 2.5, Compound Query Engine & Repo World Model 2.0.
 
 Pillar A + Self-Validating Repo World Model 2.0 implementation:
 - Zero-SPOF lazy portable Tree-sitter loader (14 grammars: java, python, c, cpp, c_sharp,
@@ -53,8 +53,8 @@ from urllib.parse import unquote
 import ace_common
 import ace_outliner
 
-SCHEMA_VERSION = "0.1.3"
-GRAPH_SCHEMA_VERSION = "0.1.3"
+SCHEMA_VERSION = "0.1.4"
+GRAPH_SCHEMA_VERSION = "0.1.4"
 MAX_FILE_BYTES = 1_048_576  # 1 MiB
 MAX_JSON_BYTES = 65_536     # 64 KiB cap for config/manifest JSON
 FULL_SCAN_TTL_SEC = 30.0    # Non-Git full os.scandir TTL
@@ -5493,7 +5493,7 @@ class _GraphRoPoolHandle:
 
 # -------------------- Core Graph Engine --------------------
 class AceGraphEngine:
-    """Persistent Tree-sitter + SQLite WAL Semantic Code Graph Engine 2.5 (AntiLimity v0.1.3)."""
+    """Persistent Tree-sitter + SQLite WAL Semantic Code Graph Engine 2.5 (AntiLimity v0.1.4)."""
 
     def __init__(
         self,
@@ -12249,7 +12249,7 @@ class AceGraphEngine:
             con.close()
 
 
-    # -------------------- ACTION 6: Declarative Compound Bundle (AntiLimity v0.1.3 — Adaptive Inline Budget <= 9,200 B!) --------------------
+    # -------------------- ACTION 6: Declarative Compound Bundle (AntiLimity v0.1.4 — Adaptive Inline Budget <= 9,200 B!) --------------------
     def bundle(
         self,
         root_dir: str,

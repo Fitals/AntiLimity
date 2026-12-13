@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""AntiLimity v0.1.3 Proof-Carrying State Capsule (PCSC v2.2) & Zero-Token Out-of-Band Recovery.
+"""AntiLimity v0.1.4 Proof-Carrying State Capsule (PCSC v2.3) & Zero-Token Out-of-Band Recovery.
 
 Capabilities:
   - pack_handoff(...) / build_pcsc(...): Promote ALL seen_files (`lines`, `symbol`,
@@ -44,8 +44,8 @@ import ace_common
 import ace_contracts
 import ace_outliner
 
-PCSC_SCHEMA_VERSION = "2.2"
-MAX_PCSC_INLINE_BYTES = 8_400  # STRICT HARD CUTOFF (PCSC v2.2 <= 8,400 B -> guaranteed <= 9,200 B brief, 0 @h:xx spills!)
+PCSC_SCHEMA_VERSION = "2.3"
+MAX_PCSC_INLINE_BYTES = 8_400  # STRICT HARD CUTOFF (PCSC v2.3 <= 8,400 B -> guaranteed <= 9,200 B brief, 0 @h:xx spills!)
 MAX_PCSC_FULL_ARTIFACT_BYTES = 12_200
 
 
@@ -1193,8 +1193,9 @@ def _render_pcsc_v2_markdown(
     max_tokens: int,
     max_bytes: int = MAX_PCSC_INLINE_BYTES,
     admin_section: str = "",
+    ultracode_section: str = "",
 ) -> tuple[str, str, dict[str, Any]]:
-    """Assemble PCSC v2.2 Markdown (ZERO duplicate JSON in MD!):
+    """Assemble PCSC v2.3 Markdown (ZERO duplicate JSON in MD!):
       1. `inline_md`: STRICT HARD <= min(max_bytes, 8,400 B) cutoff (<= 9,200 B brief, 0 `@h:xx` spills!)
       2. `full_capsule_md`: full ~11.8 KB 10-card capsule for atomic `<artifacts_dir>/ACE_HANDOFF_<id>.md`
       3. `manifest`: full structured JSON (with 64-hex `sha256` anchors) persisted ONLY in SQLite `handoff_capsules`!
@@ -1253,6 +1254,8 @@ def _render_pcsc_v2_markdown(
         manifest["world_model"] = world_model_meta
     if admin_section and admin_section.strip():
         manifest["admin_mode"] = True
+    if ultracode_section and ultracode_section.strip():
+        manifest["ultracode_mode"] = True
 
     now_iso = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     git_hdr = (
@@ -1341,6 +1344,10 @@ def _render_pcsc_v2_markdown(
         adm_lines = [ln for ln in admin_section.strip().splitlines() if ln.strip() and not ln.strip().startswith("## ")]
         if adm_lines:
             extra_sections.append(("Admin Mode State", adm_lines))
+    if ultracode_section and ultracode_section.strip():
+        uc_lines = [ln for ln in ultracode_section.strip().splitlines() if ln.strip() and not ln.strip().startswith("## ")]
+        if uc_lines:
+            extra_sections.append(("UltraCode Mission State", uc_lines))
     if modified_symbols:
         extra_sections.append((f"MODIFIED SYMBOLS ({len(modified_symbols)})", modified_symbols[:12]))
     if open_tasks:
@@ -1404,7 +1411,10 @@ def _render_pcsc_v2_markdown(
         # Reserve room for compact open_tasks / extra sections at tail so cards never starve tasks
         tail_reserve = 0
         if extra_sections:
-            tail_reserve = min(int(body_cap * 0.22), 1_600)
+            if (admin_section and admin_section.strip()) and (ultracode_section and ultracode_section.strip()):
+                tail_reserve = min(int(body_cap * 0.26), 1_950)
+            else:
+                tail_reserve = min(int(body_cap * 0.22), 1_600)
 
         # Core Contract Cards (adaptive water-filling; strict_cap=True for inline so NEVER overflows!)
         if hotspot_rels:
@@ -1736,7 +1746,7 @@ def build_pcsc(
             "diff_stat": git_diff_stat,
         }
 
-        # 8. Assemble unified deduplicated Proof-Carrying Anchors (per-symbol SHA-256) + AST Contract Cards (PCSC v2.2)
+        # 8. Assemble unified deduplicated Proof-Carrying Anchors (per-symbol SHA-256) + AST Contract Cards (PCSC v2.3)
         anchors: list[dict[str, Any]] = []
         seen_anc_keys: set[tuple[str, str]] = set()
         outline_cache: dict[str, tuple[Any, str] | None] = {}
@@ -2105,6 +2115,12 @@ def build_pcsc(
                 modified_symbols.append(lbl)
 
         admin_section_md = ""
+        ultracode_section_md = ""
+        uc_enabled_flag = False
+        try:
+            uc_enabled_flag = ace_common.is_ultracode_enabled()
+        except Exception:
+            uc_enabled_flag = False
         try:
             if ace_common.get_autonomy_mode() == "admin":
                 import ace_admin
@@ -2112,11 +2128,25 @@ def build_pcsc(
                 admin_section_md = ace_admin.format_pcsc_admin_section(
                     eff_root,
                     repo_root=canon_repo,
-                    max_bytes=450,
+                    max_bytes=400 if uc_enabled_flag else 450,
                     ace_db=db_file_str,
                 )
         except Exception:
             admin_section_md = ""
+
+        if uc_enabled_flag:
+            try:
+                import ace_ultracode
+                db_file_str = ace_common._sqlite_db_cache_key(db) or str(_resolve_state_db())
+                uc_cap = 400 if admin_section_md else 450
+                ultracode_section_md = ace_ultracode.format_pcsc_ultracode_section(
+                    eff_root,
+                    repo_root=canon_repo,
+                    max_bytes=uc_cap,
+                    ace_db=db_file_str,
+                )
+            except Exception:
+                ultracode_section_md = ""
 
         summary_md, full_capsule_md, manifest = _render_pcsc_v2_markdown(
             ho_id=ho_id,
@@ -2146,6 +2176,7 @@ def build_pcsc(
             max_tokens=max_tokens,
             max_bytes=min(int(max_bytes or MAX_PCSC_INLINE_BYTES), MAX_PCSC_INLINE_BYTES),
             admin_section=admin_section_md,
+            ultracode_section=ultracode_section_md,
         )
 
         # Atomically write full ~11.8 KB 10-card capsule to disk artifact (with temp fallback on OSError)
@@ -2286,7 +2317,7 @@ def pack_handoff(
     contracts_db_path: str | Path | None = None,
     save: bool = True,
 ) -> dict[str, Any]:
-    """Canonical AntiLimity v0.1.3 PCSC v2.2 pack_handoff entrypoint (strict <= 8,400 B inline + atomic disk artifact)."""
+    """Canonical AntiLimity v0.1.4 PCSC v2.3 pack_handoff entrypoint (strict <= 8,400 B inline + atomic disk artifact)."""
     return build_pcsc(
         root_cid=root_cid,
         repo_root=repo_root,
@@ -3078,7 +3109,7 @@ def format_verify_report(ver: dict[str, Any]) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="AntiLimity v0.1.3 PCSC v2.2 Proof-Carrying State Capsule CLI")
+    ap = argparse.ArgumentParser(description="AntiLimity v0.1.4 PCSC v2.3 Proof-Carrying State Capsule CLI")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p_ext = sub.add_parser("extract", help="Zero-token out-of-band PCSC extraction from a conversation ID")
@@ -3093,7 +3124,7 @@ def main(argv: list[str] | None = None) -> int:
     p_ver.add_argument("--repo", default="", help="Optional repo root override")
     p_ver.add_argument("--json", action="store_true", help="Emit JSON result")
 
-    p_bld = sub.add_parser("build", help="Build live PCSC v2.2 capsule from ace_state.db")
+    p_bld = sub.add_parser("build", help="Build live PCSC v2.3 capsule from ace_state.db")
     p_bld.add_argument("root_cid", help="Root conversation ID")
     p_bld.add_argument("--repo", default="", help="Repo root path")
     p_bld.add_argument("--summary", default="", help="Executive summary")

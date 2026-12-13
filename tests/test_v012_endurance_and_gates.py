@@ -855,7 +855,7 @@ def main() -> int:
 
                 tl_msg = rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
                 tools = tl_msg["result"]["tools"]
-                eager = [t for t in tools if t["name"] not in ("branch", "media", "admin", "admin_ui_action")]
+                eager = [t for t in tools if t["name"] not in ("branch", "media", "admin", "ultracode", "admin_ui_action")]
                 assert len(eager) == 6, [t["name"] for t in eager]
                 eager_bytes = len(json.dumps(eager, separators=(",", ":")).encode("utf-8"))
                 assert eager_bytes <= 3316, f"Eager wire schema {eager_bytes} B > 3,316 B"

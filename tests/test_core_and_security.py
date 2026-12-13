@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-AntiLimity v0.1.3 — Self-Contained Core & Security Verification Suite.
+AntiLimity v0.1.4 — Self-Contained Core & Security Verification Suite.
 
 Zero external repository dependencies: synthesizes isolated Java/Mixin, GLSL, Python,
 and C++ fixtures in temporary directories and cleans up 100% of artifacts on exit.
@@ -332,11 +332,11 @@ def main() -> int:
             assert init_res["serverInfo"]["version"] == EXPECTED_VER, init_res
             tools = next(m["result"]["tools"] for m in msgs if m.get("id") == 2)
             names = {t["name"] for t in tools}
-            assert names == {"read", "grep", "exec", "memory", "media", "graph", "vm", "branch", "admin", "admin_ui_action"}, names
-            lazy_names = ("branch", "media", "admin", "admin_ui_action")
+            assert names == {"read", "grep", "exec", "memory", "media", "graph", "vm", "branch", "admin", "ultracode", "admin_ui_action"}, names
+            lazy_names = ("branch", "media", "admin", "ultracode", "admin_ui_action")
             eager = [t for t in tools if t["name"] not in lazy_names]
             lazy = sorted(t["name"] for t in tools if t["name"] in lazy_names)
-            assert len(eager) == 6 and lazy == ["admin", "admin_ui_action", "branch", "media"], (len(eager), lazy)
+            assert len(eager) == 6 and lazy == ["admin", "admin_ui_action", "branch", "media", "ultracode"], (len(eager), lazy)
             eager_bytes = len(json.dumps(eager, separators=(",", ":")).encode("utf-8"))
             assert eager_bytes <= 3316, f"Expected <= 3316 B for 6 eager tools, got {eager_bytes}"
             return f"v{EXPECTED_VER}, 6 eager={eager_bytes} B (<=3316), lazy/app={lazy}, cap={ace_mcp.MAX_MCP_UTF8_BYTES}"

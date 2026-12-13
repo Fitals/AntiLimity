@@ -1,28 +1,32 @@
 #!/usr/bin/env python3
 """
-AntiLimity v0.1.3 — 9-Scenario Cyrillic+Spaces+Special-Chars Sandbox Installer, Admin Mode & Upgrade E2E Suite.
+AntiLimity v0.1.4 — 10-Scenario Cyrillic+Spaces+Special-Chars Sandbox Installer, Admin Mode, UltraCode & Upgrade E2E Suite.
 
 Scenarios:
-  1. Clean Engine install (-Profile clean -NonInteractive) from Release ZIP (+ doctor.bat / admin.bat / Stop hook / UI & plugin / 15 native hooks)
+  1. Clean Engine install (-Profile clean -NonInteractive) from Release ZIP (+ doctor.bat / admin.bat / ultracode.bat / Stop hook / UI & plugin / 19 native hooks)
   2. Full Engineering Profile install (-Profile engineer -NonInteractive) from Release ZIP
   3. Non-destructive upgrade over pre-existing user config (custom MCP, hooks, AGENTS.md, config.json)
   4. Idempotent 2x back-to-back re-install (millisecond-unique backups, zero duplicate blocks, MANIFEST skip)
-  5. Clean Uninstall & Full Rollback (both upgraded custom config & fresh install, zero directory nesting, plugin/UI/Stop cleanup)
+  5. Clean Uninstall & Full Rollback (both upgraded custom config & fresh install, zero directory nesting, plugin/UI/Stop/ultracode cleanup)
   6. Raw git clone install without prebuilt binaries (6a: pure-Python + AST fallback; 6b: default auto-compile/fallback)
-  7. Zero-Data-Loss v0.1.0 -> v0.1.3 upgrade (custom quota_guard_config.json deep-merge, live ace_state.db rows
+  7. Zero-Data-Loss v0.1.0 -> v0.1.4 upgrade (custom quota_guard_config.json deep-merge, live ace_state.db rows
      preserved across isolated self-test, missing MANIFEST.sha256 upgrade, locked quota_guard_fast.exe atomic
      rename-swap, --doctor check, and uninstall.ps1 -KeepMemory verification)
-  8. v0.1.1 -> v0.1.3 Upgrade & Hardening (INS-1..5): pre-install backup pointer preservation across multi-hop
+  8. v0.1.1 -> v0.1.4 Upgrade & Hardening (INS-1..5): pre-install backup pointer preservation across multi-hop
      upgrades, engineer -> clean unmodified rule/skill cleanup with user-edit preservation, ReadOnly file swap,
      mid-install self-test failure transactional auto-rollback, sibling mcp_config.json top-level key preservation
      on uninstall, and Cyrillic+&-path safety.
-  9. v0.1.2 -> v0.1.3 Upgrade + Admin Mode Activation (-AutonomyMode admin -AdminRoot <repo>): deep-merge of
+  9. v0.1.2 -> v0.1.4 Upgrade + Admin Mode Activation (-AutonomyMode admin -AdminRoot <repo>): deep-merge of
      "autonomy" block preserving v0.1.2 overrides, Stop hook & mcp_ace_admin matcher wiring, UI panel & /admin
      skill & zero-duplication plugins/antilimity/ deployment (0 dup mcp_config.json/hooks.json), invalid root
      rejection with transactional rollback, and clean uninstall teardown.
+  10. v0.1.3 -> v0.1.4 Upgrade + UltraCode Activation (-UltraCode): preserves v0.1.3 autonomy settings & live
+     ace_state.db rows, verifies SEC-12 orthogonality (never_elevate_permissions=true, autonomy.mode untouched),
+     mcp_ace_ultracode matcher, lazy ultracode tool (exact 6 eager), /ultracode skill + plugin rule (0 dup),
+     ultracode.bat CLI round-trip, and clean uninstall teardown.
 
 Usage:
-  python -B tests/test_installer_e2e.py --zip dist/AntiLimity-v0.1.3-win64.zip
+  python -B tests/test_installer_e2e.py --zip dist/AntiLimity-v0.1.4-win64.zip
 """
 from __future__ import annotations
 
@@ -127,7 +131,7 @@ def release_win_handle(handle: int) -> None:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description=f"AntiLimity v{EXPECTED_VER} 9-scenario installer & upgrade E2E test")
+    ap = argparse.ArgumentParser(description=f"AntiLimity v{EXPECTED_VER} 10-scenario installer & upgrade E2E test")
     ap.add_argument("--zip", required=True, help=f"Path to built AntiLimity-v{EXPECTED_VER}-win64.zip")
     args = ap.parse_args()
 
@@ -169,33 +173,39 @@ def main() -> int:
             mcp = assert_zero_bom_json(cfg / "mcp_config.json")
             tools = mcp["mcpServers"]["ace"]["tools"]
             assert sum(1 for v in tools.values() if v.get("eager")) == 6
-            assert tools["media"]["eager"] is False and tools["branch"]["eager"] is False and tools["admin"]["eager"] is False
+            assert tools["media"]["eager"] is False and tools["branch"]["eager"] is False and tools["admin"]["eager"] is False and tools["ultracode"]["eager"] is False
             hooks = assert_zero_bom_json(cfg / "hooks.json")
             assert "quota_guard_fast.exe" in hooks["quota-guard"]["PreInvocation"][0]["command"]
             assert "Stop" in hooks["quota-guard"] and "quota_guard_fast.exe" in hooks["quota-guard"]["Stop"][0]["command"]
             pre_matchers = {entry["matcher"]: entry["hooks"][0]["command"] for entry in hooks["quota-guard"]["PreToolUse"]}
             native_matcher = next((m for m in pre_matchers if "mcp_ace_read" in m), "")
-            for newly_native in ("mcp_ace_memory", "mcp_ace_admin", "define_subagent", "write_file", "run_command", "search_web", "manage_task", "send_message"):
+            for newly_native in ("mcp_ace_memory", "mcp_ace_admin", "mcp_ace_admin_ui_action", "mcp_ace_ultracode", "mcp_ace_ultracode_ui_action", "define_subagent", "write_file", "run_command", "search_web", "manage_task", "send_message"):
                 assert newly_native in native_matcher, f"{newly_native} missing from native PreToolUse matcher: {native_matcher}"
             assert "quota_guard_fast.exe" in pre_matchers[native_matcher]
             qg = assert_zero_bom_json(cfg / "quota_guard_config.json")
             assert qg["version"] == EXPECTED_VER and qg["product"] == "AntiLimity" and qg["test_overrides"] == {}
             assert isinstance(qg.get("autonomy"), dict) and qg["autonomy"].get("forbid_os_elevation") is True
+            assert isinstance(qg.get("ultracode"), dict) and qg["ultracode"].get("enabled") is False and qg["ultracode"].get("never_elevate_permissions") is True
             assert (cfg / "scripts" / "quota_guard_fast.exe").is_file()
             assert (cfg / "scripts" / "ace_admin.py").is_file()
+            assert (cfg / "scripts" / "ace_ultracode.py").is_file()
             assert (cfg / "ui" / "admin_panel.html").is_file() and (cfg / "scripts" / "ui" / "admin_panel.html").is_file()
             assert (cfg / "skills" / "admin" / "SKILL.md").is_file()
+            assert (cfg / "skills" / "ultracode" / "SKILL.md").is_file()
             assert (cfg / "plugins" / "antilimity" / "plugin.json").is_file()
+            assert (cfg / "plugins" / "antilimity" / "skills" / "ultracode" / "SKILL.md").is_file()
+            assert (cfg / "plugins" / "antilimity" / "rules" / "ultracode_mode.md").is_file()
             assert not (cfg / "plugins" / "antilimity" / "mcp_config.json").exists(), "Duplicate mcp_config.json in plugin!"
             assert not (cfg / "plugins" / "antilimity" / "hooks.json").exists(), "Duplicate hooks.json in plugin!"
             assert (cfg / "scripts" / "vendor_py312" / "tree_sitter").is_dir()
             assert (cfg / "scripts" / "vendor_py312" / "MANIFEST.sha256").is_file()
             assert (pack_root / "doctor.bat").is_file() and (pack_root / "installer" / "doctor.bat").is_file()
             assert (pack_root / "admin.bat").is_file() and (pack_root / "installer" / "admin.bat").is_file()
+            assert (pack_root / "ultracode.bat").is_file() and (pack_root / "installer" / "ultracode.bat").is_file()
             assert not list((cfg / "scripts" / "vendor_py312").rglob("__pycache__"))
             skill_txt = (cfg / "skills" / "ace-context-engine" / "SKILL.md").read_text(encoding="utf-8")
             assert "<USERPROFILE>" not in skill_txt and str(home1) in skill_txt
-            return "native C++20 (15 native hooks + Stop) + UI/plugin (0 dup) + admin.bat + vendor_py312 MANIFEST + Clean AGENTS.md OK"
+            return "native C++20 (19 native hooks + Stop) + UI/plugin (0 dup) + admin.bat + ultracode.bat + vendor_py312 MANIFEST + Clean AGENTS.md OK"
 
         run_scenario("Scenario 1: Clean Engine (Release ZIP)", s1_clean_engine)
 
@@ -850,6 +860,206 @@ def main() -> int:
         run_scenario(
             f"Scenario 9: v0.1.2 -> v{EXPECTED_VER} Admin Mode Upgrade, Stop Hook, Plugin/UI & Clean Uninstall",
             s9_v012_to_v013_admin_mode_upgrade,
+        )
+
+        # ------------------------------------------------------------------
+        # Scenario 10: v0.1.3 -> v0.1.4 Upgrade + -UltraCode Orthogonality,
+        #              /ultracode Skill, ultracode.bat CLI & Clean Uninstall
+        # ------------------------------------------------------------------
+        home10 = sandbox / "Юзер 10 УльтраКод (v0.1.4)"
+        cfg10 = home10 / ".gemini" / "config"
+        scripts10 = cfg10 / "scripts"
+        ace_cache10 = scripts10 / "ace_cache"
+        ace_cache10.mkdir(parents=True, exist_ok=True)
+
+        proj10 = sandbox / "Проект УльтраКод" / "service_app"
+        proj10.mkdir(parents=True, exist_ok=True)
+        (proj10 / "engine.py").write_text("def run_job():\n    return 42\n", encoding="utf-8")
+
+        # Seed realistic v0.1.3 installation (autonomy=turbo, NO ultracode block yet, custom MCP + hook + ace_state.db)
+        (cfg10 / "quota_guard_config.json").write_text(
+            json.dumps(
+                {
+                    "product": "AntiLimity",
+                    "release": "0.1.3",
+                    "version": "0.1.3",
+                    "enabled": True,
+                    "read_batch_threshold": 14,
+                    "custom_v013_flag": "keep_me_v014",
+                    "test_overrides": {},
+                    "autonomy": {
+                        "mode": "turbo",
+                        "forbid_os_elevation": True,
+                        "authorized_roots": [str(proj10)],
+                        "contract_epoch": 3,
+                    },
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        (cfg10 / "mcp_config.json").write_text(
+            json.dumps(
+                {
+                    "customTopKey10": "keep_top_v014",
+                    "mcpServers": {
+                        "custom-srv-10": {"command": "node", "args": ["s10.js"]},
+                        "ace": {"command": "python", "args": ["-u", "-B", "ace_mcp.py"]},
+                    },
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        (cfg10 / "hooks.json").write_text(
+            json.dumps(
+                {
+                    "my-team-hook-10": {"enabled": True, "PreInvocation": []},
+                    "quota-guard": {"enabled": True, "PreInvocation": []},
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        (scripts10 / "ace_mcp.py").write_text("# v0.1.3 prior stub\n", encoding="utf-8")
+        db10 = ace_cache10 / "ace_state.db"
+        con10 = sqlite3.connect(str(db10))
+        try:
+            con10.execute("CREATE TABLE IF NOT EXISTS repo_knowledge(repo_id TEXT, key TEXT, kind TEXT, value TEXT)")
+            con10.execute("INSERT INTO repo_knowledge VALUES ('repo_v013', 'k10', 'invariant', 'SURVIVES_V014_UPGRADE')")
+            con10.commit()
+        finally:
+            con10.close()
+
+        def s10_v013_to_v014_ultracode_upgrade() -> str:
+            # 10a. Upgrade v0.1.3 -> v0.1.4 with -UltraCode ONLY (must preserve autonomy.mode == "turbo"!)
+            r10a = run_ps(
+                install_ps1,
+                [
+                    "-TargetHome", str(home10),
+                    "-Profile", "clean",
+                    "-UltraCode",
+                    "-NonInteractive",
+                    "-NoRestart",
+                ],
+            )
+            assert r10a.returncode == 0, f"10a upgrade failed rc={r10a.returncode}\nSTDOUT:\n{r10a.stdout}\nSTDERR:\n{r10a.stderr}"
+
+            qg10 = assert_zero_bom_json(cfg10 / "quota_guard_config.json")
+            assert qg10["version"] == EXPECTED_VER and qg10.get("release") == EXPECTED_VER, qg10
+            assert qg10["read_batch_threshold"] == 14 and qg10["custom_v013_flag"] == "keep_me_v014", qg10
+            auto10 = qg10.get("autonomy") or {}
+            assert auto10.get("mode") == "turbo", f"-UltraCode mutated Local Permissions mode: {auto10}"
+            assert auto10.get("forbid_os_elevation") is True, auto10
+            uc10 = qg10.get("ultracode") or {}
+            assert uc10.get("enabled") is True, uc10
+            assert uc10.get("never_elevate_permissions") is True, uc10
+            assert uc10.get("updated_by") == "installer", uc10
+
+            hooks10 = assert_zero_bom_json(cfg10 / "hooks.json")
+            assert "my-team-hook-10" in hooks10 and "quota-guard" in hooks10, hooks10
+            pre_m10 = "|".join(e.get("matcher", "") for e in hooks10["quota-guard"].get("PreToolUse", []))
+            assert "mcp_ace_ultracode" in pre_m10 and "mcp_ace_ultracode_ui_action" in pre_m10, pre_m10
+            assert "mcp_ace_admin" in pre_m10 and "mcp_ace_admin_ui_action" in pre_m10, pre_m10
+
+            mcp10 = assert_zero_bom_json(cfg10 / "mcp_config.json")
+            assert mcp10.get("customTopKey10") == "keep_top_v014" and "custom-srv-10" in mcp10["mcpServers"], mcp10
+            ace_t10 = mcp10["mcpServers"]["ace"]["tools"]
+            assert ace_t10["ultracode"]["eager"] is False and ace_t10["admin"]["eager"] is False, ace_t10
+            assert sum(1 for v in ace_t10.values() if v.get("eager")) == 6, ace_t10
+
+            assert (cfg10 / "scripts" / "ace_ultracode.py").is_file()
+            assert (cfg10 / "skills" / "ultracode" / "SKILL.md").is_file()
+            plg10 = cfg10 / "plugins" / "antilimity"
+            assert (plg10 / "plugin.json").is_file()
+            assert (plg10 / "skills" / "ultracode" / "SKILL.md").is_file()
+            assert (plg10 / "rules" / "ultracode_mode.md").is_file()
+            assert not (plg10 / "mcp_config.json").exists(), "Duplicate mcp_config.json in installed plugin!"
+            assert not (plg10 / "hooks.json").exists(), "Duplicate hooks.json in installed plugin!"
+            ui_html_p = cfg10 / "ui" / "admin_panel.html"
+            assert ui_html_p.is_file() and ui_html_p.stat().st_size < 57344, f"admin_panel.html >= 56 KiB!"
+            assert "ultracodeToggle" in ui_html_p.read_text(encoding="utf-8"), "Missing ultracodeToggle in installed panel!"
+
+            c10 = sqlite3.connect(str(db10))
+            try:
+                assert c10.execute("SELECT value FROM repo_knowledge WHERE key='k10'").fetchone()[0] == "SURVIVES_V014_UPGRADE"
+                row_u = c10.execute("SELECT enabled, never_elevate_permissions FROM ultracode_state WHERE id=1").fetchone()
+                assert row_u == (1, 1), f"ultracode_state mismatch: {row_u}"
+            finally:
+                c10.close()
+
+            # 10b. ultracode.bat CLI round-trip under Cyrillic+Spaces+Parens path (never mutates autonomy.mode!)
+            uc_bat = pack_root / "ultracode.bat"
+            assert uc_bat.is_file()
+            tmp10 = sandbox / "tmp10_uc"
+            (tmp10 / "agy_quota_guard").mkdir(parents=True, exist_ok=True)
+            bat_env10 = dict(os.environ)
+            bat_env10["USERPROFILE"] = str(home10)
+            bat_env10["TEMP"] = str(tmp10)
+            bat_env10["TMP"] = str(tmp10)
+            bat_env10["QUOTA_GUARD_STATE_DB"] = str(tmp10 / "agy_quota_guard" / "state.db")
+            bat_env10["QUOTA_GUARD_CONFIG"] = str(cfg10 / "quota_guard_config.json")
+            bat_env10["ACE_ADMIN_CONFIG_PATH"] = str(cfg10 / "quota_guard_config.json")
+            bat_env10["ACE_CACHE_DIR"] = str(ace_cache10)
+            bat_env10["ANTILIMITY_NO_PAUSE"] = "1"
+            bat_env10["PYTHONUTF8"] = "1"
+            bat_env10["PYTHONDONTWRITEBYTECODE"] = "1"
+
+            def _run_uc_bat(bargs: list[str]) -> dict:
+                rb = subprocess.run(
+                    [str(uc_bat)] + bargs,
+                    capture_output=True, text=True, encoding="utf-8", errors="replace",
+                    env=bat_env10, timeout=30,
+                )
+                assert rb.returncode == 0, f"ultracode.bat {bargs} rc={rb.returncode}\nOUT:\n{rb.stdout}\nERR:\n{rb.stderr}"
+                txt = rb.stdout.strip()
+                pos = txt.find("{")
+                assert pos >= 0, f"No JSON in ultracode.bat output: {txt!r}"
+                return json.loads(txt[pos:])
+
+            st10 = _run_uc_bat(["status", "--json"])
+            assert st10.get("ok") is True and st10.get("enabled") is True, st10
+            t2_10 = _run_uc_bat(["tier", "T2", "--json"])
+            assert t2_10.get("ok") is True and (t2_10.get("ultracode") or {}).get("pinned_tier") == "T2", t2_10
+            ta_10 = _run_uc_bat(["tier", "auto", "--json"])
+            assert ta_10.get("ok") is True and (ta_10.get("ultracode") or {}).get("pinned_tier") == "", ta_10
+            off10 = _run_uc_bat(["off", "--json"])
+            assert off10.get("ok") is True and off10.get("enabled") is False, off10
+            on10 = _run_uc_bat(["on", "--json"])
+            assert on10.get("ok") is True and on10.get("enabled") is True, on10
+            au10 = _run_uc_bat(["audit", "--json"])
+            assert au10.get("ok") is True, au10
+
+            qg10_post = assert_zero_bom_json(cfg10 / "quota_guard_config.json")
+            assert qg10_post["autonomy"]["mode"] == "turbo", f"ultracode.bat touched autonomy.mode: {qg10_post['autonomy']}"
+
+            # 10c. Clean uninstall removes ace_ultracode.py, skills/ultracode, plugins/antilimity, UI panel while preserving custom MCP/hooks & -KeepMemory
+            for p_rm in list((home10 / ".gemini").glob("_antilimity_*")) + list((home10 / ".gemini").glob("_config_backup_*")):
+                if p_rm.is_dir():
+                    shutil.rmtree(p_rm)
+                else:
+                    p_rm.unlink(missing_ok=True)
+            r10c = run_ps(uninstall_ps1, ["-TargetHome", str(home10), "-KeepMemory", "-NonInteractive", "-NoRestart"])
+            assert r10c.returncode == 0, f"10c uninstall failed rc={r10c.returncode}\n{r10c.stdout}\n{r10c.stderr}"
+            assert not (cfg10 / "scripts" / "ace_ultracode.py").exists()
+            assert not (cfg10 / "skills" / "ultracode").exists()
+            assert not (cfg10 / "skills" / "admin").exists()
+            assert not (cfg10 / "plugins" / "antilimity").exists()
+            assert not (cfg10 / "ui" / "admin_panel.html").exists()
+            assert db10.is_file(), "-KeepMemory deleted ace_state.db!"
+            hooks10_after = assert_zero_bom_json(cfg10 / "hooks.json")
+            assert list(hooks10_after.keys()) == ["my-team-hook-10"], hooks10_after
+            mcp10_after = assert_zero_bom_json(cfg10 / "mcp_config.json")
+            assert mcp10_after.get("customTopKey10") == "keep_top_v014" and list(mcp10_after["mcpServers"].keys()) == ["custom-srv-10"], mcp10_after
+
+            return "v0.1.3->v0.1.4 -UltraCode (turbo preserved) + /ultracode + ultracode.bat round-trip + zero-dup plugin + clean uninstall OK"
+
+        run_scenario(
+            f"Scenario 10: v0.1.3 -> v{EXPECTED_VER} UltraCode Upgrade, Orthogonality, ultracode.bat & Clean Uninstall",
+            s10_v013_to_v014_ultracode_upgrade,
         )
 
     finally:

@@ -1,6 +1,6 @@
 {
   "name": "ace_branch",
-  "description": "AntiLimity v0.1.3 (ACE) Branch-and-Merge isolated orchestration library (investigate, implement, compete).",
+  "description": "AntiLimity v0.1.4 (ACE) Branch-and-Merge isolated orchestration library (investigate, implement, compete).",
   "entry": "__init__.py",
   "args": {
     "type": "object",

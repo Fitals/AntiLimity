@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""AntiLimity v0.1.3 — Autonomous Workspace Ownership Engine (`ace_admin.py`).
+"""AntiLimity v0.1.4 — Autonomous Workspace Ownership Engine (`ace_admin.py`).
 
 Pure Python 3.10-3.14 stdlib engine implementing:
   - Dual-store atomic persistence (quota_guard_config.json + ace_state.db + state.db)
@@ -14,10 +14,11 @@ Pure Python 3.10-3.14 stdlib engine implementing:
   - Pure-filesystem + World Model 2.0 verify toolchain detection (< 2 ms).
   - Bounded self-recovery with mandatory hypothesis pivot at streak >= 2 and
     automatic BLOCKED escalation at max_auto_recovery_attempts.
-  - Delta-only PreInvocation context injection (<= 600 B) and bounded EN+RU Stop
-    anti-stall verification gate.
-  - MCP tool handlers (`handle_admin_tool`, `handle_admin_ui_action`), PCSC v2.2
-    Admin continuity anchor (`format_pcsc_admin_section`), and full CLI.
+  - Delta-only PreInvocation context injection (<= 600 B, fused Admin+UltraCode
+    <= 720 B) and bounded EN+RU Stop anti-stall verification gate.
+  - MCP tool handlers (`handle_admin_tool`, `handle_admin_ui_action` including
+    orthogonal UltraCode controls), PCSC v2.3 Admin continuity anchor
+    (`format_pcsc_admin_section`), and full CLI.
 """
 
 from __future__ import annotations
@@ -1119,11 +1120,21 @@ def get_status(
         "needs_verify": bool(session.get("needs_verify")) if session else False,
     }
 
+    ultracode_snap = _build_compact_ultracode_status(
+        cid=cid,
+        root=eff_root,
+        config_path=config_path,
+        state_db=state_db,
+        ace_db=ace_db,
+        limit=eff_limit,
+    )
+
     return {
         "ok": True,
         "version": ace_common.ACE_VERSION,
         "mode": autonomy["mode"],
         "autonomy": autonomy,
+        "ultracode": ultracode_snap,
         "immutable_protected_paths": get_immutable_protected_paths(),
         "session": session,
         "verify_toolchain": verify_toolchain,
@@ -1131,6 +1142,64 @@ def get_status(
         "decisions": decisions,
         "recoveries": recoveries,
         "telemetry": telemetry,
+    }
+
+
+def _build_compact_ultracode_status(
+    *,
+    cid: str = "",
+    root: str = "",
+    config_path: str | None = None,
+    state_db: str | None = None,
+    ace_db: str | None = None,
+    limit: int = 10,
+) -> dict[str, Any]:
+    """Build compact (~300-550 B) orthogonal UltraCode telemetry block for unified get_status()."""
+    try:
+        import ace_ultracode
+        uc_full = ace_ultracode.get_ultracode_status(
+            cid=cid,
+            root=root,
+            config_path=config_path,
+            state_db=state_db,
+            ace_db=ace_db,
+            limit=limit,
+        )
+        uc_cfg = uc_full.get("config") or ace_common.load_ultracode_config(config_path)
+        tel = uc_full.get("telemetry") or {}
+    except Exception:
+        uc_cfg = ace_common.load_ultracode_config(config_path)
+        tel = {}
+
+    return {
+        "enabled": bool(uc_cfg.get("enabled", False)),
+        "config_epoch": int(uc_cfg.get("config_epoch") or 1),
+        "max_tier": str(uc_cfg.get("max_tier") or "T3"),
+        "pinned_tier": str(uc_cfg.get("pinned_tier") or ""),
+        "auto_complexity_routing": bool(uc_cfg.get("auto_complexity_routing", True)),
+        "never_elevate_permissions": True,
+        "tier": str(tel.get("tier") or uc_cfg.get("pinned_tier") or "T0"),
+        "tier_score": int(tel.get("tier_score") or 0),
+        "mission_id": str(tel.get("mission_id") or ""),
+        "mission_goal": str(tel.get("mission_goal") or "")[:160],
+        "criteria_done": int(tel.get("criteria_done") or 0),
+        "criteria_total": int(tel.get("criteria_total") or 0),
+        "active_workstreams": int(tel.get("active_workstreams") or 0),
+        "active_hypotheses": int(tel.get("active_hypotheses") or 0),
+        "reviews_count": int(tel.get("reviews_count") or 0),
+        "oscillation_count": int(tel.get("oscillation_count") or 0),
+        "reread_thrash_count": int(tel.get("reread_thrash_count") or 0),
+        "consecutive_errors": int(tel.get("consecutive_errors") or 0),
+        "pivot_required": bool(tel.get("pivot_required", False)),
+        "pivot_reason": str(tel.get("pivot_reason") or "")[:120],
+        "blind_spot_audit_count": int(tel.get("blind_spot_audit_count") or 0),
+        "policy": {
+            "anti_thrash_enabled": bool(uc_cfg.get("anti_thrash_enabled", True)),
+            "blind_spot_audit_enabled": bool(uc_cfg.get("blind_spot_audit_enabled", True)),
+            "max_blind_spot_audits_per_turn": int(uc_cfg.get("max_blind_spot_audits_per_turn", 1)),
+            "workstream_lock_enforcement": bool(uc_cfg.get("workstream_lock_enforcement", True)),
+            "smart_subagent_routing": bool(uc_cfg.get("smart_subagent_routing", True)),
+        },
     }
 
 
@@ -2098,10 +2167,11 @@ def detect_verify_toolchain(
     has_test_py = any(fn.startswith("test_") and fn.endswith(".py") for fn in root_names)
     if not has_pytest and has_tests_dir:
         try:
-            for ent in os.scandir(root / "tests"):
-                if ent.name.lower().startswith("test_") and ent.name.lower().endswith(".py"):
-                    has_pytest = True
-                    break
+            with os.scandir(root / "tests") as it:
+                for ent in it:
+                    if ent.name.lower().startswith("test_") and ent.name.lower().endswith(".py"):
+                        has_pytest = True
+                        break
         except OSError:
             pass
     if has_pytest:
@@ -3428,6 +3498,196 @@ def evaluate_stop_hook(
     return {}
 
 
+def format_fused_pre_invocation(
+    cid: str,
+    payload: dict[str, Any],
+    cfg: dict[str, Any] | None = None,
+    *,
+    state_db: str | None = None,
+    ace_db: str | None = None,
+) -> dict[str, Any]:
+    """Unified PreInvocation coordinator emitting <=600 B Admin, <=550 B UltraCode, or ONE fused <=720 B Admin+UltraCode header."""
+    autonomy = _extract_autonomy(cfg)
+    uc_cfg = (
+        ace_common.normalize_ultracode_config(cfg.get("ultracode"))
+        if isinstance(cfg, dict) and isinstance(cfg.get("ultracode"), dict)
+        else ace_common.load_ultracode_config()
+    )
+    admin_on = autonomy["mode"] == "admin"
+    uc_on = bool(uc_cfg.get("enabled", False))
+
+    if not admin_on and not uc_on:
+        return {"inject": False, "text": "", "hash": "", "phase": "", "tier": "T0", "hydrated": False, "fused": False}
+    if admin_on and not uc_on:
+        return format_pre_invocation_context(cid, payload, cfg, state_db=state_db, ace_db=ace_db)
+
+    import ace_ultracode
+
+    if not admin_on and uc_on:
+        return ace_ultracode.format_ultracode_pre_invocation(
+            cid, payload, cfg, admin_context=None, state_db=state_db, ace_db=ace_db
+        )
+
+    # Both Admin and UltraCode ON: compute Admin context, then produce ONE fused <= 720 B header
+    adm_res = format_pre_invocation_context(cid, payload, cfg, state_db=state_db, ace_db=ace_db)
+    pl = payload if isinstance(payload, dict) else {}
+    eff_cid = str(cid or pl.get("conversationId") or pl.get("conversation_id") or "").strip()
+    st_p = _resolve_state_db_path(state_db)
+    ace_p = _resolve_ace_db_path(ace_db)
+    sess, _ = _hydrate_or_load_session(
+        eff_cid, autonomy=autonomy, state_db=st_p, ace_db=ace_p, create_if_missing=False
+    )
+    eff_root = str(sess.get("repo_root") or "") if sess else ""
+    if not eff_root and autonomy["authorized_roots"]:
+        eff_root = autonomy["authorized_roots"][0]
+    root_name = os.path.basename(eff_root.rstrip("\\/")) if eff_root else "unlocked"
+    chk = str(sess.get("active_checkpoint_id") or sess.get("last_good_checkpoint_id") or "none") if sess else "none"
+    vcmd = str(sess.get("detected_verify_cmd") or "none") if sess else "none"
+    errs = int(sess.get("recovery_attempts") or 0) if sess else 0
+    max_err = int(autonomy["max_auto_recovery_attempts"])
+    admin_ctx = {
+        "active": True,
+        "inject": bool(adm_res.get("inject")),
+        "text": str(adm_res.get("text") or ""),
+        "hash": str(adm_res.get("hash") or ""),
+        "phase": str(adm_res.get("phase") or (sess.get("phase") if sess else "PLAN") or "PLAN"),
+        "hydrated": bool(adm_res.get("hydrated")),
+        "repo_root": eff_root,
+        "root_name": root_name,
+        "chk": chk,
+        "verify": vcmd,
+        "errs": f"{errs}/{max_err}",
+    }
+    uc_res = ace_ultracode.format_ultracode_pre_invocation(
+        cid, payload, cfg, admin_context=admin_ctx, state_db=state_db, ace_db=ace_db
+    )
+    # P2-2: Mirror fused directive hash into admin_sessions.last_injected_hash so C++20 sees identical dedup hash
+    if uc_res.get("fused") and uc_res.get("hash") and sess is not None:
+        fused_h = str(uc_res["hash"])
+        if str(sess.get("last_injected_hash") or "") != fused_h:
+            sess["last_injected_hash"] = fused_h
+            _save_session_dual(sess, state_db=st_p, ace_db=ace_p)
+    return uc_res
+
+
+def evaluate_unified_stop(
+    payload: dict[str, Any],
+    cfg: dict[str, Any] | None = None,
+    *,
+    state_db: str | None = None,
+    ace_db: str | None = None,
+    is_swarm_worker: bool = False,
+    is_subagent: bool = False,
+) -> dict[str, Any]:
+    """Unified Stop evaluator preventing Admin + UltraCode double-stacking and enforcing combined <=2 cap."""
+    autonomy = _extract_autonomy(cfg)
+    uc_cfg = (
+        ace_common.normalize_ultracode_config(cfg.get("ultracode"))
+        if isinstance(cfg, dict) and isinstance(cfg.get("ultracode"), dict)
+        else ace_common.load_ultracode_config()
+    )
+    admin_on = autonomy["mode"] == "admin"
+    uc_on = bool(uc_cfg.get("enabled", False))
+
+    if not admin_on and not uc_on:
+        return {}
+    if admin_on and not uc_on:
+        return evaluate_stop_hook(
+            payload, cfg, state_db=state_db, ace_db=ace_db,
+            is_swarm_worker=is_swarm_worker, is_subagent=is_subagent,
+        )
+
+    # P1-4 & P1-NEW-2: Check genuine/[ULTRACODE_BLOCKED:] & combined Admin+UC cap <= 2 BEFORE Priority 1 Admin fires!
+    pl = payload if isinstance(payload, dict) else {}
+    cid = str(pl.get("conversationId") or pl.get("conversation_id") or pl.get("cid") or "").strip()
+    root_cid = str(pl.get("rootConversationId") or pl.get("root_conversation_id") or "").strip()
+    if admin_on and uc_on and cid:
+        st_p = _resolve_state_db_path(state_db)
+        ace_p = _resolve_ace_db_path(ace_db)
+        # P1-NEW-2: Pre-check [ULTRACODE_BLOCKED:...] / genuine blockers in stripped prose so Admin marks BLOCKED cleanly
+        is_non_root = bool(
+            is_swarm_worker
+            or is_subagent
+            or pl.get("is_swarm_worker")
+            or pl.get("isSwarmWorker")
+            or pl.get("is_subagent")
+            or pl.get("isSubagent")
+            or (root_cid and root_cid != cid)
+        )
+        if not is_non_root:
+            asst_text = ""
+            for key in ("lastAssistantResponse", "assistantResponse", "responseText", "last_assistant_response"):
+                v = pl.get(key)
+                if isinstance(v, str) and v.strip():
+                    asst_text = v
+                    break
+            tr_path = str(pl.get("transcriptPath") or pl.get("transcript_path") or "").strip()
+            if tr_path:
+                tr_text, _tr_step, tr_is_swarm = _read_last_assistant_from_transcript(tr_path)
+                if tr_is_swarm:
+                    return {}
+                if not asst_text:
+                    asst_text = tr_text
+            if asst_text:
+                prose_only = re.sub(r"~~~[\s\S]*?(?:~~~|$)", " ", _strip_markdown_code(asst_text))
+                if "[ultracode_blocked:" in prose_only.lower() or _text_has_genuine_blocker(prose_only):
+                    adm_sess, _ = _hydrate_or_load_session(
+                        cid, autonomy=autonomy, state_db=st_p, ace_db=ace_p, create_if_missing=False
+                    )
+                    if adm_sess is not None:
+                        adm_sess["phase"] = "BLOCKED"
+                        _save_session_dual(adm_sess, state_db=st_p, ace_db=ace_p)
+                    return {}
+
+        adm_nudges = 0
+        uc_audits = 0
+        for db_p in (st_p, ace_p):
+            if not db_p.is_file():
+                continue
+            try:
+                con = _open_admin_db(db_p, ensure_ace_full=False)
+                try:
+                    arow = con.execute("SELECT auto_nudge_count FROM admin_sessions WHERE cid = ?", (cid,)).fetchone()
+                    if arow:
+                        adm_nudges = max(adm_nudges, int(arow[0] or 0))
+                    try:
+                        urow = con.execute("SELECT blind_spot_audit_count FROM ultracode_sessions WHERE cid = ?", (cid,)).fetchone()
+                        if urow:
+                            uc_audits = max(uc_audits, int(urow[0] or 0))
+                    except sqlite3.OperationalError:
+                        pass
+                finally:
+                    con.close()
+            except Exception:
+                pass
+        if (adm_nudges + uc_audits) >= 2:
+            return {}
+
+    adm_dec: dict[str, Any] | None = None
+    if admin_on:
+        # Clamp effective Admin max_auto_nudges_per_turn <= 2 when UltraCode is active (P1-4)
+        eff_cfg = dict(cfg) if isinstance(cfg, dict) else {}
+        eff_auto = dict(autonomy)
+        eff_auto["max_auto_nudges_per_turn"] = min(2, int(eff_auto.get("max_auto_nudges_per_turn", 2)))
+        eff_cfg["autonomy"] = eff_auto
+        eff_cfg["ultracode"] = uc_cfg
+        adm_dec = evaluate_stop_hook(
+            payload, eff_cfg, state_db=state_db, ace_db=ace_db,
+            is_swarm_worker=is_swarm_worker, is_subagent=is_subagent,
+        )
+
+    import ace_ultracode
+    return ace_ultracode.evaluate_ultracode_stop_audit(
+        payload,
+        cfg,
+        admin_decision=adm_dec,
+        state_db=state_db,
+        ace_db=ace_db,
+        is_swarm_worker=is_swarm_worker,
+        is_subagent=is_subagent,
+    )
+
+
 # ---------------------------------------------------------------------------
 # Cross-Track Integration Helpers (§4.3)
 # ---------------------------------------------------------------------------
@@ -3486,7 +3746,7 @@ def format_pcsc_admin_section(
     config_path: str | None = None,
     ace_db: str | None = None,
 ) -> str:
-    """Render <= 450 B UTF-8 '## Admin Mode State' continuity block for PCSC v2.2 when admin is active."""
+    """Render <= 450 B UTF-8 '## Admin Mode State' continuity block for PCSC v2.3 when admin is active."""
     autonomy = ace_common.load_autonomy_config(config_path)
     if autonomy["mode"] != "admin":
         return ""
@@ -3579,6 +3839,14 @@ def _format_status_text(st: dict[str, Any]) -> str:
         f"- telemetry: auto_approved={tel.get('auto_approved_count', 0)} | blocked={tel.get('blocked_ops_count', 0)} | "
         f"nudges={tel.get('auto_nudge_count', 0)}",
     ]
+    uc = st.get("ultracode")
+    if isinstance(uc, dict):
+        lines.append(
+            f"- ultracode: enabled={uc.get('enabled', False)} | tier={uc.get('tier', 'T0')} "
+            f"(pinned={uc.get('pinned_tier') or 'auto'}, max={uc.get('max_tier', 'T3')}, "
+            f"ws={uc.get('active_workstreams', 0)}, hyp={uc.get('active_hypotheses', 0)}, "
+            f"pivot={uc.get('pivot_required', False)})"
+        )
     if tc.get("cmd"):
         lines.append(f"- verify_toolchain: `{tc['cmd']}` ({tc.get('kind')}, {tc.get('source')})")
     chks = st.get("checkpoints") or []
@@ -3599,7 +3867,13 @@ def _compact_structured_snapshot(snap: dict[str, Any], max_bytes: int = 8_200) -
     if _sz(out) <= max_bytes:
         return out
 
-    # Step 1: Trim verbose fields inside decisions/recoveries/checkpoints
+    # Step 1: Trim verbose fields inside decisions/recoveries/checkpoints & ultracode strings
+    uc_obj = out.get("ultracode")
+    if isinstance(uc_obj, dict):
+        if len(str(uc_obj.get("mission_goal") or "")) > 120:
+            uc_obj["mission_goal"] = str(uc_obj["mission_goal"])[:117] + "..."
+        if len(str(uc_obj.get("pivot_reason") or "")) > 120:
+            uc_obj["pivot_reason"] = str(uc_obj["pivot_reason"])[:117] + "..."
     for d in (out.get("decisions") or []):
         if isinstance(d, dict):
             if len(str(d.get("rationale") or "")) > 140:
@@ -3893,6 +4167,87 @@ def handle_admin_ui_action(
         action_result = _revert_decision(str(a.get("decision_id") or ""), state_db=st_db, ace_db=ace_db)
     elif action == "reset_recovery":
         action_result = _reset_recovery(cid, config_path=cfg_p, state_db=st_db, ace_db=ace_db)
+    elif action == "set_ultracode":
+        import ace_ultracode
+        extra_pol = {
+            k: v for k, v in a.items()
+            if k not in ("action", "enabled", "pinned_tier", "max_tier", "cid", "root", "limit", "_ui_nonce", "ui_nonce")
+            and v is not None
+        }
+        action_result = ace_ultracode.set_ultracode_enabled(
+            bool(a.get("enabled", False)),
+            pinned_tier=a.get("pinned_tier"),
+            max_tier=a.get("max_tier"),
+            policy_updates=extra_pol or None,
+            updated_by="ui_panel",
+            config_path=cfg_p,
+            state_db=st_db,
+            ace_db=ace_db,
+        )
+    elif action == "set_ultracode_policy":
+        import ace_ultracode
+        cur_uc = ace_common.load_ultracode_config(cfg_p)
+        pol_updates: dict[str, Any] = {}
+        if isinstance(a.get("policy"), dict):
+            pol_updates.update(a["policy"])
+        for k, v in a.items():
+            if k not in ("action", "enabled", "pinned_tier", "max_tier", "policy", "cid", "root", "limit", "_ui_nonce", "ui_nonce") and v is not None:
+                pol_updates[k] = v
+        target_enabled = bool(a["enabled"]) if ("enabled" in a and a["enabled"] is not None) else bool(cur_uc["enabled"])
+        action_result = ace_ultracode.set_ultracode_enabled(
+            target_enabled,
+            pinned_tier=a.get("pinned_tier"),
+            max_tier=a.get("max_tier"),
+            policy_updates=pol_updates or None,
+            updated_by="ui_panel",
+            config_path=cfg_p,
+            state_db=st_db,
+            ace_db=ace_db,
+        )
+    elif action == "ultracode_mission":
+        import ace_ultracode
+        autonomy = ace_common.load_autonomy_config(cfg_p)
+        eff_root = root or (autonomy["authorized_roots"][0] if autonomy["authorized_roots"] else "")
+        op_m = str(a.get("op") or ("progress" if (a.get("criterion_id") or a.get("milestone") or a.get("status")) else "set")).strip().lower()
+        if op_m in ("set", "revise"):
+            action_result = ace_ultracode.set_mission(
+                cid or "default",
+                eff_root,
+                goal=str(a.get("goal") or ""),
+                acceptance_criteria=a.get("acceptance_criteria"),
+                non_negotiables=a.get("non_negotiables"),
+                active_risks=a.get("active_risks"),
+                op=op_m,
+                mission_id=str(a.get("mission_id") or ""),
+                state_db=st_db,
+                ace_db=ace_db,
+            )
+        else:
+            st_arg = str(a.get("status") or ("completed" if op_m == "complete" else ("abandoned" if op_m == "abandon" else "")))
+            action_result = ace_ultracode.update_mission_progress(
+                str(a.get("mission_id") or ""),
+                cid=cid or "default",
+                repo_root=eff_root,
+                criterion_id=str(a.get("criterion_id") or ""),
+                verified=a.get("verified"),
+                verify_ref=str(a.get("verify_ref") or ""),
+                milestone=str(a.get("milestone") or ""),
+                status=st_arg,
+                state_db=st_db,
+                ace_db=ace_db,
+            )
+    elif action == "ultracode_reset_thrash":
+        import ace_ultracode
+        autonomy = ace_common.load_autonomy_config(cfg_p)
+        eff_root = root or (autonomy["authorized_roots"][0] if autonomy["authorized_roots"] else "")
+        action_result = ace_ultracode.detect_thrash_or_oscillation(
+            cid or "default",
+            event_type="reset",
+            repo_root=eff_root,
+            config_path=cfg_p,
+            state_db=st_db,
+            ace_db=ace_db,
+        )
     else:
         action_result = {"ok": False, "error": f"Unknown admin_ui_action: {action!r}"}
 

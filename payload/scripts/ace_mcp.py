@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""AntiLimity v0.1.3 (ACE) — Persistent Multi-Threaded Local Stdio MCP Server.
+"""AntiLimity v0.1.4 (ACE) — Persistent Multi-Threaded Local Stdio MCP Server.
 
 Zero external dependencies (Python 3.10-3.14 stdlib + optional vendored Tree-sitter via ace_common).
 Verified against Antigravity (`language_server.exe`):
   - Transport: strictly newline-delimited single-line UTF-8 JSON-RPC 2.0 on stdin/stdout (`b"\\n"`).
   - Raw tool names: "read", "grep", "exec", "memory", "graph", "vm" (6 eager, 3,294 B <= 3,316 B)
-    + "media", "branch", "admin" (3 lazy) + "admin_ui_action" (1 app-only) -> exposed as `mcp_ace_<name>`.
-  - Standalone `--admin-only` mode exposes strictly ["admin", "admin_ui_action"] (0 eager tools).
+    + "media", "branch", "admin", "ultracode" (4 lazy) + "admin_ui_action" (1 app-only) -> exposed as `mcp_ace_<name>`.
+  - Standalone `--admin-only` mode exposes strictly ["admin", "ultracode", "admin_ui_action"] (0 eager tools).
   - Official MCP App UI resource (`resources/list`, `resources/read`): `ui://antilimity/admin-panel.html`
     (`text/html;profile=mcp-app`, `prefersBorder: false`, default-deny CSP).
   - Belt-and-suspenders eager loading: `_meta: {"antigravity/alwaysLoad": true}` + `mcp_config.json`.
@@ -14,7 +14,7 @@ Verified against Antigravity (`language_server.exe`):
   - Lock-free `BufferedAceStatePool` + ref-counted `HotRepoCacheRegistry.checkout()` + Win32 watcher.
   - Bounded deterministic `_BoundedWorkerPool(8)` + `stdout_lock` + `notifications/cancelled` process-tree kill.
   - Strict UTF-8 text cap <= 9,600 B (under Antigravity's 10,240 B ceiling) across ALL tools.
-  - Zero-spill PCSC v2.2 SHA-256 handoffs (`<= 9,200 B`) & task-scoped Repo World Model 2.0 (`<= 2,500 B`).
+  - Zero-spill PCSC v2.3 SHA-256 handoffs (`<= 9,200 B`) & task-scoped Repo World Model 2.0 (`<= 2,500 B`).
 """
 
 from __future__ import annotations
@@ -73,7 +73,7 @@ ADMIN_PANEL_URI = "ui://antilimity/admin-panel.html"
 ADMIN_PANEL_MIME = "text/html;profile=mcp-app"
 ADMIN_PANEL_MAX_BYTES = 10 * 1024 * 1024  # 10 MiB Antigravity MCP App resource ceiling
 ADMIN_STRUCTURED_MAX_BYTES = 8_400
-_ADMIN_ONLY_TOOL_NAMES = frozenset({"admin", "admin_ui_action"})
+_ADMIN_ONLY_TOOL_NAMES = frozenset({"admin", "ultracode", "admin_ui_action"})
 _UI_NONCE_PLACEHOLDER = "__ANTILIMITY_UI_NONCE__"
 _UI_NONCE: str = secrets.token_hex(16)
 
@@ -2889,10 +2889,10 @@ def _list_mcp_resources() -> list[dict[str, Any]]:
     return [
         {
             "uri": ADMIN_PANEL_URI,
-            "name": "Admin Mode",
+            "name": "Admin & UltraCode",
             "description": (
-                f"AntiLimity v{ACE_VERSION} interactive 5-mode autonomy panel, "
-                "workspace scope lock, checkpoints, and decision telemetry."
+                f"AntiLimity v{ACE_VERSION} interactive 5-mode Local Permissions & UltraCode control panel, "
+                "workspace scope lock, checkpoints, Mission Anchor, and decision telemetry."
             ),
             "mimeType": ADMIN_PANEL_MIME,
             "_meta": {"ui": {"prefersBorder": False}},
@@ -2987,11 +2987,31 @@ def _clamp_admin_structured(
                 trimmed_recs.append(nr)
         out["recoveries"] = trimmed_recs
 
+    if isinstance(out.get("ultracode"), dict):
+        uc_d = dict(out["ultracode"])
+        if "mission_goal" in uc_d:
+            uc_d["mission_goal"] = _trim_str(uc_d.get("mission_goal"), 120)
+        if "pivot_reason" in uc_d:
+            uc_d["pivot_reason"] = _trim_str(uc_d.get("pivot_reason"), 120)
+        out["ultracode"] = uc_d
+
+    for uc_lk in ("workstreams", "hypotheses", "reviews"):
+        if isinstance(out.get(uc_lk), list):
+            trimmed_uc: list[dict[str, Any]] = []
+            for item in out[uc_lk][:20]:
+                if isinstance(item, dict):
+                    ni = {k: v for k, v in item.items() if k != "brief_text"}
+                    for sk in ("goal", "statement", "prediction", "blocker_reason"):
+                        if sk in ni:
+                            ni[sk] = _trim_str(ni.get(sk), 120)
+                    trimmed_uc.append(ni)
+            out[uc_lk] = trimmed_uc
+
     if _json_utf8_len(out) <= max_bytes:
         return out
 
     # Stage 2: pop oldest entries from the longest list until under budget
-    list_keys = ("decisions", "recoveries", "checkpoints")
+    list_keys = ("decisions", "recoveries", "checkpoints", "workstreams", "hypotheses", "reviews")
     while _json_utf8_len(out) > max_bytes:
         longest_key = ""
         longest_len = 0
@@ -3045,6 +3065,14 @@ def _clamp_admin_structured(
             "forbid_os_elevation": True,
             "contract_epoch": int(a.get("contract_epoch") or 1),
         }
+    if isinstance(out.get("ultracode"), dict):
+        uc = out["ultracode"]
+        minimal["ultracode"] = {
+            "enabled": bool(uc.get("enabled")),
+            "tier": str(uc.get("tier") or "T0"),
+            "config_epoch": int(uc.get("config_epoch") or 1),
+            "never_elevate_permissions": True,
+        }
     if isinstance(out.get("action_result"), dict):
         minimal["action_result"] = {
             "ok": bool(out["action_result"].get("ok", True)),
@@ -3071,6 +3099,12 @@ def _tool_admin(args: dict[str, Any], meta: dict[str, Any]) -> tuple[list[dict[s
     return content, _enrich_admin_structured(structured, meta)
 
 
+def _tool_ultracode(args: dict[str, Any], meta: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+    import ace_ultracode
+    content, structured = ace_ultracode.handle_ultracode_tool(args, _build_admin_meta(meta))
+    return content, _enrich_admin_structured(structured, meta)
+
+
 def _tool_admin_ui_action(
     args: dict[str, Any], meta: dict[str, Any]
 ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
@@ -3087,7 +3121,7 @@ def _tool_admin_ui_action(
     return content, _enrich_admin_structured(structured, meta)
 
 
-# -------------------- MCP TOOL DEFINITIONS (6 Eager = 3,294 B <= 3,316 B + 3 Lazy + 1 App-Only) --------------------
+# -------------------- MCP TOOL DEFINITIONS (6 Eager = 3,294 B <= 3,316 B + 4 Lazy + 1 App-Only) --------------------
 TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "read",
@@ -3294,8 +3328,77 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "ultracode",
+        "description": "AntiLimity UltraCode adaptive complexity (T0-T3), grounded context_pack, Mission Anchor, disjoint workstream locks, hypotheses, and blind-spot audit.",
+        "_meta": {
+            "ui": {
+                "resourceUri": ADMIN_PANEL_URI,
+                "visibility": ["model", "app"],
+            },
+            "com.google.antigravity/ui": {
+                "entrypoints": [
+                    {"type": "aux_pane", "title": "UltraCode"},
+                    {"type": "global", "title": "UltraCode"},
+                ]
+            },
+        },
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": [
+                        "status", "ui", "set_enabled", "set_policy", "classify",
+                        "context_pack", "mission", "plan_workstreams", "claim_workstream",
+                        "release_workstream", "replan", "merge_wave", "hypothesis",
+                        "review", "audit", "reset_thrash",
+                    ],
+                },
+                "enabled": {"type": "boolean"},
+                "root": {"type": "string"},
+                "prompt": {"type": "string"},
+                "query": {"type": "string"},
+                "target_symbols": {"type": "array", "items": {"type": "string"}},
+                "focus_files": {"type": "array", "items": {"type": "string"}},
+                "max_bytes": {"type": "integer"},
+                "tier": {"type": "string", "enum": ["T0", "T1", "T2", "T3"]},
+                "pinned_tier": {"type": "string", "enum": ["", "T0", "T1", "T2", "T3"]},
+                "max_tier": {"type": "string", "enum": ["T0", "T1", "T2", "T3"]},
+                "op": {"type": "string"},
+                "mission_id": {"type": "string"},
+                "goal": {"type": "string"},
+                "acceptance_criteria": {"type": "array", "items": {"type": "string"}},
+                "non_negotiables": {"type": "array", "items": {"type": "string"}},
+                "active_risks": {"type": "array", "items": {"type": "string"}},
+                "criterion_id": {"type": "string"},
+                "verified": {"type": "boolean"},
+                "verify_ref": {"type": "string"},
+                "milestone": {"type": "string"},
+                "status": {"type": "string"},
+                "workstreams": {"type": "array", "items": {"type": "object"}},
+                "workstream_id": {"type": "string"},
+                "owner_cid": {"type": "string"},
+                "branch_id": {"type": "string"},
+                "wave": {"type": "integer"},
+                "dry_run": {"type": "boolean"},
+                "discovered_files": {"type": "array", "items": {"type": "string"}},
+                "reason": {"type": "string"},
+                "hyp_id": {"type": "string"},
+                "statement": {"type": "string"},
+                "prediction": {"type": "string"},
+                "evidence": {"type": "string"},
+                "edited_files": {"type": "array", "items": {"type": "string"}},
+                "checks": {"type": "object"},
+                "blind_spots": {"type": "array", "items": {"type": "string"}},
+                "verdict": {"type": "string", "enum": ["pass", "fix_required"]},
+                "policy": {"type": "object"},
+                "limit": {"type": "integer"},
+            },
+        },
+    },
+    {
         "name": "admin_ui_action",
-        "description": "Internal UI bridge action for AntiLimity Admin Mode panel.",
+        "description": "Internal UI bridge action for AntiLimity Admin & UltraCode panel.",
         "_meta": {
             "ui": {
                 "resourceUri": ADMIN_PANEL_URI,
@@ -3305,7 +3408,15 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["get_state", "set_mode", "set_scope", "update_policy", "create_checkpoint", "rollback_checkpoint", "record_decision", "revert_decision", "reset_recovery"]},
+                "action": {
+                    "type": "string",
+                    "enum": [
+                        "get_state", "set_mode", "set_scope", "update_policy",
+                        "create_checkpoint", "rollback_checkpoint", "record_decision",
+                        "revert_decision", "reset_recovery",
+                        "set_ultracode", "set_ultracode_policy", "ultracode_mission", "ultracode_reset_thrash",
+                    ],
+                },
                 "mode": {"type": "string", "enum": ["request_review", "default", "auto", "turbo", "admin"]},
                 "root": {"type": "string"},
                 "authorized_roots": {"type": "array", "items": {"type": "string"}},
@@ -3332,6 +3443,21 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "rationale": {"type": "string"},
                 "affected_files": {"type": "array", "items": {"type": "string"}},
                 "reversible": {"type": "boolean"},
+                "enabled": {"type": "boolean"},
+                "pinned_tier": {"type": "string", "enum": ["", "T0", "T1", "T2", "T3"]},
+                "max_tier": {"type": "string", "enum": ["T0", "T1", "T2", "T3"]},
+                "auto_complexity_routing": {"type": "boolean"},
+                "anti_thrash_enabled": {"type": "boolean"},
+                "blind_spot_audit_enabled": {"type": "boolean"},
+                "max_blind_spot_audits_per_turn": {"type": "integer"},
+                "workstream_lock_enforcement": {"type": "boolean"},
+                "smart_subagent_routing": {"type": "boolean"},
+                "op": {"type": "string"},
+                "goal": {"type": "string"},
+                "mission_id": {"type": "string"},
+                "criterion_id": {"type": "string"},
+                "verified": {"type": "boolean"},
+                "milestone": {"type": "string"},
                 "limit": {"type": "integer"},
                 "_ui_nonce": {"type": "string"},
             },
@@ -3392,6 +3518,8 @@ def _handle_tool_call(
             content = _tool_branch(tool_args, meta)
         elif tool_name == "admin":
             content, structured = _tool_admin(tool_args, meta)
+        elif tool_name == "ultracode":
+            content, structured = _tool_ultracode(tool_args, meta)
         elif tool_name == "admin_ui_action":
             content, structured = _tool_admin_ui_action(tool_args, meta)
         else:

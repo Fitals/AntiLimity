@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-AntiLimity v0.1.3 — Reproducible Windows Release Packager.
+AntiLimity v0.1.4 — Reproducible Windows Release Packager.
 
 Builds:
   - dist/AntiLimity-v<VERSION>-win64.zip
@@ -78,6 +78,12 @@ ROOT_DOCTOR_BAT = (
 ROOT_ADMIN_BAT = (
     "@echo off\r\n"
     "call \"%~dp0installer\\admin.bat\" %*\r\n"
+    "exit /b %ERRORLEVEL%\r\n"
+)
+
+ROOT_ULTRACODE_BAT = (
+    "@echo off\r\n"
+    "call \"%~dp0installer\\ultracode.bat\" %*\r\n"
     "exit /b %ERRORLEVEL%\r\n"
 )
 
@@ -225,7 +231,8 @@ def build_release(
             add_bytes_to_zip(zf, ROOT_AUDIT_BAT.encode("utf-8"), f"{archive_stem}/check_quota_audit.bat")
             add_bytes_to_zip(zf, ROOT_DOCTOR_BAT.encode("utf-8"), f"{archive_stem}/doctor.bat")
             add_bytes_to_zip(zf, ROOT_ADMIN_BAT.encode("utf-8"), f"{archive_stem}/admin.bat")
-            file_count += 5
+            add_bytes_to_zip(zf, ROOT_ULTRACODE_BAT.encode("utf-8"), f"{archive_stem}/ultracode.bat")
+            file_count += 6
 
             # 2. Root docs & legal metadata (include README/CHANGELOG if present)
             for doc in ("VERSION", "LICENSE", "THIRD_PARTY_NOTICES.md", "README.md", "README.ru.md", "CHANGELOG.md"):
@@ -242,13 +249,17 @@ def build_release(
                     add_file_to_zip(zf, f, f"{archive_stem}/{rel}")
                     file_count += 1
 
-            # 4. payload/ source tree (incl. payload/ui/, payload/plugin/, payload/skills/admin/; excluding caches/binaries)
+            # 4. payload/ source tree (incl. payload/ui/, payload/plugin/, payload/skills/{admin,ultracode}/; excluding caches/binaries)
             payload_dir = repo / "payload"
             required_payload = [
                 "scripts/ace_admin.py",
+                "scripts/ace_ultracode.py",
                 "ui/admin_panel.html",
                 "plugin/plugin.json",
                 "skills/admin/SKILL.md",
+                "skills/ultracode/SKILL.md",
+                "plugin/skills/ultracode/SKILL.md",
+                "plugin/rules/ultracode_mode.md",
             ]
             missing_req = [rp for rp in required_payload if not (payload_dir / rp).is_file()]
             if missing_req:

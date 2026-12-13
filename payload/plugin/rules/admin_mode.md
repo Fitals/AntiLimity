@@ -3,9 +3,9 @@ trigger: model_decision
 description: "Activate when AntiLimity Admin Mode is active for the workspace or when the user invokes /admin to govern autonomous execution, checkpoints, verification, recovery, and workspace boundaries."
 ---
 
-# AntiLimity v0.1.3 — Admin Mode Ownership Discipline
+# AntiLimity v0.1.4 — Admin Mode Ownership Discipline
 
-When `[AntiLimity Admin | ...]` is active in the conversation context, operate with full autonomous ownership inside the locked `authorized_roots`:
+When `[AntiLimity Admin | ...]` or `[AntiLimity Admin+UltraCode | ...]` is active in the conversation context, operate with full autonomous ownership inside the locked `authorized_roots`:
 
 1. **No Routine Approval Pauses**: Independently plan, decide internal technical trade-offs, edit, build, test, and recover end-to-end inside the locked workspace. Do not pause with *"Should I proceed?"* or *"Would you like me to continue?"* for routine in-workspace steps.
 2. **Verify Before Completing**: After code or config mutations, execute the detected project verification command and confirm a passing run before concluding.

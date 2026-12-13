@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-AntiLimity v0.1.3 — Repository, Binary & Release ZIP Hygiene Auditor.
+AntiLimity v0.1.4 — Repository, Binary & Release ZIP Hygiene Auditor.
 
 Validates:
   1. Zero private/personal strings, OAuth tokens, or conversation UUIDs across text & UTF-16LE binaries.
@@ -16,7 +16,7 @@ Validates:
   8. Windows PowerShell 5.1 Parser::ParseFile zero-error syntax check across 100% of .ps1 files.
   9. Optional PE32+ import & PDB audit (--check-exe / --check-zip): exact 3 OS DLLs
      ['winsqlite3.dll', 'bcrypt.dll', 'KERNEL32.dll'] + GetSystemTimePreciseAsFileTime + zero .pdb path leaks,
-     plus deterministic vendor_py312/MANIFEST.sha256 & v0.1.3 Admin Mode asset verification inside release ZIPs.
+     plus deterministic vendor_py312/MANIFEST.sha256 & v0.1.4 Admin Mode + UltraCode asset verification inside release ZIPs.
 """
 from __future__ import annotations
 
@@ -114,16 +114,22 @@ _PLUGIN_ALLOWED_KEYS = frozenset({
 _PLUGIN_FORBIDDEN_PREFIXES = ("antigravity", "gemini", "claude", "cursor")
 _PLUGIN_LOGO_EXTS = (".svg", ".png", ".jpg", ".jpeg", ".webp")
 _VALID_AUTONOMY_MODES = frozenset({"request_review", "default", "auto", "turbo", "admin"})
+_VALID_ULTRACODE_TIERS = frozenset({"T0", "T1", "T2", "T3"})
 _REQUIRED_ZIP_ENTRIES = (
     "install.bat",
     "uninstall.bat",
     "check_quota_audit.bat",
     "doctor.bat",
     "admin.bat",
+    "ultracode.bat",
     "payload/scripts/ace_admin.py",
+    "payload/scripts/ace_ultracode.py",
     "payload/ui/admin_panel.html",
     "payload/plugin/plugin.json",
     "payload/skills/admin/SKILL.md",
+    "payload/skills/ultracode/SKILL.md",
+    "payload/plugin/skills/ultracode/SKILL.md",
+    "payload/plugin/rules/ultracode_mode.md",
 )
 
 _EXPECTED_EXE_DLLS = ["winsqlite3.dll", "bcrypt.dll", "KERNEL32.dll"]
@@ -430,15 +436,38 @@ def audit_version_consistency(repo: Path, skip_release_docs: bool = False) -> li
                     errs.append(f"CONFIG_AUTONOMY_MODE_INVALID[payload/config/quota_guard_config.json]: {auto.get('mode')!r}")
                 if auto.get("forbid_os_elevation") is not True:
                     errs.append("CONFIG_AUTONOMY_ELEVATION_INVARIANT[payload/config/quota_guard_config.json]: forbid_os_elevation must be true")
+            uc = qg_cfg.get("ultracode")
+            if not isinstance(uc, dict):
+                errs.append("CONFIG_ULTRACODE_MISSING[payload/config/quota_guard_config.json]: missing 'ultracode' object")
+            else:
+                if not isinstance(uc.get("enabled"), bool):
+                    errs.append(f"CONFIG_ULTRACODE_ENABLED_INVALID[payload/config/quota_guard_config.json]: {uc.get('enabled')!r}")
+                if uc.get("never_elevate_permissions") is not True:
+                    errs.append("CONFIG_ULTRACODE_SEC12A_INVARIANT[payload/config/quota_guard_config.json]: never_elevate_permissions must be true")
+                if uc.get("max_tier") not in _VALID_ULTRACODE_TIERS:
+                    errs.append(f"CONFIG_ULTRACODE_MAX_TIER_INVALID[payload/config/quota_guard_config.json]: {uc.get('max_tier')!r}")
+                if uc.get("pinned_tier", "") not in ("", "T0", "T1", "T2", "T3"):
+                    errs.append(f"CONFIG_ULTRACODE_PINNED_TIER_INVALID[payload/config/quota_guard_config.json]: {uc.get('pinned_tier')!r}")
         except Exception as exc:
             errs.append(f"VERSION_PARSE_FAIL[payload/config/quota_guard_config.json]: {exc}")
 
-    # 2. ace_common.py ACE_VERSION & ace_admin.py
+    # 2. ace_common.py ACE_VERSION, ace_admin.py & ace_ultracode.py
     ace_common_p = repo / "payload" / "scripts" / "ace_common.py"
     if ace_common_p.is_file():
         txt = ace_common_p.read_text(encoding="utf-8", errors="replace")
         if not re.search(rf'ACE_VERSION\s*(?::\s*str\s*)?=\s*["\']{re.escape(ver)}["\']', txt):
             errs.append(f"VERSION_MISMATCH[payload/scripts/ace_common.py]: ACE_VERSION != {ver!r}")
+
+    ace_uc_p = repo / "payload" / "scripts" / "ace_ultracode.py"
+    if not ace_uc_p.is_file():
+        errs.append("VERSION_FILE_MISSING: payload/scripts/ace_ultracode.py")
+    else:
+        txt = ace_uc_p.read_text(encoding="utf-8", errors="replace")
+        for sp in stale_prevs:
+            if re.search(rf'["\']version["\']\s*:\s*["\']{re.escape(sp)}["\']', txt):
+                errs.append(f"VERSION_STALE[payload/scripts/ace_ultracode.py]: hardcoded {sp!r}")
+        if ver not in txt and "ACE_VERSION" not in txt:
+            errs.append(f"VERSION_MISMATCH[payload/scripts/ace_ultracode.py]: missing {ver!r} or ACE_VERSION")
 
     # 3. ace_mcp.py, ace_graph.py, quota_guard_fast.cpp
     mcp_p = repo / "payload" / "scripts" / "ace_mcp.py"
@@ -475,6 +504,7 @@ def audit_version_consistency(repo: Path, skip_release_docs: bool = False) -> li
         "installer/check_quota_audit.bat",
         "installer/doctor.bat",
         "installer/admin.bat",
+        "installer/ultracode.bat",
         "payload/scripts/ace_admin.py",
         "payload/ui/admin_panel.html",
         "payload/profiles/AGENTS_clean.md",
@@ -493,7 +523,7 @@ def audit_version_consistency(repo: Path, skip_release_docs: bool = False) -> li
             if sp in txt:
                 errs.append(f"VERSION_STALE[{rel}]: still contains {sp!r}")
 
-    # 4b. Official Antigravity plugin manifest, /admin skill & plugin docs
+    # 4b. Official Antigravity plugin manifest, /admin & /ultracode skills & plugin docs
     plugin_json_p = repo / "payload" / "plugin" / "plugin.json"
     if not plugin_json_p.is_file():
         errs.append("PLUGIN_MANIFEST_MISSING: payload/plugin/plugin.json")
@@ -519,9 +549,23 @@ def audit_version_consistency(repo: Path, skip_release_docs: bool = False) -> li
                 if sp in stxt:
                     errs.append(f"VERSION_STALE[{skill_rel}]: still contains {sp!r}")
 
-    for aux_rel in ("payload/plugin/README.md", "payload/plugin/rules/admin_mode.md"):
+    for skill_rel in ("payload/skills/ultracode/SKILL.md", "payload/plugin/skills/ultracode/SKILL.md"):
+        sfp = repo / skill_rel
+        if not sfp.is_file():
+            errs.append(f"ULTRACODE_SKILL_MISSING: {skill_rel}")
+        else:
+            stxt = sfp.read_text(encoding="utf-8", errors="replace")
+            if not re.search(r"(?m)^name:\s*ultracode\s*$", stxt):
+                errs.append(f"ULTRACODE_SKILL_FRONTMATTER[{skill_rel}]: missing 'name: ultracode'")
+            for sp in stale_prevs:
+                if sp in stxt:
+                    errs.append(f"VERSION_STALE[{skill_rel}]: still contains {sp!r}")
+
+    for aux_rel in ("payload/plugin/README.md", "payload/plugin/rules/admin_mode.md", "payload/plugin/rules/ultracode_mode.md"):
         afp = repo / aux_rel
-        if afp.is_file():
+        if not afp.is_file():
+            errs.append(f"PLUGIN_ASSET_MISSING: {aux_rel}")
+        else:
             atxt = afp.read_text(encoding="utf-8", errors="replace")
             for sp in stale_prevs:
                 if sp in atxt:

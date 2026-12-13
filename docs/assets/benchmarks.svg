@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 656" width="960" height="656" role="img" aria-label="AntiLimity v0.1.3 Full Progression: Default Antigravity, v0.1.0, v0.1.1, v0.1.2, and v0.1.3 Admin Mode">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 676" width="960" height="676" role="img" aria-label="AntiLimity v0.1.4 Full Progression: Default Antigravity, v0.1.0, v0.1.1, v0.1.2, v0.1.3 Admin Mode, and v0.1.4 UltraCode">
   <defs>
     <linearGradient id="agGrad" x1="0%" y1="0%" x2="100%" y2="0%">
       <stop offset="0%" stop-color="#2979FF"/>
@@ -10,9 +10,10 @@
       <stop offset="0%" stop-color="#2979FF"/>
       <stop offset="100%" stop-color="#34A853"/>
     </linearGradient>
-    <linearGradient id="adminGrad" x1="0%" y1="0%" x2="100%" y2="0%">
-      <stop offset="0%" stop-color="#34A853"/>
-      <stop offset="100%" stop-color="#2979FF"/>
+    <linearGradient id="ucPurple" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#7C3AED"/>
+      <stop offset="55%" stop-color="#8B5CF6"/>
+      <stop offset="100%" stop-color="#A78BFA"/>
     </linearGradient>
     <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
       <stop offset="0%" stop-color="#0D1117"/>
@@ -20,54 +21,58 @@
     </linearGradient>
     <linearGradient id="topLine" x1="0%" y1="0%" x2="100%" y2="0%">
       <stop offset="0%" stop-color="#2979FF" stop-opacity="0.9"/>
-      <stop offset="33%" stop-color="#34A853" stop-opacity="0.9"/>
-      <stop offset="66%" stop-color="#FBBC05" stop-opacity="0.9"/>
-      <stop offset="100%" stop-color="#EA4335" stop-opacity="0.9"/>
+      <stop offset="28%" stop-color="#34A853" stop-opacity="0.9"/>
+      <stop offset="56%" stop-color="#FBBC05" stop-opacity="0.9"/>
+      <stop offset="78%" stop-color="#EA4335" stop-opacity="0.9"/>
+      <stop offset="100%" stop-color="#8B5CF6" stop-opacity="0.95"/>
     </linearGradient>
   </defs>
 
   <style>
     .font { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
     .mono { font-family: "Cascadia Code", "JetBrains Mono", Consolas, "SFMono-Regular", Menlo, monospace; }
-    .title { font-size: 15.5px; font-weight: 700; fill: #F0F6FC; }
-    .sub { font-size: 10.5px; fill: #8B949E; }
-    .panel-h { font-size: 13px; font-weight: 700; fill: #F0F6FC; }
-    .panel-s { font-size: 10px; fill: #8B949E; }
-    .panel-f { font-size: 9.2px; fill: #8B949E; }
-    .sec-h { font-size: 9.8px; font-weight: 700; fill: #58A6FF; letter-spacing: 0.25px; }
-    .cat { font-size: 10.8px; font-weight: 600; fill: #E6EDF3; }
-    .lbl { font-size: 10px; fill: #8B949E; }
-    .lbl-hi { font-size: 10px; font-weight: 600; fill: #F0F6FC; }
-    .val { font-size: 9.8px; fill: #8B949E; }
-    .val-v0 { font-size: 9.8px; font-weight: 600; fill: #A5B4FC; }
-    .val-b { font-size: 9.8px; font-weight: 700; fill: #58A6FF; }
-    .val-g { font-size: 9.8px; font-weight: 700; fill: #3FB950; }
-    .row-lbl { font-size: 10px; font-weight: 600; fill: #E6EDF3; }
-    .row-cmp { font-size: 9.3px; fill: #8B949E; }
-    .row-win { font-size: 9.5px; font-weight: 700; fill: #3FB950; }
-    .pill-lbl { font-size: 9.3px; fill: #8B949E; letter-spacing: 0.35px; }
-    .pill-val { font-size: 12.8px; font-weight: 700; fill: #F0F6FC; }
-    .pill-acc { font-size: 9.8px; font-weight: 600; fill: #3FB950; }
+    .title { font-size: 15px; font-weight: 700; fill: #F0F6FC; }
+    .sub { font-size: 10.2px; fill: #8B949E; }
+    .panel-h { font-size: 12.8px; font-weight: 700; fill: #F0F6FC; }
+    .panel-s { font-size: 9.8px; fill: #8B949E; }
+    .panel-f { font-size: 9px; fill: #8B949E; }
+    .sec-h { font-size: 9.5px; font-weight: 700; fill: #58A6FF; letter-spacing: 0.2px; }
+    .sec-p { font-size: 9.5px; font-weight: 700; fill: #A78BFA; letter-spacing: 0.2px; }
+    .cat { font-size: 10.5px; font-weight: 600; fill: #E6EDF3; }
+    .lbl { font-size: 9.8px; fill: #8B949E; }
+    .lbl-hi { font-size: 9.8px; font-weight: 600; fill: #F0F6FC; }
+    .val { font-size: 9.5px; fill: #8B949E; }
+    .val-v0 { font-size: 9.5px; font-weight: 600; fill: #A5B4FC; }
+    .val-b { font-size: 9.5px; font-weight: 700; fill: #58A6FF; }
+    .val-g { font-size: 9.5px; font-weight: 700; fill: #3FB950; }
+    .val-p { font-size: 9.5px; font-weight: 700; fill: #A78BFA; }
+    .row-lbl { font-size: 9.8px; font-weight: 600; fill: #E6EDF3; }
+    .row-cmp { font-size: 9.1px; fill: #8B949E; }
+    .row-win { font-size: 9.3px; font-weight: 700; fill: #C4B5FD; }
+    .pill-lbl { font-size: 9.1px; fill: #8B949E; letter-spacing: 0.3px; }
+    .pill-val { font-size: 12.5px; font-weight: 700; fill: #F0F6FC; }
+    .pill-acc { font-size: 9.4px; font-weight: 600; fill: #3FB950; }
+    .pill-purp { font-size: 9.4px; font-weight: 600; fill: #C4B5FD; }
   </style>
 
   <!-- Card Shell -->
-  <rect x="0.5" y="0.5" width="959" height="655" rx="14" fill="url(#bgGrad)" stroke="#21262D"/>
+  <rect x="0.5" y="0.5" width="959" height="675" rx="14" fill="url(#bgGrad)" stroke="#21262D"/>
   <rect x="1" y="1" width="958" height="3" rx="1.5" fill="url(#topLine)"/>
 
   <!-- Header -->
-  <text x="24" y="32" class="font title">AntiLimity v0.1.3 — Full Progression: Default -&gt; v0.1.0 -&gt; v0.1.1 -&gt; v0.1.2 -&gt; v0.1.3</text>
-  <text x="24" y="50" class="font sub">614-file graphics repo + 5k polyglot monorepo + 18-test ledger_engine A/B · 100% full model · zero fabrication</text>
-  <line x1="24" y1="64" x2="936" y2="64" stroke="#21262D"/>
+  <text x="24" y="31" class="font title">AntiLimity v0.1.4 — Full Progression: Default -&gt; v0.1.0 -&gt; v0.1.1 -&gt; v0.1.2 -&gt; v0.1.3 -&gt; v0.1.4</text>
+  <text x="24" y="49" class="font sub">632-file Vulkan/Mixin repo + 5k monorepo + 18-test Admin A/B + 6-arm UltraCode A/B · 100% full model · zero fabrication</text>
+  <line x1="24" y1="63" x2="936" y2="63" stroke="#21262D"/>
 
-  <!-- LEFT PANEL: Full-Model Quota Savings (Default -> v0.1.0 -> v0.1.1 -> v0.1.2) -->
-  <rect x="24" y="76" width="448" height="492" rx="10" fill="#131922" stroke="#21262D"/>
-  <text x="40" y="99" class="font panel-h">Quota Savings: Default -&gt; v0.1.2</text>
-  <text x="456" y="99" text-anchor="end" class="mono panel-s">Full Unmodified Model</text>
+  <!-- LEFT PANEL: Full-Model Quota & Admin Progression (Default -> v0.1.0 -> v0.1.1 -> v0.1.2 -> v0.1.3) -->
+  <rect x="24" y="75" width="448" height="512" rx="10" fill="#131922" stroke="#21262D"/>
+  <text x="40" y="98" class="font panel-h">Quota &amp; Admin: Default -&gt; v0.1.3</text>
+  <text x="456" y="98" text-anchor="end" class="mono panel-s">Full Unmodified Model</text>
 
   <!-- Section A: Live Native Combined A+B (Default -> v0.1.0) -->
-  <text x="40" y="120" class="mono sec-h">A. LIVE NATIVE SUITE (TASK A + B): DEFAULT -&gt; v0.1.0</text>
+  <text x="40" y="119" class="mono sec-h">A. LIVE NATIVE SUITE (TASK A + B): DEFAULT -&gt; v0.1.0</text>
 
-  <g transform="translate(40, 132)">
+  <g transform="translate(40, 130)">
     <text x="0" y="10" class="font cat">Weighted Quota (W1)</text>
     <text x="416" y="10" text-anchor="end" class="mono val-g">-66.5% (2.99x cheaper)</text>
     <text x="0" y="27" class="font lbl">Default Antigravity</text>
@@ -78,7 +83,7 @@
     <text x="195" y="42" class="mono val-v0">876,618</text>
   </g>
 
-  <g transform="translate(40, 184)">
+  <g transform="translate(40, 182)">
     <text x="0" y="10" class="font cat">Weighted Quota (W2) / KV-Cache (cr)</text>
     <text x="416" y="10" text-anchor="end" class="mono val-g">-74.0% W2 · -82.1% CR</text>
     <text x="0" y="27" class="font lbl">Default W2 / CR</text>
@@ -89,13 +94,13 @@
     <text x="180" y="42" class="mono val-g">1.15M / 1.21M</text>
   </g>
 
-  <text x="40" y="244" class="mono panel-f">Native A+B: 15-&gt;0 cliffs · 883-&gt;682s (-22.8%) · 84.3/90</text>
-  <line x1="40" y1="256" x2="456" y2="256" stroke="#21262D"/>
+  <text x="40" y="242" class="mono panel-f">Native A+B: 15-&gt;0 cliffs · 883-&gt;682s (-22.8%) · 84.3/90</text>
+  <line x1="40" y1="254" x2="456" y2="254" stroke="#21262D"/>
 
   <!-- Section B: 4-Way Same-Day Controlled Task B A/B (Default -> v0.1.0 -> v0.1.1 -> v0.1.2) -->
-  <text x="40" y="274" class="mono sec-h">B. SAME-DAY TASK B: DEFAULT -&gt; v0.1.0 -&gt; v0.1.1 -&gt; v0.1.2</text>
+  <text x="40" y="272" class="mono sec-h">B. SAME-DAY TASK B: DEFAULT -&gt; v0.1.0 -&gt; v0.1.1 -&gt; v0.1.2</text>
 
-  <g transform="translate(40, 286)">
+  <g transform="translate(40, 284)">
     <text x="0" y="10" class="font cat">Task B Quota (W1)</text>
     <text x="416" y="10" text-anchor="end" class="mono val-g">-25.5% vs 0.1.0 · -26.7% vs 0.1.1</text>
     <text x="0" y="26" class="font lbl">Default Antigravity</text>
@@ -112,7 +117,7 @@
     <text x="207" y="70" class="mono val-g">842,059 (-60.3% Def)</text>
   </g>
 
-  <g transform="translate(40, 374)">
+  <g transform="translate(40, 370)">
     <text x="0" y="10" class="font cat">Task B Quota (W2)</text>
     <text x="416" y="10" text-anchor="end" class="mono val-g">-26.4% vs 0.1.0 · -31.7% vs 0.1.1</text>
     <text x="0" y="26" class="font lbl">Default Antigravity</text>
@@ -129,108 +134,115 @@
     <text x="192" y="70" class="mono val-g">1,181,129 (-68.1% Def)</text>
   </g>
 
-  <text x="40" y="468" class="mono panel-f">Peak PT: 366k-&gt;250k-&gt;230k-&gt;201k · Wall: 607-&gt;595-&gt;517s</text>
-  <text x="40" y="485" class="mono panel-f">Cliffs: 15-&gt;4-&gt;5-&gt;1 · Raw cuts: 41-&gt;2 (-95.1%) · 0 hall</text>
-  <line x1="40" y1="498" x2="456" y2="498" stroke="#21262D"/>
+  <text x="40" y="463" class="mono panel-f">Peak PT: 366k-&gt;250k-&gt;230k-&gt;201k · Wall: 607-&gt;595-&gt;517s</text>
+  <text x="40" y="480" class="mono panel-f">Cliffs: 15-&gt;4-&gt;5-&gt;1 · Raw cuts: 41-&gt;2 (-95.1%) · 0 hall</text>
+  <line x1="40" y1="494" x2="456" y2="494" stroke="#21262D"/>
 
-  <!-- Section C: Core Engine Evolution (v0.1.0 -> v0.1.3) -->
-  <text x="40" y="516" class="mono sec-h">C. CORE ENGINE SPEEDUPS: v0.1.0 -&gt; v0.1.2 -&gt; v0.1.3</text>
-  <text x="40" y="535" class="mono panel-f">5k fp 0.03ms (1,073x) · 614f manifest 0.17ms · grep 15.0ms</text>
-  <text x="40" y="553" class="mono panel-f">2MB PreInv 14.8ms · 32w WAL p95 168ms · 6-ext 0-spawn</text>
+  <!-- Section C: v0.1.3 Admin Mode & Core Engine Milestones -->
+  <text x="40" y="513" class="mono sec-h">C. v0.1.3 ADMIN MODE VS TURBO &amp; MONOREPO SLA</text>
+  <text x="40" y="533" class="mono panel-f">Admin A/B (18 tests): -2.9% W1 · -0.7% W2 · -5.7% wall</text>
+  <text x="40" y="551" class="mono panel-f">SEC-11 blocks: 10/10 vs 1/10 Turbo · round-trip rollback</text>
+  <text x="40" y="569" class="mono panel-f">5k fp 0.03ms (1,073x) · 632f manifest 0.21ms · WAL v12</text>
 
-  <!-- RIGHT PANEL: v0.1.3 Admin Mode vs Turbo Proof -->
-  <rect x="488" y="76" width="448" height="492" rx="10" fill="#131922" stroke="#1F6FEB" stroke-opacity="0.5"/>
-  <text x="504" y="99" class="font panel-h">v0.1.3 Admin Mode vs Turbo</text>
-  <text x="920" y="99" text-anchor="end" class="mono val-b">Layers 1-3 Proof</text>
+  <!-- RIGHT PANEL: v0.1.4 UltraCode Empirical Proof (Purple Signature Accent) -->
+  <rect x="488" y="75" width="448" height="512" rx="10" fill="#131922" stroke="#8B5CF6" stroke-opacity="0.65"/>
+  <text x="504" y="98" class="font panel-h">v0.1.4 UltraCode Proof</text>
+  <text x="920" y="98" text-anchor="end" class="mono val-p">Layers 1-3 Verified</text>
 
-  <!-- Subsection 1: Layer 2 Deterministic Behavioral Matrix -->
-  <text x="504" y="120" class="mono sec-h">1. LAYER 2: AUTONOMY &amp; SEC-11 BOUNDARY (6 SCENARIOS)</text>
+  <!-- Subsection 1: Layer 3 Double-Blind Architectural Quality (Scenarios B + C) -->
+  <text x="504" y="119" class="mono sec-p">1. LAYER 3: DOUBLE-BLIND CORE QUALITY (80-PT SCALE)</text>
 
-  <g transform="translate(504, 140)">
-    <text x="0" y="0" class="font row-lbl">SEC-11 Boundary</text>
-    <text x="134" y="0" class="mono row-cmp">Turbo 1/10 (10%)</text>
-    <text x="416" y="0" text-anchor="end" class="mono row-win">Admin 10/10 (100%)</text>
+  <g transform="translate(504, 130)">
+    <text x="0" y="10" class="font cat">Scenario B: T2 tx_cache_engine (40-pt)</text>
+    <text x="416" y="10" text-anchor="end" class="mono val-p">+10 pts (+40.0%)</text>
+    <text x="0" y="27" class="font lbl">UltraCode OFF (X)</text>
+    <rect x="116" y="17" width="125" height="10" rx="3" fill="#262C36"/>
+    <text x="249" y="26" class="mono val">25 / 40 (62.5%)</text>
+    <text x="0" y="43" class="font lbl-hi">UltraCode ON (Y)</text>
+    <rect x="116" y="33" width="175" height="10" rx="3" fill="url(#ucPurple)"/>
+    <text x="299" y="42" class="mono val-p">35 / 40 (87.5%)</text>
+
+    <text x="0" y="65" class="font cat">Scenario C: T3 Admin dag_scheduler (40-pt)</text>
+    <text x="416" y="65" text-anchor="end" class="mono val-p">+4 pts (+14.3%)</text>
+    <text x="0" y="82" class="font lbl">Admin + OFF (X)</text>
+    <rect x="116" y="72" width="140" height="10" rx="3" fill="#262C36"/>
+    <text x="264" y="81" class="mono val">28 / 40 (70.0%)</text>
+    <text x="0" y="98" class="font lbl-hi">Admin + ON (Y)</text>
+    <rect x="116" y="88" width="160" height="10" rx="3" fill="url(#ucPurple)"/>
+    <text x="284" y="97" class="mono val-p">32 / 40 (80.0%)</text>
+  </g>
+
+  <text x="504" y="250" class="mono val-p">Combined B+C: 53/80 -&gt; 67/80 (+26.4%) · 41/41 holdouts</text>
+  <text x="504" y="267" class="mono panel-f">C1-4 scored (C5 UNSCORED) · B1 +20.3% rd / +26.5% snap</text>
+  <line x1="504" y1="280" x2="920" y2="280" stroke="#21262D"/>
+
+  <!-- Subsection 2: Layer 1 Real 632-File context_pack & Zero Turn-0 Bloat -->
+  <text x="504" y="298" class="mono sec-p">2. LAYER 1: 632-FILE CONTEXT_PACK &amp; ZERO BLOAT</text>
+
+  <g transform="translate(504, 309)">
+    <text x="0" y="10" class="font cat">Context Compression (9 Referenced Files)</text>
+    <text x="416" y="10" text-anchor="end" class="mono val-g">28.65x (-96.51%)</text>
+    <text x="0" y="27" class="font lbl">Raw Source (9f)</text>
+    <rect x="116" y="17" width="210" height="10" rx="3" fill="#262C36"/>
+    <text x="334" y="26" class="mono val">191,107 B</text>
+    <text x="0" y="43" class="font lbl-hi">context_pack</text>
+    <rect x="116" y="33" width="10" height="10" rx="3" fill="url(#ucPurple)"/>
+    <text x="134" y="42" class="mono val-p">6,671 B (54.04 ms p50 · 0 spills)</text>
+  </g>
+
+  <text x="504" y="374" class="mono panel-f">vs FTS top-10 (54 KB): 8.10x (-87.7%) · 632f man 0.21ms</text>
+  <text x="504" y="391" class="mono panel-f">Eager MCP: 3,294 B (+0 B) · T0: 0 B steer, -5.6% W1</text>
+  <line x1="504" y1="404" x2="920" y2="404" stroke="#21262D"/>
+
+  <!-- Subsection 3: Layer 2 Matrix & Stage 3 SEC-12 Hardening -->
+  <text x="504" y="422" class="mono sec-p">3. LAYER 2 MATRIX (8/8) &amp; SEC-12 HARDENING</text>
+
+  <g transform="translate(504, 444)">
+    <text x="0" y="0" class="font row-lbl">5x2 Orthogonality</text>
+    <text x="138" y="0" class="mono row-cmp">0 auto_approve leak</text>
+    <text x="416" y="0" text-anchor="end" class="mono row-win">100/100 SEC-12</text>
     <line x1="0" y1="10" x2="416" y2="10" stroke="#1E2530"/>
 
-    <text x="0" y="29" class="font row-lbl">Stop Anti-Pause</text>
-    <text x="134" y="29" class="mono row-cmp">Turbo {} no-op</text>
-    <text x="416" y="29" text-anchor="end" class="mono row-win">EN/RU cap=2 · root</text>
+    <text x="0" y="29" class="font row-lbl">C++20 Stress Deny</text>
+    <text x="138" y="29" class="mono row-cmp">0 UAF · 3 OS DLLs</text>
+    <text x="416" y="29" text-anchor="end" class="mono row-win">280/280 deny</text>
     <line x1="0" y1="39" x2="416" y2="39" stroke="#1E2530"/>
 
-    <text x="0" y="58" class="font row-lbl">Verify Gate</text>
-    <text x="134" y="58" class="mono row-cmp">Turbo silent exit</text>
-    <text x="416" y="58" text-anchor="end" class="mono row-win">needs_verify -&gt; cont</text>
+    <text x="0" y="58" class="font row-lbl">Rollback &amp; PCSC</text>
+    <text x="138" y="58" class="mono row-cmp">C0/C1 SHA · v2.3</text>
+    <text x="416" y="58" text-anchor="end" class="mono row-win">9/9 · 25.9 ms</text>
     <line x1="0" y1="68" x2="416" y2="68" stroke="#1E2530"/>
 
-    <text x="0" y="87" class="font row-lbl">2-Err &amp; Git Gate</text>
-    <text x="134" y="87" class="mono row-cmp">reset --hard allow</text>
-    <text x="416" y="87" text-anchor="end" class="mono row-win">RECOVER + auto-chk</text>
+    <text x="0" y="87" class="font row-lbl">Purple UI &amp; Pivot</text>
+    <text x="138" y="87" class="mono row-cmp">5/5 modes · 0 XSS</text>
+    <text x="416" y="87" text-anchor="end" class="mono row-win">A-&gt;B-&gt;A 379 B</text>
     <line x1="0" y1="97" x2="416" y2="97" stroke="#1E2530"/>
 
-    <text x="0" y="116" class="font row-lbl">PCSC + %TEMP%</text>
-    <text x="134" y="116" class="mono row-cmp">898B · 0 rehydrate</text>
-    <text x="416" y="116" text-anchor="end" class="mono row-win">1,095B · 27.5ms ok</text>
-    <line x1="0" y1="126" x2="416" y2="126" stroke="#1E2530"/>
-
-    <text x="0" y="145" class="font row-lbl">Security Parity</text>
-    <text x="134" y="145" class="mono row-cmp">v0.1.2: 190 checks</text>
-    <text x="416" y="145" text-anchor="end" class="mono row-win">287 total (97/97 11)</text>
+    <text x="0" y="116" class="font row-lbl">WAL v12 TOCTOU</text>
+    <text x="138" y="116" class="mono row-cmp">v8..v11-&gt;v12 ok</text>
+    <text x="416" y="116" text-anchor="end" class="mono row-win">30/30 · 0 drops</text>
   </g>
-
-  <line x1="504" y1="302" x2="920" y2="302" stroke="#21262D"/>
-
-  <!-- Subsection 2: Layer 3 Live Paired Full-Model A/B (ledger_engine) -->
-  <text x="504" y="320" class="mono sec-h">2. LAYER 3: LIVE FULL-MODEL A/B (LEDGER_ENGINE, 18 TESTS)</text>
-
-  <g transform="translate(504, 332)">
-    <text x="0" y="10" class="font cat">Wall Clock &amp; Output Tokens</text>
-    <text x="416" y="10" text-anchor="end" class="mono val-g">-5.7% wall · -7.6% out</text>
-    <text x="0" y="27" class="font lbl">Turbo Control</text>
-    <rect x="108" y="17" width="176" height="10" rx="3" fill="#262C36"/>
-    <text x="292" y="26" class="mono val">245s · 37.8k out</text>
-    <text x="0" y="43" class="font lbl-hi">Admin Mode</text>
-    <rect x="108" y="33" width="166" height="10" rx="3" fill="url(#adminGrad)"/>
-    <text x="282" y="42" class="mono val-g">231s · 34.9k out</text>
-
-    <text x="0" y="65" class="font cat">Weighted Quota (W1 / W2)</text>
-    <text x="416" y="65" text-anchor="end" class="mono val-g">-2.9% W1 · -0.7% W2</text>
-    <text x="0" y="82" class="font lbl">Turbo Control</text>
-    <rect x="108" y="72" width="176" height="10" rx="3" fill="#262C36"/>
-    <text x="292" y="81" class="mono val">312.1k / 368.6k</text>
-    <text x="0" y="98" class="font lbl-hi">Admin Mode</text>
-    <rect x="108" y="88" width="171" height="10" rx="3" fill="url(#adminGrad)"/>
-    <text x="287" y="97" class="mono val-g">303.0k / 366.2k</text>
-  </g>
-
-  <text x="504" y="454" class="mono panel-f">18/18 PASS both · Admin: 1 chk_* + 2 WAL v11 decisions</text>
-  <text x="504" y="471" class="mono panel-f">Live rollback: 607ms -&gt; 15 fail -&gt; 506ms -&gt; 18/18 PASS</text>
-  <line x1="504" y1="486" x2="920" y2="486" stroke="#21262D"/>
-
-  <!-- Subsection 3: Layer 1 Zero-Regression (v0.1.2 -> v0.1.3) -->
-  <text x="504" y="506" class="mono sec-h">3. LAYER 1: ZERO-REGRESSION (v0.1.2 -&gt; v0.1.3)</text>
-  <text x="504" y="527" class="mono panel-f">Eager schema: 3,294 B (0 B delta) · MCP App UI: 45,733 B</text>
-  <text x="504" y="546" class="mono panel-f">Non-admin Stop: 9.0ms (0 DB writes) · Tier A chk: 46.3ms</text>
 
   <!-- BOTTOM 4 KPI STRIP -->
-  <g transform="translate(24, 582)">
+  <g transform="translate(24, 602)">
     <rect x="0" y="0" width="216" height="56" rx="8" fill="#161B22" stroke="#262C36"/>
     <text x="14" y="19" class="font pill-lbl">VS DEFAULT (LIVE A+B)</text>
     <text x="14" y="42" class="mono pill-val">-74.0% W2</text>
     <text x="202" y="42" text-anchor="end" class="mono pill-acc">-66.5% W1</text>
 
-    <rect x="232" y="0" width="216" height="56" rx="8" fill="#161B22" stroke="#262C36"/>
-    <text x="246" y="19" class="font pill-lbl">v0.1.1 -&gt; v0.1.2 (TASK B)</text>
-    <text x="246" y="42" class="mono pill-val">-31.7% W2</text>
-    <text x="434" y="42" text-anchor="end" class="mono pill-acc">-26.7% W1</text>
+    <rect x="232" y="0" width="216" height="56" rx="8" fill="#161B22" stroke="#8B5CF6" stroke-opacity="0.7"/>
+    <text x="246" y="19" class="font pill-lbl">v0.1.4 BLIND QUALITY</text>
+    <text x="246" y="42" class="mono pill-val">+26.4%</text>
+    <text x="434" y="42" text-anchor="end" class="mono pill-purp">67/80 vs 53/80</text>
 
-    <rect x="464" y="0" width="216" height="56" rx="8" fill="#161B22" stroke="#262C36"/>
-    <text x="478" y="19" class="font pill-lbl">v0.1.3 ADMIN LIVE A/B</text>
-    <text x="478" y="42" class="mono pill-val">-5.7% wall</text>
-    <text x="666" y="42" text-anchor="end" class="mono pill-acc">-2.9% W1</text>
+    <rect x="464" y="0" width="216" height="56" rx="8" fill="#161B22" stroke="#8B5CF6" stroke-opacity="0.7"/>
+    <text x="478" y="19" class="font pill-lbl">632F CONTEXT_PACK</text>
+    <text x="478" y="42" class="mono pill-val">28.65x</text>
+    <text x="666" y="42" text-anchor="end" class="mono pill-purp">6.7 KB · 54 ms</text>
 
     <rect x="696" y="0" width="216" height="56" rx="8" fill="#161B22" stroke="#262C36"/>
-    <text x="710" y="19" class="font pill-lbl">SECURITY + WIRE SCHEMA</text>
+    <text x="710" y="19" class="font pill-lbl">ZERO BLOAT &amp; SEC-12</text>
     <text x="710" y="42" class="mono pill-val">3,294 B</text>
-    <text x="898" y="42" text-anchor="end" class="mono pill-acc">287 chk · 0 byp</text>
+    <text x="898" y="42" text-anchor="end" class="mono pill-acc">280/280 · 0B T0</text>
   </g>
 </svg>

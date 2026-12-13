@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ACE-VM (AntiLimity v0.1.3) — Neuro-Symbolic Code-World Execution Engine.
+"""ACE-VM (AntiLimity v0.1.4) — Neuro-Symbolic Code-World Execution Engine.
 
 Architecture:
   1. Bounded 4-worker warm persistent CPython pool (`sys.executable -I -B -X utf8 ace_vm.py --worker`)
@@ -3867,7 +3867,7 @@ def _extract_error_sites(output_text: str) -> list[tuple[str, int, str]]:
 
 
 # ============================================================================
-# AntiLimity v0.1.3 HARDENED PATH-JAIL, ATOMIC PATCH+VERIFY & SAFE READ-ONLY GUEST `G`
+# AntiLimity v0.1.4 HARDENED PATH-JAIL, ATOMIC PATCH+VERIFY & SAFE READ-ONLY GUEST `G`
 # ============================================================================
 
 _FILE_ATTRIBUTE_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
@@ -4854,7 +4854,7 @@ def _is_build_manifest_path(rel_or_path: str) -> bool:
 
 
 class AtomicPatchAndVerify:
-    """Zero-echo declarative multi-file transactional editor + fused compiler/test verifier (AntiLimity v0.1.3)."""
+    """Zero-echo declarative multi-file transactional editor + fused compiler/test verifier (AntiLimity v0.1.4)."""
 
     _DIAG_RE = re.compile(
         r"(?i)(?:SyntaxError|IndentationError|TabError|AssertionError|FAILED|FAIL:|ERROR:|"
@@ -5597,7 +5597,7 @@ _REGEX_COUNT_WORKER_CODE = (
 
 
 class SafeReadOnlyGuestG:
-    """Hardened, read-only, CoW-overlay, jail-enforced AntiLimity v0.1.3 `G` helpers backed by AST-exact ace_contracts."""
+    """Hardened, read-only, CoW-overlay, jail-enforced AntiLimity v0.1.4 `G` helpers backed by AST-exact ace_contracts."""
 
     _ALWAYS_SKIP_DIRS = frozenset({
         ".git", ".hg", ".svn", ".gradle", "node_modules", "__pycache__",

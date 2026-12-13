@@ -1,7 +1,7 @@
 {
   "product": "AntiLimity",
-  "release": "0.1.3",
-  "version": "0.1.3",
+  "release": "0.1.4",
+  "version": "0.1.4",
   "autonomy": {
     "mode": "default",
     "authorized_roots": [],
@@ -19,6 +19,26 @@
     "contract_epoch": 1,
     "activated_at": 0,
     "activated_by": ""
+  },
+  "ultracode": {
+    "enabled": false,
+    "auto_complexity_routing": true,
+    "max_tier": "T3",
+    "pinned_tier": "",
+    "context_pack_max_bytes": 8400,
+    "pre_inv_max_bytes": 550,
+    "combined_pre_inv_max_bytes": 720,
+    "anti_thrash_enabled": true,
+    "oscillation_window": 6,
+    "reread_thrash_threshold": 3,
+    "blind_spot_audit_enabled": true,
+    "max_blind_spot_audits_per_turn": 1,
+    "workstream_lock_enforcement": true,
+    "smart_subagent_routing": true,
+    "never_elevate_permissions": true,
+    "config_epoch": 1,
+    "updated_at": 0,
+    "updated_by": "default"
   },
   "enabled": true,
   "root_guard_enabled": false,

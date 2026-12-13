@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-AntiLimity v0.1.3 Quota, Diagnostics, Admin Mode, Cache Lifecycle & Telemetry Audit CLI (agy_quota_audit.py)
+AntiLimity v0.1.4 Quota, Diagnostics, Admin Mode, UltraCode, Cache Lifecycle & Telemetry Audit CLI (agy_quota_audit.py)
 
 Usage:
   python agy_quota_audit.py [--days 7] [--cid <prefix>] [--events] [--radar] [--db-mtime]
@@ -12,19 +12,22 @@ Usage:
   python agy_quota_audit.py --admin-status [--cid <cid>] [--root <dir>] [--json]
   python agy_quota_audit.py --admin-audit [--cid <cid>] [--root <dir>] [--json]
   python agy_quota_audit.py --admin-rollback <checkpoint_id> [--cid <cid>] [--json]
+  python agy_quota_audit.py --ultracode <on|off|status> [--cid <cid>] [--root <dir>] [--json]
 
-Features (v0.1.3):
+Features (v0.1.4):
   - Exact per-call timestamp (`call_ts`) filtering by default (pass --db-mtime for legacy DB mtime).
   - Exact `f9` (thinking) vs `f10` (visible output) split without double-counting.
   - Strict 511MB-blob immunity (`length(data) <= 16 MiB` streaming SQL).
-  - 11-point (16-point with `--deep`) `--doctor [--deep] [--fix] [--json]` health, Admin Mode & WAL v11
-    verification, PE32+ binary purity, Win32 watcher loopback, deep SQLite WAL/freelist integrity,
-    cache disk breakdown, N=10 native hook bench (incl. `Stop`), and vendor SHA-256 check.
-  - Admin Mode CLI (`--mode`, `--root`, `--admin-status`, `--admin-audit`, `--admin-rollback`).
+  - 12-point (17-point with `--deep`) `--doctor [--deep] [--fix] [--json]` health, Admin Mode,
+    UltraCode (`SEC-12A..12C`) & WAL v12 verification, PE32+ binary purity, Win32 watcher loopback,
+    deep SQLite WAL/freelist integrity, cache disk breakdown, N=10 native hook bench (incl. `Stop`),
+    and vendor SHA-256 check.
+  - Admin Mode CLI (`--mode`, `--root`, `--admin-status`, `--admin-audit`, `--admin-rollback`) &
+    UltraCode CLI (`--ultracode on|off|status`).
   - Lock-safe `--gc-cache [--dry-run] [--max-age-days 30] [--vacuum] [--purge-reverts] [--json]` lifecycle GC
     (including orphaned Admin checkpoint blob pruning).
-  - WAL v11 `--compare <a> <b>` side-by-side A/B session comparator with Per-Tool Delta Matrix & Waste Delta.
-  - WAL v11 `--tools <cid|all>` calibrated `bpt_ema` inflow heatmap, waste stats, ACE-vs-Raw ratio & hints.
+  - WAL v12 `--compare <a> <b>` side-by-side A/B session comparator with Per-Tool Delta Matrix & Waste Delta.
+  - WAL v12 `--tools <cid|all>` calibrated `bpt_ema` inflow heatmap, waste stats, ACE-vs-Raw ratio & hints.
   - Live QuotaGuard & ACE cache/telemetry breakdown + 50-min KV-cache expiry radar.
 """
 
@@ -87,7 +90,7 @@ def _resolve_target_version() -> str:
                 return ver
     except Exception:
         pass
-    return "0.1.3"
+    return "0.1.4"
 
 
 TARGET_VERSION = _resolve_target_version()
@@ -97,6 +100,14 @@ _ADMIN_TABLES = (
     "admin_decisions",
     "admin_checkpoints",
     "admin_recovery_log",
+)
+_ULTRACODE_TABLES = (
+    "ultracode_state",
+    "ultracode_sessions",
+    "ultracode_missions",
+    "ultracode_workstreams",
+    "ultracode_hypotheses",
+    "ultracode_reviews",
 )
 CONV_DIR = next((d for d in CONV_DIRS if d.is_dir()), CONV_DIRS[0])
 MAX_GEN_BLOB_BYTES = 16 * 1024 * 1024
@@ -562,8 +573,8 @@ def _run_doctor_deep_checks(
     live_pids: list[dict[str, Any]],
     cflags: int,
 ) -> None:
-    """Checks (12)-(16) executed under `agy_quota_audit.py --doctor --deep`."""
-    # (12) Win32 ReadDirectoryChangesW Watcher Health & 150ms Loopback Probe
+    """Checks (13)-(17) executed under `agy_quota_audit.py --doctor --deep`."""
+    # (13) Win32 ReadDirectoryChangesW Watcher Health & 150ms Loopback Probe
     try:
         if str(scripts_dir) not in sys.path:
             sys.path.insert(0, str(scripts_dir))
@@ -571,7 +582,7 @@ def _run_doctor_deep_checks(
         watcher_cls = getattr(ace_common, "Win32RepoWatcher", None)
         if os.name != "nt" or watcher_cls is None:
             add_check(
-                12,
+                13,
                 "win32_watcher_health",
                 "WARN",
                 f"Win32RepoWatcher unavailable (os={os.name}, live_mcp_pids={len(live_pids)})",
@@ -617,7 +628,7 @@ def _run_doctor_deep_checks(
                     shutil.rmtree(td, ignore_errors=True)
             ok_w = bool(got_event and rmtree_ok and not err_msg)
             add_check(
-                12,
+                13,
                 "win32_watcher_health",
                 "PASS" if ok_w else ("WARN" if (not err_msg and rmtree_ok) else "FAIL"),
                 f"live_mcp_pids={len(live_pids)} loopback_event={got_event} ({event_ms}ms) teardown={close_ms}ms rmtree_clean={rmtree_ok}"
@@ -631,9 +642,9 @@ def _run_doctor_deep_checks(
                 },
             )
     except Exception as exc:
-        add_check(12, "win32_watcher_health", "WARN", f"watcher check error: {exc}")
+        add_check(13, "win32_watcher_health", "WARN", f"watcher check error: {exc}")
 
-    # (13) Deep SQLite WAL + PRAGMA integrity_check + WAL v11 Admin Tables + Freelist Audit
+    # (14) Deep SQLite WAL + PRAGMA integrity_check + WAL v12 Admin (5/5) & UltraCode (6/6) Tables + Freelist Audit
     deep_dbs: dict[str, Any] = {}
     deep_fail = False
     deep_warn = False
@@ -661,10 +672,12 @@ def _run_doctor_deep_checks(
             wal_p = Path(str(dbp) + "-wal")
             wal_kb = round(wal_p.stat().st_size / 1024.0, 1) if wal_p.is_file() else 0.0
             admin_present = sum(1 for t in _ADMIN_TABLES if t in tbls)
+            uc_present = sum(1 for t in _ULTRACODE_TABLES if t in tbls)
             deep_dbs[lbl] = {
                 "integrity": ic,
                 "user_version": uv,
                 "admin_tables": f"{admin_present}/5",
+                "ultracode_tables": f"{uc_present}/6",
                 "pages": pc,
                 "freelist": fc,
                 "freelist_pct": fl_pct,
@@ -673,9 +686,9 @@ def _run_doctor_deep_checks(
             }
             if ic != "ok":
                 deep_fail = True
-            if lbl == "state.db" and (uv != 11 or admin_present != 5):
+            if lbl == "state.db" and (uv != 12 or admin_present != 5 or uc_present != 6):
                 deep_warn = True
-            if lbl == "ace_cache/ace_state.db" and admin_present != 5:
+            if lbl == "ace_cache/ace_state.db" and (admin_present != 5 or uc_present != 6):
                 deep_warn = True
             if fl_pct > 20.0 or wal_kb > 4096.0:
                 deep_warn = True
@@ -683,14 +696,14 @@ def _run_doctor_deep_checks(
             deep_dbs[lbl] = f"LOCKED_OR_ERR:{exc}"
             deep_warn = True
     add_check(
-        13,
+        14,
         "sqlite_wal_deep_integrity",
         "FAIL" if deep_fail else ("WARN" if deep_warn else "PASS"),
         f"checked={len([v for v in deep_dbs.values() if v != 'absent'])} dbs fail={deep_fail} warn={deep_warn}",
         deep_dbs,
     )
 
-    # (14) Cache Disk Footprint Breakdown (ace_cache, admin_checkpoints, STATE_DIR, %TEMP%/ace_branches)
+    # (15) Cache Disk Footprint Breakdown (ace_cache, admin_checkpoints, STATE_DIR, %TEMP%/ace_branches)
     ace_by_kind: dict[str, int] = {
         "graph": 0, "fts": 0, "contracts": 0, "ext_oracle": 0, "ace_state": 0, "admin_checkpoints": 0, "memory": 0, "other": 0,
     }
@@ -755,16 +768,16 @@ def _run_doctor_deep_checks(
         "branches_revert": br_revert,
     }
     add_check(
-        14,
+        15,
         "cache_disk_breakdown",
         "WARN" if (grand_mb > 512.0 or br_orphan >= 5) else "PASS",
         f"total={grand_mb:.2f}MB (ace_cache={disk_data['ace_cache_mb']:.2f}MB state={disk_data['state_dir_mb']:.2f}MB branches={disk_data['ace_branches_mb']:.2f}MB orphan_branches={br_orphan})",
         disk_data,
     )
 
-    # (15) N=10 Native Hook Micro-Bench + Stop Fast-Exit + 16-Way Contention Burst
+    # (16) N=10 Native Hook Micro-Bench + Stop Fast-Exit + 16-Way Contention Burst
     if exe_path is None:
-        add_check(15, "hook_latency_deep_bench", "WARN", "skipped deep native bench (no .exe)")
+        add_check(16, "hook_latency_deep_bench", "WARN", "skipped deep native bench (no .exe)")
     else:
         try:
             with tempfile.TemporaryDirectory(prefix="antilimity_deepbench_") as btd:
@@ -775,7 +788,7 @@ def _run_doctor_deep_checks(
                 f_toml = bdp / "s.toml"
                 f_xml = bdp / "s.xml"
                 f_yaml = bdp / "s.yaml"
-                f_json.write_text('{"ok": true, "v": "0.1.3"}\n', encoding="utf-8")
+                f_json.write_text('{"ok": true, "v": "0.1.4"}\n', encoding="utf-8")
                 f_toml.write_text('[pkg]\nname = "demo"\nver = 1\n', encoding="utf-8")
                 f_xml.write_text('<root><item id="1">ok</item></root>\n', encoding="utf-8")
                 f_yaml.write_text('name: ci\njobs:\n  test:\n    runs-on: windows-latest\n', encoding="utf-8")
@@ -789,8 +802,9 @@ def _run_doctor_deep_checks(
                 from quota_guard import SCHEMA_SQL
                 c.executescript(SCHEMA_SQL)
                 c.execute("PRAGMA journal_mode=WAL")
-                c.execute("PRAGMA user_version=11")
+                c.execute("PRAGMA user_version=12")
                 c.execute("INSERT OR IGNORE INTO admin_mode_state(id, mode, updated_at) VALUES(1, 'default', 0)")
+                c.execute("INSERT OR IGNORE INTO ultracode_state(id, enabled, never_elevate_permissions, updated_at) VALUES(1, 0, 1, 0)")
                 c.execute(
                     "INSERT INTO conv_state(cid, is_workflow_child, caller_is_ro, last_pr_step, last_pt, jail_line0_checked, updated_at) "
                     "VALUES('bench-cid', 0, 0, 1, 24000, 1, ?)",
@@ -848,7 +862,7 @@ def _run_doctor_deep_checks(
                 b_res["burst_16way"] = {"p50": _percentile(burst_ts, 50), "p95": _percentile(burst_ts, 95), "errors": burst_errs}
                 st_15 = "FAIL" if burst_errs > 0 else ("WARN" if (b_res["pre_tool_edit"]["p50"] > 30.0 or b_res["burst_16way"]["p95"] > 150.0) else "PASS")
                 add_check(
-                    15,
+                    16,
                     "hook_latency_deep_bench",
                     st_15,
                     f"pre_edit={b_res['pre_tool_edit']['p50']}ms steady={b_res['pre_inv_steady']['p50']}ms delta={b_res['pre_inv_delta']['p50']}ms "
@@ -857,17 +871,17 @@ def _run_doctor_deep_checks(
                     b_res,
                 )
         except Exception as exc:
-            add_check(15, "hook_latency_deep_bench", "WARN", f"deep bench error: {exc}")
+            add_check(16, "hook_latency_deep_bench", "WARN", f"deep bench error: {exc}")
 
-    # (16) vendor_py312/MANIFEST.sha256 Independent Verification
+    # (17) vendor_py312/MANIFEST.sha256 Independent Verification
     vdir = _find_vendor_dir(scripts_dir)
     if vdir is None:
-        add_check(16, "vendor_manifest_sha256", "WARN", "vendor_py312 absent (stdlib fallback active)", {"present": False})
+        add_check(17, "vendor_manifest_sha256", "WARN", "vendor_py312 absent (stdlib fallback active)", {"present": False})
     else:
         manifest = vdir / "MANIFEST.sha256"
         if not manifest.is_file():
             add_check(
-                16,
+                17,
                 "vendor_manifest_sha256",
                 "WARN",
                 f"vendor dir={vdir.name} present, MANIFEST.sha256 absent",
@@ -903,18 +917,18 @@ def _run_doctor_deep_checks(
                         mismatched.append(rel)
                 ok_v = (checked > 0 and not missing and not mismatched)
                 add_check(
-                    16,
+                    17,
                     "vendor_manifest_sha256",
                     "PASS" if ok_v else ("FAIL" if mismatched or missing else "WARN"),
                     f"verified={checked} missing={len(missing)} mismatched={len(mismatched)} ({vdir.name})",
                     {"checked": checked, "missing": missing[:10], "mismatched": mismatched[:10]},
                 )
             except Exception as exc:
-                add_check(16, "vendor_manifest_sha256", "FAIL", f"manifest error: {exc}")
+                add_check(17, "vendor_manifest_sha256", "FAIL", f"manifest error: {exc}")
 
 
 def run_doctor(fix: bool = False, as_json: bool = False, deep: bool = False) -> int:
-    """11-point (16-point with --deep) AntiLimity v0.1.3 self-diagnostics with optional --fix maintenance."""
+    """12-point (17-point with --deep) AntiLimity v0.1.4 self-diagnostics with optional --fix maintenance."""
     scripts_dir = Path(__file__).resolve().parent
     ace_cache_dir = _resolve_ace_cache_dir()
     exe_path = _find_native_exe()
@@ -1044,8 +1058,9 @@ def run_doctor(fix: bool = False, as_json: bool = False, deep: bool = False) -> 
                 from quota_guard import SCHEMA_SQL
                 c.executescript(SCHEMA_SQL)
                 c.execute("PRAGMA journal_mode=WAL")
-                c.execute("PRAGMA user_version=11")
+                c.execute("PRAGMA user_version=12")
                 c.execute("INSERT OR IGNORE INTO admin_mode_state(id, mode, updated_at) VALUES(1, 'default', 0)")
+                c.execute("INSERT OR IGNORE INTO ultracode_state(id, enabled, never_elevate_permissions, updated_at) VALUES(1, 0, 1, 0)")
                 c.execute(
                     "INSERT INTO conv_state(cid, is_workflow_child, caller_is_ro, last_pr_step, last_pt, jail_line0_checked, updated_at) "
                     "VALUES('doc-cid', 0, 0, 1, 25000, 1, ?)",
@@ -1344,6 +1359,152 @@ def run_doctor(fix: bool = False, as_json: bool = False, deep: bool = False) -> 
         f"ui_panel={admin_info['ui_panel_present']} stop_hook={admin_info['stop_hook_registered']}"
         + (f" ({'; '.join(admin_notes)})" if admin_notes else ""),
         admin_info,
+    )
+
+    # (12) UltraCode Health, SEC-12A Invariant, WAL v12 (6/6 tables), UI Switch (<56 KiB), Skill & Hooks
+    uc_info: dict[str, Any] = {
+        "ace_ultracode_ok": False,
+        "enabled": False,
+        "max_tier": "T3",
+        "never_elevate_permissions": True,
+        "state_db_v12": None,
+        "state_db_ultracode_tables": "n/a",
+        "ui_ultracode_switch": False,
+        "ui_panel_bytes": 0,
+        "skill_present": False,
+        "rule_present": False,
+        "hooks_matcher_ok": None,
+    }
+    uc_status_lbl = "PASS"
+    uc_notes: list[str] = []
+
+    # Config schema & SEC-12A check
+    if CONFIG_PATH.is_file():
+        try:
+            raw_cfg_u = json.loads(CONFIG_PATH.read_text(encoding="utf-8-sig"))
+            uc_blk = raw_cfg_u.get("ultracode") if isinstance(raw_cfg_u, dict) else None
+            if isinstance(uc_blk, dict):
+                uc_info["enabled"] = bool(uc_blk.get("enabled", False))
+                uc_info["max_tier"] = str(uc_blk.get("max_tier") or "T3")
+                if uc_blk.get("never_elevate_permissions") is False:
+                    uc_info["never_elevate_permissions"] = False
+                    uc_status_lbl = "FAIL"
+                    uc_notes.append("SEC-12A: never_elevate_permissions!=True in config")
+            else:
+                if uc_status_lbl == "PASS":
+                    uc_status_lbl = "WARN"
+                uc_notes.append("ultracode config block missing (defaults active)")
+        except Exception as exc:
+            uc_status_lbl = "WARN"
+            uc_notes.append(f"config_read_err={exc}")
+
+    # ace_ultracode importable check
+    try:
+        if str(scripts_dir) not in sys.path:
+            sys.path.insert(0, str(scripts_dir))
+        import ace_ultracode as _auc  # type: ignore[import-not-found]
+        uc_info["ace_ultracode_ok"] = True
+        st_u = _auc.get_ultracode_status(
+            config_path=str(CONFIG_PATH),
+            state_db=str(STATE_DB),
+            ace_db=str(ace_cache_dir / "ace_state.db"),
+            limit=3,
+        )
+        uc_cfg_live = st_u.get("config") or {}
+        uc_info["enabled"] = bool(st_u.get("enabled", uc_info["enabled"]))
+        uc_info["max_tier"] = str(uc_cfg_live.get("max_tier") or uc_info["max_tier"])
+        if uc_cfg_live.get("never_elevate_permissions") is not True:
+            uc_info["never_elevate_permissions"] = False
+            uc_status_lbl = "FAIL"
+            uc_notes.append("SEC-12A: runtime never_elevate_permissions!=True")
+    except Exception as exc:
+        if uc_status_lbl == "PASS":
+            uc_status_lbl = "WARN"
+        uc_notes.append(f"ace_ultracode_err={exc}")
+
+    # state.db WAL v12 + 6/6 ultracode_* tables check
+    if STATE_DB.is_file():
+        try:
+            scon = sqlite3.connect(STATE_DB.resolve().as_uri() + "?mode=ro", uri=True, timeout=1.0)
+            try:
+                suv = int(scon.execute("PRAGMA user_version").fetchone()[0])
+                stbls = {str(r[0]) for r in scon.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+                ucnt = sum(1 for t in _ULTRACODE_TABLES if t in stbls)
+            finally:
+                scon.close()
+            uc_info["state_db_v12"] = (suv >= 12 and ucnt == 6)
+            uc_info["state_db_user_version"] = suv
+            uc_info["state_db_ultracode_tables"] = f"{ucnt}/6"
+            if suv < 12 or ucnt < 6:
+                if uc_status_lbl == "PASS":
+                    uc_status_lbl = "WARN"
+                uc_notes.append(f"state.db uv={suv} ultracode_tables={ucnt}/6")
+        except Exception:
+            pass
+
+    # /ultracode skill & rules/ultracode_mode.md presence
+    skill_cands = [
+        scripts_dir.parent / "skills" / "ultracode" / "SKILL.md",
+        scripts_dir.parent / "plugin" / "skills" / "ultracode" / "SKILL.md",
+        CONFIG_DIR / "skills" / "ultracode" / "SKILL.md",
+    ]
+    rule_cands = [
+        scripts_dir.parent / "plugin" / "rules" / "ultracode_mode.md",
+        CONFIG_DIR / "plugins" / "antilimity" / "rules" / "ultracode_mode.md",
+        CONFIG_DIR / "rules" / "ultracode_mode.md",
+    ]
+    uc_info["skill_present"] = any(p.is_file() for p in skill_cands)
+    uc_info["rule_present"] = any(p.is_file() for p in rule_cands)
+    if not uc_info["skill_present"]:
+        if uc_status_lbl == "PASS":
+            uc_status_lbl = "WARN"
+        uc_notes.append("ultracode SKILL.md absent")
+    if not uc_info["rule_present"]:
+        if uc_status_lbl == "PASS":
+            uc_status_lbl = "WARN"
+        uc_notes.append("ultracode_mode.md rule absent")
+
+    # admin_panel.html UltraCode switch + < 56 KiB budget
+    for uip in ui_cands:
+        if uip.is_file():
+            try:
+                raw_ui = uip.read_bytes()
+                uc_info["ui_panel_bytes"] = len(raw_ui)
+                txt_ui = raw_ui.decode("utf-8", errors="replace")
+                has_sw = ("ultracodeToggle" in txt_ui) and ("data-ultracode" in txt_ui)
+                uc_info["ui_ultracode_switch"] = has_sw
+                if len(raw_ui) >= 57344:
+                    uc_status_lbl = "FAIL"
+                    uc_notes.append(f"admin_panel.html {len(raw_ui)} B >= 57344 B")
+                elif not has_sw:
+                    if uc_status_lbl == "PASS":
+                        uc_status_lbl = "WARN"
+                    uc_notes.append("admin_panel.html missing ultracodeToggle")
+            except Exception:
+                pass
+            break
+
+    # hooks.json mcp_ace_ultracode matcher check
+    if hooks_json_p.is_file():
+        try:
+            hj_txt = hooks_json_p.read_text(encoding="utf-8-sig")
+            has_uc_m = ("mcp_ace_ultracode" in hj_txt)
+            uc_info["hooks_matcher_ok"] = has_uc_m
+            if not has_uc_m and uc_status_lbl == "PASS":
+                uc_status_lbl = "WARN"
+                uc_notes.append("hooks.json missing mcp_ace_ultracode matcher")
+        except Exception:
+            uc_info["hooks_matcher_ok"] = False
+
+    add_check(
+        12,
+        "ultracode_health",
+        uc_status_lbl,
+        f"enabled={uc_info['enabled']} max_tier={uc_info['max_tier']} never_elev={uc_info['never_elevate_permissions']} "
+        f"tables={uc_info['state_db_ultracode_tables']} ui_switch={uc_info['ui_ultracode_switch']}({uc_info['ui_panel_bytes']}B) "
+        f"skill={uc_info['skill_present']} rule={uc_info['rule_present']}"
+        + (f" ({'; '.join(uc_notes)})" if uc_notes else ""),
+        uc_info,
     )
 
     if deep:
@@ -1776,7 +1937,7 @@ def run_gc_cache(
 
 
 def _load_state_db_session_telemetry(cid: str) -> tuple[dict[str, Any], dict[str, dict[str, int]]]:
-    """Read WAL v11 conv_state + tool_waste_stats for `cid` (or all if cid=='') from STATE_DB (RO)."""
+    """Read WAL v12 conv_state + tool_waste_stats for `cid` (or all if cid=='') from STATE_DB (RO)."""
     conv_meta: dict[str, Any] = {"bpt_ema": 3.1, "est_turns_to_200k": -1, "last_velocity": 0}
     waste_map: dict[str, dict[str, int]] = {}
     if not STATE_DB.is_file():
@@ -2005,7 +2166,7 @@ def run_compare(cid_a: str, cid_b: str, as_json: bool = False) -> int:
                 f"{td['delta_kb_pct']:>10s} {td['a_calls']:>5d}->{td['b_calls']:<5d}"
             )
     if wa_sum or wb_sum:
-        print("\nWaste Events Delta (WAL v11):")
+        print("\nWaste Events Delta (WAL v12):")
         for wk in ("bloat_events", "reread_blocks", "loop_blocks", "thrash_warnings"):
             print(f"  {wk:18s} A={wa_tot[wk]:4d}  B={wb_tot[wk]:4d}  ({_pct_delta(wa_tot[wk], wb_tot[wk])})")
     return 0
@@ -2261,6 +2422,72 @@ def run_admin_rollback_cmd(checkpoint_id: str, cid: str = "", as_json: bool = Fa
     return 0 if res.get("ok") else 1
 
 
+def _load_ace_ultracode_mod() -> Any:
+    scripts_dir = str(Path(__file__).resolve().parent)
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import ace_ultracode  # type: ignore[import-not-found]
+    return ace_ultracode
+
+
+def run_ultracode_cmd(action: str, cid: str = "", root: str = "", as_json: bool = False) -> int:
+    ace_cache_dir = _resolve_ace_cache_dir()
+    uc = _load_ace_ultracode_mod()
+    act = action.strip().lower()
+    if act in ("on", "off"):
+        res = uc.set_ultracode_enabled(
+            act == "on",
+            updated_by="doctor",
+            config_path=str(CONFIG_PATH),
+            state_db=str(STATE_DB),
+            ace_db=str(ace_cache_dir / "ace_state.db"),
+        )
+        if as_json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        else:
+            if res.get("ok"):
+                uc_d = res.get("ultracode") or {}
+                print(
+                    f"=== AntiLimity v{TARGET_VERSION} UltraCode Updated ===\n"
+                    f"  enabled={res.get('enabled')} epoch={res.get('config_epoch')} "
+                    f"max_tier={uc_d.get('max_tier', 'T3')} pinned_tier={uc_d.get('pinned_tier', '') or 'auto'} "
+                    f"never_elevate_permissions={uc_d.get('never_elevate_permissions', True)}"
+                )
+            else:
+                print(f"ERROR: {res.get('error', 'ultracode update failed')}")
+        return 0 if res.get("ok") else 1
+
+    st = uc.get_ultracode_status(
+        cid=cid,
+        root=root,
+        config_path=str(CONFIG_PATH),
+        state_db=str(STATE_DB),
+        ace_db=str(ace_cache_dir / "ace_state.db"),
+        limit=10,
+    )
+    if as_json:
+        print(json.dumps(st, indent=2, ensure_ascii=False))
+        return 0 if st.get("ok") else 1
+    cfg_u = st.get("config") or {}
+    tel = st.get("telemetry") or {}
+    print(f"=== AntiLimity v{TARGET_VERSION} UltraCode Status ===")
+    print(
+        f"  enabled={st.get('enabled')} epoch={cfg_u.get('config_epoch', 1)} "
+        f"tier={tel.get('tier', 'T0')}({tel.get('tier_score', 0)}) max_tier={cfg_u.get('max_tier', 'T3')} "
+        f"pinned={tel.get('pinned_tier') or 'auto'} never_elevate_permissions={cfg_u.get('never_elevate_permissions', True)}"
+    )
+    print(
+        f"  mission={tel.get('mission_id') or 'none'} ({tel.get('criteria_done', 0)}/{tel.get('criteria_total', 0)}) "
+        f"workstreams={tel.get('active_workstreams', 0)} hypotheses={tel.get('active_hypotheses', 0)} "
+        f"reviews={tel.get('reviews_count', 0)}"
+    )
+    print(
+        f"  thrash: osc={tel.get('oscillation_count', 0)} reread={tel.get('reread_thrash_count', 0)} "
+        f"errs={tel.get('consecutive_errors', 0)} pivot={tel.get('pivot_required', False)}"
+    )
+    return 0 if st.get("ok") else 1
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=f"AntiLimity v{TARGET_VERSION} Quota & Diagnostics Audit CLI")
     ap.add_argument("--days", type=float, default=7.0)
@@ -2268,8 +2495,8 @@ def main() -> None:
     ap.add_argument("--events", action="store_true")
     ap.add_argument("--radar", action="store_true")
     ap.add_argument("--db-mtime", action="store_true", help="Legacy DB mtime filter instead of exact call_ts")
-    ap.add_argument("--doctor", action="store_true", help="Run 11-point (16-point with --deep) AntiLimity self-diagnostics")
-    ap.add_argument("--deep", action="store_true", help="Enable deep checks (12-16) with --doctor")
+    ap.add_argument("--doctor", action="store_true", help="Run 12-point (17-point with --deep) AntiLimity self-diagnostics")
+    ap.add_argument("--deep", action="store_true", help="Enable deep checks (13-17) with --doctor")
     ap.add_argument("--fix", action="store_true", help="Safe maintenance with --doctor (prune dead PIDs, GC state.db)")
     ap.add_argument("--gc-cache", action="store_true", help="Lock-safe garbage collection across ACE cache, WAL, branches & sheets")
     ap.add_argument("--dry-run", action="store_true", help="Report reclaimable bytes without mutating files (with --gc-cache)")
@@ -2289,16 +2516,25 @@ def main() -> None:
         "--root",
         action="append",
         default=[],
-        help="Authorized workspace root directory (repeatable with --mode, or filter with --admin-status/--admin-audit)",
+        help="Authorized workspace root directory (repeatable with --mode, or filter with --admin-status/--admin-audit/--ultracode)",
     )
     ap.add_argument("--admin-status", action="store_true", help="Display Admin Mode status, locked roots, and session telemetry")
     ap.add_argument("--admin-audit", action="store_true", help="Display Admin Mode decision ledger, checkpoints, and recovery log")
     ap.add_argument("--admin-rollback", type=str, default="", metavar="CHECKPOINT_ID", help="Atomically roll back an Admin checkpoint")
-    ap.add_argument("--json", action="store_true", help="Machine-readable JSON output for --doctor/--gc-cache/--compare/--tools/--mode/--admin-*")
+    ap.add_argument(
+        "--ultracode",
+        type=str,
+        choices=["on", "off", "status"],
+        default="",
+        help="Toggle or inspect orthogonal UltraCode layer (on|off|status)",
+    )
+    ap.add_argument("--json", action="store_true", help="Machine-readable JSON output for --doctor/--gc-cache/--compare/--tools/--mode/--admin-*/--ultracode")
     args = ap.parse_args()
 
     if args.mode:
         raise SystemExit(run_admin_mode_switch(args.mode, roots=args.root, as_json=args.json))
+    if args.ultracode:
+        raise SystemExit(run_ultracode_cmd(args.ultracode, cid=args.cid, root=(args.root[0] if args.root else ""), as_json=args.json))
     if args.admin_status:
         raise SystemExit(run_admin_status_cmd(cid=args.cid, root=(args.root[0] if args.root else ""), as_json=args.json, audit_mode=False))
     if args.admin_audit:

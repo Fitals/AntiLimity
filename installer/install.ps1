@@ -4,6 +4,7 @@
     [string]$Profile = "",
     [string]$AutonomyMode = "",
     [string]$AdminRoot = "",
+    [switch]$UltraCode,
     [Alias("Silent")]
     [switch]$NonInteractive,
     [switch]$SkipVenv,
@@ -15,7 +16,7 @@ $ErrorActionPreference = "Stop"
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $OutputEncoding = [System.Text.Encoding]::UTF8
 
-$AntiLimityVersion = "0.1.3"
+$AntiLimityVersion = "0.1.4"
 $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $PackRoot  = Split-Path -Parent $ScriptDir
@@ -647,6 +648,20 @@ if (-not [string]::IsNullOrWhiteSpace($AutonomyMode)) {
     }
 }
 
+# Optional UltraCode intelligence & orchestration layer (strictly orthogonal to Local Permissions, SEC-12)
+if ($UltraCode) {
+    Write-Ok "Requested UltraCode: enabled (orthogonal intelligence & orchestration layer, SEC-12)"
+} elseif (-not $NonInteractive) {
+    Write-Host ""
+    Write-Host "Optional: Enable AntiLimity UltraCode (adaptive complexity T0-T3, grounded context_pack & orchestration)?" -ForegroundColor White
+    Write-Host "  Strictly orthogonal to Local Permissions (never elevates permissions). Toggle anytime via UI, /ultracode, or ultracode.bat."
+    $ansUc = Read-Host "Enable UltraCode now? [y/N]"
+    if ($ansUc -match "^[YyДд]") {
+        $UltraCode = $true
+        Write-Ok "UltraCode will be activated (orthogonal to Local Permissions)"
+    }
+}
+
 # --- 4. Automatic Timestamped Backup (millisecond-unique even on back-to-back runs) ---
 Write-Info "[3/8] Creating timestamped backup of current configuration..."
 if (-not (Test-Path -LiteralPath $ConfigDir)) {
@@ -731,8 +746,8 @@ $scriptFiles = @(
     "ace_admin.py", "ace_branch.py", "ace_branch_runner.py", "ace_common.py",
     "ace_contracts.py", "ace_ext_oracle.py", "ace_fts.py", "ace_graph.py",
     "ace_mcp.py", "ace_outliner.py", "ace_pcsc.py", "ace_ps_rewrite.py",
-    "ace_verify.py", "ace_vm.py", "agy_quota_audit.py", "quota_guard.py",
-    "quota_guard_runner.py", "quota_media_sheets.py"
+    "ace_ultracode.py", "ace_verify.py", "ace_vm.py", "agy_quota_audit.py",
+    "quota_guard.py", "quota_guard_runner.py", "quota_media_sheets.py"
 )
 
 function Restore-PreInstallState {
@@ -771,7 +786,7 @@ function Restore-PreInstallState {
                 Remove-FileSafe (Join-Path $RulesDir $rf)
             }
         }
-        foreach ($sk in @("ace-context-engine", "admin", "deep-review", "root-cause-debug")) {
+        foreach ($sk in @("ace-context-engine", "admin", "ultracode", "deep-review", "root-cause-debug")) {
             if (-not (Test-Path -LiteralPath (Join-Path $BackupDir "skills\$sk") -PathType Container)) {
                 $skCur = Join-Path $SkillsDir $sk
                 if (Test-Path -LiteralPath $skCur) {
@@ -934,11 +949,19 @@ if (Test-Path -LiteralPath $adminSkillSrc -PathType Leaf) {
     Write-Ok "Installed /admin skill -> skills\admin\SKILL.md"
 }
 
+$ultracodeSkillSrc = Join-Path $Payload "skills\ultracode\SKILL.md"
+if (Test-Path -LiteralPath $ultracodeSkillSrc -PathType Leaf) {
+    $ucSkillRaw = [System.IO.File]::ReadAllText($ultracodeSkillSrc, [System.Text.Encoding]::UTF8)
+    $ucSkillRendered = $ucSkillRaw.Replace("<USERPROFILE>\\", "$homeEsc\\").Replace("<USERPROFILE>\", "$TargetHome\").Replace("<USERPROFILE>", $TargetHome)
+    Write-Utf8NoBom (Join-Path $SkillsDir "ultracode\SKILL.md") $ucSkillRendered
+    Write-Ok "Installed /ultracode skill -> skills\ultracode\SKILL.md"
+}
+
 $pluginSrc = Join-Path $Payload "plugin"
 $pluginDst = Join-Path $PluginsDir "antilimity"
 if (Test-Path -LiteralPath (Join-Path $pluginSrc "plugin.json") -PathType Leaf) {
     Copy-PluginTreeNoDup $pluginSrc $pluginDst $TargetHome $homeEsc $true
-    Write-Ok "Installed Official Antigravity Plugin -> plugins\antilimity\ (zero duplicate MCP/hooks)"
+    Write-Ok "Installed Official Antigravity Plugin -> plugins\antilimity\ (/admin + /ultracode, zero duplicate MCP/hooks)"
 }
 
 # Rules & optional engineering skills (with hash-tracked engineer -> clean cleanup)
@@ -1106,7 +1129,7 @@ assert ok and len(loaded) == 14, f"vendor_py312 incomplete: {loaded} err={err}"
 # --- 7. Generate Configs (Non-Destructive Merge for quota_guard_config.json, config.json, mcp_config.json, hooks.json) ---
 Write-Info "[6/8] Generating AntiLimity v$AntiLimityVersion configs (preserving existing customizations)..."
 
-# quota_guard_config.json: zero-data-loss deep-merge (adds new version + autonomy defaults, preserves user overrides)
+# quota_guard_config.json: zero-data-loss deep-merge (adds new version + autonomy + ultracode defaults, preserves user overrides)
 $qgCfgSrc = Join-Path $Payload "config\quota_guard_config.json"
 $qgCfgDst = Join-Path $ConfigDir "quota_guard_config.json"
 $qgDefaultRaw = [System.IO.File]::ReadAllText($qgCfgSrc, [System.Text.Encoding]::UTF8)
@@ -1118,8 +1141,11 @@ if (Test-Path -LiteralPath $qgCfgDst -PathType Leaf) {
         if ($qgMerged.Contains("autonomy") -and ($qgMerged["autonomy"] -is [System.Collections.IDictionary])) {
             $qgMerged["autonomy"]["forbid_os_elevation"] = $true
         }
+        if ($qgMerged.Contains("ultracode") -and ($qgMerged["ultracode"] -is [System.Collections.IDictionary])) {
+            $qgMerged["ultracode"]["never_elevate_permissions"] = $true
+        }
         Write-Utf8NoBom $qgCfgDst (($qgMerged | ConvertTo-Json -Depth 16) + "`n")
-        Write-Ok "quota_guard_config.json upgraded to v$AntiLimityVersion (existing user customizations + autonomy defaults preserved)"
+        Write-Ok "quota_guard_config.json upgraded to v$AntiLimityVersion (existing user customizations + autonomy/ultracode defaults preserved)"
     } catch {
         Write-Warn "Existing quota_guard_config.json could not be parsed — writing clean v$AntiLimityVersion defaults (original saved in backup)."
         Write-Utf8NoBom $qgCfgDst ($qgDefaultRaw.TrimEnd() + "`n")
@@ -1184,6 +1210,54 @@ if not res.get("ok"):
     }
 }
 
+# Apply optional -UltraCode via ace_ultracode.py (strictly orthogonal to Local Permissions, SEC-12)
+if ($UltraCode) {
+    $isLiveHomeUc = ($TargetHome.ToLowerInvariant() -eq $env:USERPROFILE.TrimEnd('\').ToLowerInvariant())
+    $ucTmpDir = ""
+    $ucStateDb = ""
+    if (-not $isLiveHomeUc) {
+        $ucTmpDir = Join-Path $env:TEMP ("antilimity_uc_" + [guid]::NewGuid().ToString("N"))
+        New-Item -ItemType Directory -Path $ucTmpDir -Force | Out-Null
+        $ucStateDb = Join-Path $ucTmpDir "state.db"
+    }
+    $applyUcCode = @'
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import ace_ultracode
+cfg_path = sys.argv[2]
+ace_db = sys.argv[3]
+state_db = sys.argv[4] or None
+res = ace_ultracode.set_ultracode_enabled(
+    True,
+    updated_by="installer",
+    config_path=cfg_path,
+    state_db=state_db,
+    ace_db=ace_db,
+)
+print(json.dumps(res, ensure_ascii=False))
+if not res.get("ok"):
+    raise SystemExit(1)
+'@
+    try {
+        $ucAceDb = Join-Path $ScriptsDir "ace_cache\ace_state.db"
+        $ucRes = Invoke-ProcessStdin $PythonExe @(
+            "-B", "-",
+            (Format-WinArg $ScriptsDir),
+            (Format-WinArg $qgCfgDst),
+            (Format-WinArg $ucAceDb),
+            (Format-WinArg $ucStateDb)
+        ) $applyUcCode 20000
+        if ($ucRes.ExitCode -ne 0) {
+            throw "Failed to apply -UltraCode: $($ucRes.Stdout.Trim()) $($ucRes.Stderr.Trim())"
+        }
+        Write-Ok "UltraCode enabled -> ON (never_elevate_permissions=true, Local Permissions untouched)"
+    } finally {
+        if ($ucTmpDir -and (Test-Path -LiteralPath $ucTmpDir)) {
+            Remove-Item -LiteralPath $ucTmpDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
 # config.json non-destructive merge
 $userCfgPath = Join-Path $ConfigDir "config.json"
 if (Test-Path -LiteralPath $userCfgPath -PathType Leaf) {
@@ -1206,7 +1280,7 @@ if (Test-Path -LiteralPath $userCfgPath -PathType Leaf) {
     Write-Utf8NoBom $userCfgPath ($newUserCfg + "`n")
 }
 
-# mcp_config.json non-destructive merge (6 eager + 3 lazy media/branch/admin; preserves existing MCP servers)
+# mcp_config.json non-destructive merge (6 eager + 4 lazy media/branch/admin/ultracode; preserves existing MCP servers)
 $mcpPath = Join-Path $ConfigDir "mcp_config.json"
 $aceMcpPy = Join-Path $ScriptsDir "ace_mcp.py"
 $aceServerEntry = [ordered]@{
@@ -1214,15 +1288,16 @@ $aceServerEntry = [ordered]@{
     args = @("-u", "-B", $aceMcpPy)
     timeoutSeconds = 300
     tools = [ordered]@{
-        read   = [ordered]@{ eager = $true }
-        grep   = [ordered]@{ eager = $true }
-        exec   = [ordered]@{ eager = $true }
-        memory = [ordered]@{ eager = $true }
-        media  = [ordered]@{ eager = $false }
-        graph  = [ordered]@{ eager = $true }
-        vm     = [ordered]@{ eager = $true }
-        branch = [ordered]@{ eager = $false }
-        admin  = [ordered]@{ eager = $false }
+        read      = [ordered]@{ eager = $true }
+        grep      = [ordered]@{ eager = $true }
+        exec      = [ordered]@{ eager = $true }
+        memory    = [ordered]@{ eager = $true }
+        media     = [ordered]@{ eager = $false }
+        graph     = [ordered]@{ eager = $true }
+        vm        = [ordered]@{ eager = $true }
+        branch    = [ordered]@{ eager = $false }
+        admin     = [ordered]@{ eager = $false }
+        ultracode = [ordered]@{ eager = $false }
     }
 }
 $mcpRoot = [ordered]@{}
@@ -1251,7 +1326,7 @@ if (Test-Path -LiteralPath $mcpPath -PathType Leaf) {
 $mcpServers["ace"] = $aceServerEntry
 $mcpRoot["mcpServers"] = $mcpServers
 Write-Utf8NoBom $mcpPath (($mcpRoot | ConvertTo-Json -Depth 16) + "`n")
-Write-Ok "mcp_config.json updated (ACE: 6 eager + 3 lazy media/branch/admin, existing MCP servers preserved)"
+Write-Ok "mcp_config.json updated (ACE: 6 eager + 4 lazy media/branch/admin/ultracode, existing MCP servers preserved)"
 
 # Probe native C++20 binary using isolated temp state.db, temp ACE_CACHE_DIR & default-mode config (zero live DB mutation)
 $RunnerPath = Join-Path $ScriptsDir "quota_guard_runner.py"
@@ -1287,7 +1362,7 @@ if (Test-Path -LiteralPath $FastExePath -PathType Leaf) {
             -and $probeEdit.ExitCode -eq 0 -and $probeEdit.Stdout -match '"decision"\s*:\s*"allow"' `
             -and $probeAce.ExitCode -eq 0 -and $probeAce.Stdout -match '"decision"\s*:\s*"allow"') {
             $UseNativeFast = $true
-            Write-Ok "Native C++20 hook accelerator active (v$AntiLimityVersion, 3 OS DLLs, WAL v11, <= 14 ms)!"
+            Write-Ok "Native C++20 hook accelerator active (v$AntiLimityVersion, 3 OS DLLs, WAL v12, <= 14 ms)!"
         } else {
             Write-Warn "Native .exe probe did not pass on this host — using pure-Python -S -B hook fallback."
         }
@@ -1306,7 +1381,7 @@ $preFastAceCmd = if ($UseNativeFast) { "`"$FastExePath`" pre_tool" }        else
 $postToolCmd   = if ($UseNativeFast) { "`"$FastExePath`" post_tool" }       else { "`"$PythonExe`" -S -B `"$RunnerPath`" post_tool" }
 $preToolPyCmd  = "`"$PythonExe`" -S -B `"$RunnerPath`" pre_tool"
 
-# hooks.json non-destructive merge (routes 16 tools incl. mcp_ace_admin & mcp_ace_admin_ui_action for SEC-11E + Stop hook)
+# hooks.json non-destructive merge (routes 19 native matchers incl. mcp_ace_admin/ultracode for SEC-11E/SEC-12B + Stop hook)
 $hooksPath = Join-Path $ConfigDir "hooks.json"
 $hooksRoot = [ordered]@{}
 if (Test-Path -LiteralPath $hooksPath -PathType Leaf) {
@@ -1340,7 +1415,7 @@ $hooksRoot["quota-guard"] = [ordered]@{
             )
         },
         [ordered]@{
-            matcher = "mcp_ace_read|mcp_ace_grep|mcp_ace_graph|mcp_ace_vm|mcp_ace_exec|mcp_ace_media|mcp_ace_memory|mcp_ace_admin|mcp_ace_admin_ui_action|call_mcp_tool|read_file|write_file|run_command|search_web|manage_task|send_message|define_subagent"
+            matcher = "mcp_ace_read|mcp_ace_grep|mcp_ace_graph|mcp_ace_vm|mcp_ace_exec|mcp_ace_media|mcp_ace_memory|mcp_ace_admin|mcp_ace_admin_ui_action|mcp_ace_ultracode|mcp_ace_ultracode_ui_action|call_mcp_tool|read_file|write_file|run_command|search_web|manage_task|send_message|define_subagent"
             hooks = @(
                 [ordered]@{ type = "command"; command = $preFastAceCmd; timeout = 10 }
             )
@@ -1362,7 +1437,7 @@ $hooksRoot["quota-guard"] = [ordered]@{
     )
 }
 Write-Utf8NoBom $hooksPath (($hooksRoot | ConvertTo-Json -Depth 16) + "`n")
-Write-Ok "hooks.json generated for this machine (zero-BOM UTF-8, 16 native pre_tool matchers + Stop hook, custom hooks preserved)"
+Write-Ok "hooks.json generated for this machine (zero-BOM UTF-8, 19 native pre_tool matchers + Stop hook, custom hooks preserved)"
 
 # --- 8. Live Self-Test (Strictly Isolated Temp ACE_CACHE_DIR & Temp state.db — Zero Live DB Writes!) ---
 Write-Info "[7/8] Running AntiLimity v$AntiLimityVersion isolated live self-test..."
@@ -1392,10 +1467,17 @@ assert qg_cfg.get("product") == "AntiLimity", f"Bad product: {qg_cfg.get('produc
 assert isinstance(qg_cfg.get("test_overrides"), dict), f"Bad test_overrides: {qg_cfg.get('test_overrides')}"
 assert isinstance(qg_cfg.get("autonomy"), dict), f"Missing autonomy block: {qg_cfg}"
 assert qg_cfg["autonomy"].get("forbid_os_elevation") is True, f"forbid_os_elevation must be True: {qg_cfg['autonomy']}"
+assert isinstance(qg_cfg.get("ultracode"), dict), f"Missing ultracode block: {qg_cfg}"
+assert qg_cfg["ultracode"].get("never_elevate_permissions") is True, f"never_elevate_permissions must be True: {qg_cfg['ultracode']}"
 
 mcp_cfg = json.loads((cfg_dir / "mcp_config.json").read_text(encoding="utf-8"))
 ace_tools = mcp_cfg["mcpServers"]["ace"]["tools"]
-assert ace_tools["media"]["eager"] is False and ace_tools["branch"]["eager"] is False and ace_tools["admin"]["eager"] is False, ace_tools
+assert (
+    ace_tools["media"]["eager"] is False
+    and ace_tools["branch"]["eager"] is False
+    and ace_tools["admin"]["eager"] is False
+    and ace_tools["ultracode"]["eager"] is False
+), ace_tools
 assert sum(1 for v in ace_tools.values() if v.get("eager")) == 6, ace_tools
 
 hooks_cfg = json.loads((cfg_dir / "hooks.json").read_text(encoding="utf-8"))
@@ -1403,6 +1485,7 @@ qg_hooks = hooks_cfg.get("quota-guard", {})
 assert isinstance(qg_hooks.get("Stop"), list) and len(qg_hooks["Stop"]) >= 1, f"Missing Stop hook in hooks.json: {qg_hooks}"
 pre_matchers_all = "|".join(str(e.get("matcher", "")) for e in qg_hooks.get("PreToolUse", []))
 assert "mcp_ace_admin" in pre_matchers_all and "mcp_ace_admin_ui_action" in pre_matchers_all, f"Missing mcp_ace_admin/mcp_ace_admin_ui_action matcher in hooks.json: {pre_matchers_all}"
+assert "mcp_ace_ultracode" in pre_matchers_all and "mcp_ace_ultracode_ui_action" in pre_matchers_all, f"Missing mcp_ace_ultracode/mcp_ace_ultracode_ui_action matcher in hooks.json: {pre_matchers_all}"
 
 plugin_dir = cfg_dir / "plugins" / "antilimity"
 if (plugin_dir / "plugin.json").is_file():
@@ -1426,9 +1509,10 @@ with tempfile.TemporaryDirectory(prefix="antilimity_st_") as td:
     tmp_ace_db = str(tmp_ace_cache / "ace_state.db")
     tmp_json = td_path / "clean_sample.json"
     tmp_json.write_text('{"ok": true}\n', encoding="utf-8")
-    # Default-mode copy of config so hook fast-path tests pass cleanly even when -AutonomyMode admin was selected
+    # Default-mode + UltraCode-OFF copy of config so hook fast-path tests pass cleanly even when -AutonomyMode admin or -UltraCode was selected
     tmp_cfg_obj = json.loads(json.dumps(qg_cfg))
     tmp_cfg_obj.setdefault("autonomy", {})["mode"] = "default"
+    tmp_cfg_obj.setdefault("ultracode", {})["enabled"] = False
     tmp_cfg_path = str(td_path / "selftest_config.json")
     Path(tmp_cfg_path).write_text(json.dumps(tmp_cfg_obj, indent=2) + "\n", encoding="utf-8")
 
@@ -1469,7 +1553,7 @@ with tempfile.TemporaryDirectory(prefix="antilimity_st_") as td:
     r_slp = call_hook("pre_tool", {"conversationId": test_cid, "toolCall": {"name": "run_command", "args": {"CommandLine": "Start-Sleep -Seconds 5"}}}, native=True)
     assert r_slp.get("decision") == "deny", f"sleep guard failed: {r_slp}"
 
-    # Live stdio JSON-RPC check of ace_mcp.py + 6 eager tools (<= 3,316 B) + MCP App resource + ACE-VM sandbox
+    # Live stdio JSON-RPC check of ace_mcp.py + 6 eager tools (<= 3,316 B) + lazy ultracode + MCP App resource + ACE-VM sandbox
     p = subprocess.Popen(
         [py_exe, "-u", "-B", str(scripts_dir / "ace_mcp.py")],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -1498,8 +1582,8 @@ with tempfile.TemporaryDirectory(prefix="antilimity_st_") as td:
     assert init_r.get("serverInfo", {}).get("version") == expected_ver, init_r
     assert "resources" in init_r.get("capabilities", {}), init_r
     names = {t["name"] for t in tools}
-    assert {"read", "grep", "exec", "memory", "media", "graph", "vm", "branch", "admin", "admin_ui_action"}.issubset(names), names
-    eager_tools = [t for t in tools if t["name"] not in ("branch", "media", "admin", "admin_ui_action")]
+    assert {"read", "grep", "exec", "memory", "media", "graph", "vm", "branch", "admin", "ultracode", "admin_ui_action"}.issubset(names), names
+    eager_tools = [t for t in tools if t["name"] not in ("branch", "media", "admin", "ultracode", "admin_ui_action")]
     assert len(eager_tools) == 6, [t["name"] for t in eager_tools]
     eager_bytes = len(json.dumps(eager_tools, separators=(",", ":")).encode("utf-8"))
     assert eager_bytes <= 3316, f"Expected <= 3316 B for 6 eager tools, got {eager_bytes}"
@@ -1532,7 +1616,7 @@ if ($nextPreinstallPtr) {
     Write-Utf8NoBom $preinstallPtrPath $nextPreinstallPtr
 }
 Write-Utf8NoBom $lastPtrPath $BackupDir
-Write-Ok "Self-test passed 100% (0 BOM, isolated ACE_CACHE_DIR & state.db, live MCP [6 eager <= 3,316 B], ACE-VM)!"
+Write-Ok "Self-test passed 100% (0 BOM, isolated ACE_CACHE_DIR & state.db, live MCP [6 eager <= 3,316 B + lazy ultracode], ACE-VM)!"
 } catch {
     $errMsg = $_.Exception.Message
     Write-Err "Installation failed:`n$errMsg"
@@ -1576,11 +1660,12 @@ if (-not $NoRestart -and -not $NonInteractive) {
     }
 }
 
-$engineLabel = if ($UseNativeFast) { "Native C++20 (<= 14 ms, 3 OS DLLs, WAL v11 + Stop hook) + Python -S -B" } else { "Python -S -B (portable fallback)" }
+$engineLabel = if ($UseNativeFast) { "Native C++20 (<= 14 ms, 3 OS DLLs, WAL v12 + Stop hook) + Python -S -B" } else { "Python -S -B (portable fallback)" }
 $ffLabel     = if ($FfmpegExe) { "ACTIVE (ffmpeg found)" } else { "Optional (install via: winget install Gyan.FFmpeg)" }
 $modeLabel   = if ($Profile -eq "engineer") { "[2] Full Engineering Profile (Root-Cause First & Ground-Truth rules, no persona)" } else { "[1] Clean Engine (pure optimization & semantic tools, zero persona)" }
 $autoRootNote = if ($AdminRoot) { " (locked: $AdminRoot)" } else { "" }
-$autoLabel    = if (-not [string]::IsNullOrWhiteSpace($AutonomyMode)) { "$AutonomyMode$autoRootNote" } else { "default (switch anytime via Admin Mode UI panel, /admin, or admin.bat)" }
+$autoLabel    = if (-not [string]::IsNullOrWhiteSpace($AutonomyMode)) { "$AutonomyMode$autoRootNote" } else { "default (switch anytime via Control Panel UI, /admin, or admin.bat)" }
+$ucLabel      = if ($UltraCode) { "ON (orthogonal intelligence & orchestration layer, SEC-12)" } else { "OFF (toggle anytime via Control Panel UI, /ultracode, or ultracode.bat)" }
 $rsNote      = if ($Restarted) { "Antigravity has been restarted — AntiLimity v$AntiLimityVersion is active!" } else { "Restart Antigravity (or run MCP Refresh) to activate AntiLimity v$AntiLimityVersion." }
 
 $summary = @"
@@ -1588,8 +1673,9 @@ AntiLimity v$AntiLimityVersion installed successfully!
 
   Profile     : $modeLabel
   Autonomy    : $autoLabel
-  MCP Server  : ON (6 eager <= 3,316 B + 3 lazy media/branch/admin + MCP App UI)
-  Plugin      : plugins\antilimity\ (/admin skill + Admin Mode panel, zero duplicates)
+  UltraCode   : $ucLabel
+  MCP Server  : ON (6 eager <= 3,316 B + 4 lazy media/branch/admin/ultracode + MCP App UI)
+  Plugin      : plugins\antilimity\ (/admin + /ultracode skills + unified panel, zero duplicates)
   AST Indexer : $TsStatus
   Hook Engine : $engineLabel
   Media Sheets: $ffLabel
@@ -1599,6 +1685,7 @@ AntiLimity v$AntiLimityVersion installed successfully!
 $rsNote
 
 Admin CLI   : admin.bat
+UltraCode   : ultracode.bat
 Health check: doctor.bat
 Quota audit : check_quota_audit.bat
 1-click undo: uninstall.bat

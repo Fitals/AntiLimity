@@ -1,31 +1,36 @@
 #!/usr/bin/env python3
-"""AntiLimity v0.1.2 (ACE) — Persistent Multi-Threaded Local Stdio MCP Server.
+"""AntiLimity v0.1.3 (ACE) — Persistent Multi-Threaded Local Stdio MCP Server.
 
 Zero external dependencies (Python 3.10-3.14 stdlib + optional vendored Tree-sitter via ace_common).
 Verified against Antigravity (`language_server.exe`):
   - Transport: strictly newline-delimited single-line UTF-8 JSON-RPC 2.0 on stdin/stdout (`b"\\n"`).
   - Raw tool names: "read", "grep", "exec", "memory", "graph", "vm" (6 eager, 3,294 B <= 3,316 B)
-    + "media", "branch" (2 lazy) -> exposed as `mcp_ace_<name>`.
+    + "media", "branch", "admin" (3 lazy) + "admin_ui_action" (1 app-only) -> exposed as `mcp_ace_<name>`.
+  - Standalone `--admin-only` mode exposes strictly ["admin", "admin_ui_action"] (0 eager tools).
+  - Official MCP App UI resource (`resources/list`, `resources/read`): `ui://antilimity/admin-panel.html`
+    (`text/html;profile=mcp-app`, `prefersBorder: false`, default-deny CSP).
   - Belt-and-suspenders eager loading: `_meta: {"antigravity/alwaysLoad": true}` + `mcp_config.json`.
   - Auto-scoping via `params._meta["antigravity.google/*"]` across root, subagents, swarm, and workflows.
   - Lock-free `BufferedAceStatePool` + ref-counted `HotRepoCacheRegistry.checkout()` + Win32 watcher.
-  - Multi-threaded `ThreadPoolExecutor(8)` + `stdout_lock` + `notifications/cancelled` process-tree kill.
+  - Bounded deterministic `_BoundedWorkerPool(8)` + `stdout_lock` + `notifications/cancelled` process-tree kill.
   - Strict UTF-8 text cap <= 9,600 B (under Antigravity's 10,240 B ceiling) across ALL tools.
   - Zero-spill PCSC v2.2 SHA-256 handoffs (`<= 9,200 B`) & task-scoped Repo World Model 2.0 (`<= 2,500 B`).
 """
 
 from __future__ import annotations
 
+import argparse
 import atexit
 import base64
-import concurrent.futures
 import contextlib
 import datetime
 import hashlib
+import hmac
 import inspect
 import json
 import os
 import re
+import secrets
 import shutil
 import sqlite3
 import subprocess
@@ -33,8 +38,8 @@ import sys
 import threading
 import time
 import uuid
-from collections import Counter
-from typing import Any, Iterator, Optional
+from collections import Counter, deque
+from typing import Any, Callable, Iterator, Optional
 
 SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPTS_DIR not in sys.path:
@@ -56,12 +61,21 @@ LEGACY_PID_FILE_PATH = os.path.join(CACHE_DIR, "ace_mcp.pid")
 
 SUPPORTED_PROTOCOLS = {
     "2026-07-28",
+    "2026-01-26",
     "2025-11-25",
     "2025-06-18",
     "2025-03-26",
     "2024-11-05",
 }
 DEFAULT_PROTOCOL = "2025-03-26"
+
+ADMIN_PANEL_URI = "ui://antilimity/admin-panel.html"
+ADMIN_PANEL_MIME = "text/html;profile=mcp-app"
+ADMIN_PANEL_MAX_BYTES = 10 * 1024 * 1024  # 10 MiB Antigravity MCP App resource ceiling
+ADMIN_STRUCTURED_MAX_BYTES = 8_400
+_ADMIN_ONLY_TOOL_NAMES = frozenset({"admin", "admin_ui_action"})
+_UI_NONCE_PLACEHOLDER = "__ANTILIMITY_UI_NONCE__"
+_UI_NONCE: str = secrets.token_hex(16)
 
 MAX_MCP_UTF8_BYTES = ace_common.MAX_MCP_UTF8_BYTES  # 9,600 UTF-8 bytes (<10,240 B Antigravity cap)
 TEXT_HARD_CAP = MAX_MCP_UTF8_BYTES  # Backward-compatible alias
@@ -1540,14 +1554,18 @@ def _tool_exec(args: dict[str, Any], meta: dict[str, Any], req_id_key: str) -> l
         if "branch_id" in pv_init_params:
             pv_kwargs["branch_id"] = branch_id
         pv = ace_vm.AtomicPatchAndVerify(**pv_kwargs)
-        res = pv.apply(
-            edits=edits,
-            cmd=cmd_arg,
-            auto_check=True,
-            rollback_on_fail=True,
-            timeout=timeout,
-            is_ro_subagent=is_ro,
-        )
+        apply_params = _get_callable_params(pv.apply)
+        apply_kwargs: dict[str, Any] = {
+            "edits": edits,
+            "cmd": cmd_arg,
+            "auto_check": True,
+            "rollback_on_fail": True,
+            "timeout": timeout,
+            "is_ro_subagent": is_ro,
+        }
+        if "cid" in apply_params:
+            apply_kwargs["cid"] = str(meta.get("cid") or meta.get("root_cid") or "")
+        res = pv.apply(**apply_kwargs)
         if res.get("ok"):
             is_dry_run = bool(res.get("dry_run"))
             if not is_dry_run:
@@ -1576,9 +1594,11 @@ def _tool_exec(args: dict[str, Any], meta: dict[str, Any], req_id_key: str) -> l
                 _invalidate_repo_manifest_cache(repo_root, changed_rels=changed_rels)
 
             tag_hdr = "PATCH_VERIFY DRY_RUN OK" if is_dry_run else "PATCH_VERIFY OK"
+            admin_chk = str(res.get("admin_checkpoint_id") or "").strip()
+            admin_chk_tag = f" admin_chk={admin_chk}" if admin_chk else ""
             lines_out = [
                 f"{tag_hdr} files={res.get('files_touched', 0)} rc={res.get('verify_rc')} "
-                f"apply_ms={res.get('apply_ms')} verify_ms={res.get('verify_ms')} branch={branch_id or 'none'}"
+                f"apply_ms={res.get('apply_ms')} verify_ms={res.get('verify_ms')} branch={branch_id or 'none'}{admin_chk_tag}"
             ]
             if res.get("cow_staged_files"):
                 lines_out.append("  cow_staged: " + ", ".join(res["cow_staged_files"]))
@@ -2739,6 +2759,8 @@ def _tool_branch(args: dict[str, Any], meta: dict[str, Any]) -> list[dict[str, A
     if conflict_mode not in ("fail", "markers"):
         conflict_mode = ""
 
+    cid_eff = str(meta.get("cid") or meta.get("root_cid") or "")
+
     if act == "verify" and bid and (auto_merge or hasattr(ace_branch, "verify_and_maybe_merge")):
         vmm_fn = getattr(ace_branch, "verify_and_maybe_merge", None)
         if callable(vmm_fn):
@@ -2754,6 +2776,8 @@ def _tool_branch(args: dict[str, Any], meta: dict[str, Any]) -> list[dict[str, A
                 vmm_kwargs["dry_run"] = bool(args.get("dry_run", False))
             if conflict_mode and "conflict_mode" in vmm_params:
                 vmm_kwargs["conflict_mode"] = conflict_mode
+            if cid_eff and "cid" in vmm_params:
+                vmm_kwargs["cid"] = cid_eff
             res = vmm_fn(bid, **vmm_kwargs)
         else:
             vres = ace_branch.run_branch_verify(bid, verify_cmd=v_cmd or None, timeout=timeout)
@@ -2764,6 +2788,8 @@ def _tool_branch(args: dict[str, Any], meta: dict[str, Any]) -> list[dict[str, A
                     mb_kw["dry_run"] = bool(args.get("dry_run", False))
                 if conflict_mode and "conflict_mode" in mb_params:
                     mb_kw["conflict_mode"] = conflict_mode
+                if cid_eff and "cid" in mb_params:
+                    mb_kw["cid"] = cid_eff
                 mres = ace_branch.merge_branch(bid, **mb_kw)
                 res = {
                     "ok": bool(mres.get("ok")),
@@ -2793,6 +2819,8 @@ def _tool_branch(args: dict[str, Any], meta: dict[str, Any]) -> list[dict[str, A
         }
         if conflict_mode and "conflict_mode" in mb_params:
             mb_kwargs["conflict_mode"] = conflict_mode
+        if cid_eff and "cid" in mb_params:
+            mb_kwargs["cid"] = cid_eff
         if v_cmd:
             if "verify_cmd" in mb_params:
                 mb_kwargs["verify_cmd"] = v_cmd
@@ -2827,7 +2855,239 @@ def _tool_branch(args: dict[str, Any], meta: dict[str, Any]) -> list[dict[str, A
     return [{"type": "text", "text": _clamp_text(text, cap=MAX_MCP_UTF8_BYTES, meta=meta, label=f"branch:{act}")}]
 
 
-# -------------------- MCP TOOL DEFINITIONS (6 Eager = 3,294 B <= 3,316 B + 2 Lazy) --------------------
+# -------------------- ADMIN MODE MCP APP RESOURCES & TOOLS --------------------
+def _resolve_admin_panel_html_path() -> str | None:
+    """Resolve payload/ui/admin_panel.html across env override, installed layout, and repo layout."""
+    env_override = str(os.environ.get("ANTILIMITY_ADMIN_UI_HTML") or "").strip()
+    candidates = [
+        env_override,
+        os.path.join(SCRIPTS_DIR, "ui", "admin_panel.html"),
+        os.path.join(os.path.dirname(SCRIPTS_DIR), "ui", "admin_panel.html"),
+    ]
+    for cand in candidates:
+        if cand and os.path.isfile(cand):
+            return os.path.abspath(cand)
+    return None
+
+
+def _read_admin_panel_html() -> str | None:
+    path = _resolve_admin_panel_html_path()
+    if not path:
+        return None
+    try:
+        st = os.stat(path)
+        if st.st_size <= 0 or st.st_size >= ADMIN_PANEL_MAX_BYTES:
+            return None
+        with open(path, "r", encoding="utf-8") as fh:
+            return fh.read()
+    except OSError as exc:
+        _log_err(f"admin_panel.html read failed ({path}): {exc}")
+        return None
+
+
+def _list_mcp_resources() -> list[dict[str, Any]]:
+    return [
+        {
+            "uri": ADMIN_PANEL_URI,
+            "name": "Admin Mode",
+            "description": (
+                f"AntiLimity v{ACE_VERSION} interactive 5-mode autonomy panel, "
+                "workspace scope lock, checkpoints, and decision telemetry."
+            ),
+            "mimeType": ADMIN_PANEL_MIME,
+            "_meta": {"ui": {"prefersBorder": False}},
+        }
+    ]
+
+
+def _handle_resources_read(params: dict[str, Any]) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    uri = str(params.get("uri") or "").strip()
+    if uri != ADMIN_PANEL_URI:
+        return None, {"code": -32002, "message": f"Resource not found: {uri}"}
+    html_text = _read_admin_panel_html()
+    if not html_text:
+        return None, {"code": -32002, "message": f"Admin UI resource unavailable: {uri}"}
+    if _UI_NONCE_PLACEHOLDER in html_text:
+        html_text = html_text.replace(_UI_NONCE_PLACEHOLDER, _UI_NONCE)
+    return {
+        "contents": [
+            {
+                "uri": ADMIN_PANEL_URI,
+                "mimeType": ADMIN_PANEL_MIME,
+                "text": html_text,
+                "_meta": {"ui": {"prefersBorder": False}},
+            }
+        ]
+    }, None
+
+
+def _build_admin_meta(meta: dict[str, Any]) -> dict[str, Any]:
+    call_meta = dict(meta)
+    call_meta.setdefault("ace_db", STATE_DB_PATH)
+    return call_meta
+
+
+def _json_utf8_len(obj: Any) -> int:
+    return len(json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8", errors="replace"))
+
+
+def _trim_str(val: Any, max_chars: int) -> str:
+    s = str(val or "")
+    if len(s) <= max_chars:
+        return s
+    return s[: max(0, max_chars - 3)] + "..."
+
+
+def _clamp_admin_structured(
+    structured: dict[str, Any] | None,
+    max_bytes: int = ADMIN_STRUCTURED_MAX_BYTES,
+) -> dict[str, Any] | None:
+    """Enforce strict UTF-8 byte ceiling on structuredContent without breaking JSON schema."""
+    if not isinstance(structured, dict):
+        return structured
+    if _json_utf8_len(structured) <= max_bytes:
+        return structured
+
+    out: dict[str, Any] = json.loads(json.dumps(structured, ensure_ascii=False))
+    out["truncated"] = True
+
+    # Stage 1: compact verbose fields inside history lists and cap list sizes
+    if isinstance(out.get("decisions"), list):
+        trimmed_decs: list[dict[str, Any]] = []
+        for d in out["decisions"][:20]:
+            if isinstance(d, dict):
+                nd = dict(d)
+                nd["title"] = _trim_str(nd.get("title"), 96)
+                nd["choice"] = _trim_str(nd.get("choice"), 96)
+                nd["rationale"] = _trim_str(nd.get("rationale"), 140)
+                if "alternatives_json" in nd:
+                    nd["alternatives_json"] = _trim_str(nd.get("alternatives_json"), 120)
+                if "affected_files_json" in nd:
+                    nd["affected_files_json"] = _trim_str(nd.get("affected_files_json"), 120)
+                trimmed_decs.append(nd)
+        out["decisions"] = trimmed_decs
+
+    if isinstance(out.get("checkpoints"), list):
+        trimmed_chks: list[dict[str, Any]] = []
+        for c in out["checkpoints"][:20]:
+            if isinstance(c, dict):
+                nc = {k: v for k, v in c.items() if k != "manifest_json"}
+                nc["label"] = _trim_str(nc.get("label"), 64)
+                nc["trigger_reason"] = _trim_str(nc.get("trigger_reason"), 48)
+                trimmed_chks.append(nc)
+        out["checkpoints"] = trimmed_chks
+
+    if isinstance(out.get("recoveries"), list):
+        trimmed_recs: list[dict[str, Any]] = []
+        for r in out["recoveries"][:20]:
+            if isinstance(r, dict):
+                nr = dict(r)
+                nr["error_excerpt"] = _trim_str(nr.get("error_excerpt"), 120)
+                nr["action_taken"] = _trim_str(nr.get("action_taken"), 120)
+                trimmed_recs.append(nr)
+        out["recoveries"] = trimmed_recs
+
+    if _json_utf8_len(out) <= max_bytes:
+        return out
+
+    # Stage 2: pop oldest entries from the longest list until under budget
+    list_keys = ("decisions", "recoveries", "checkpoints")
+    while _json_utf8_len(out) > max_bytes:
+        longest_key = ""
+        longest_len = 0
+        for lk in list_keys:
+            lv = out.get(lk)
+            if isinstance(lv, list) and len(lv) > longest_len:
+                longest_len = len(lv)
+                longest_key = lk
+        if not longest_key:
+            break
+        out[longest_key].pop()
+
+    if _json_utf8_len(out) <= max_bytes:
+        return out
+
+    # Stage 3: shrink immutable_protected_paths and verbose session/action_result fields
+    if isinstance(out.get("immutable_protected_paths"), list):
+        while out["immutable_protected_paths"] and _json_utf8_len(out) > max_bytes:
+            out["immutable_protected_paths"].pop()
+    if isinstance(out.get("session"), dict) and _json_utf8_len(out) > max_bytes:
+        for sk in ("last_error_summary", "goal_summary", "detected_verify_cmd"):
+            if sk in out["session"]:
+                out["session"][sk] = _trim_str(out["session"].get(sk), 80)
+    if isinstance(out.get("action_result"), dict) and _json_utf8_len(out) > max_bytes:
+        ar = out["action_result"]
+        if "error" in ar:
+            ar["error"] = _trim_str(ar.get("error"), 240)
+        for rk in ("restored_files", "removed_files", "skipped_large_files"):
+            if isinstance(ar.get(rk), list) and len(ar[rk]) > 10:
+                ar[rk] = ar[rk][:10]
+
+    if _json_utf8_len(out) <= max_bytes:
+        return out
+
+    # Stage 4: minimal guaranteed-valid fallback strictly <= max_bytes
+    minimal: dict[str, Any] = {
+        "ok": bool(out.get("ok", True)),
+        "version": str(out.get("version") or ACE_VERSION),
+        "mode": str(out.get("mode") or "default"),
+        "truncated": True,
+        "telemetry": out.get("telemetry") if isinstance(out.get("telemetry"), dict) else {},
+        "checkpoints": [],
+        "decisions": [],
+        "recoveries": [],
+    }
+    if isinstance(out.get("autonomy"), dict):
+        a = out["autonomy"]
+        minimal["autonomy"] = {
+            "mode": str(a.get("mode") or minimal["mode"]),
+            "authorized_roots": [str(x) for x in (a.get("authorized_roots") or [])[:8]],
+            "forbid_os_elevation": True,
+            "contract_epoch": int(a.get("contract_epoch") or 1),
+        }
+    if isinstance(out.get("action_result"), dict):
+        minimal["action_result"] = {
+            "ok": bool(out["action_result"].get("ok", True)),
+            "error": _trim_str(out["action_result"].get("error"), 200),
+        } if out["action_result"].get("error") else {"ok": bool(out["action_result"].get("ok", True))}
+    if out.get("error"):
+        minimal["error"] = _trim_str(out.get("error"), 200)
+    return minimal
+
+
+def _enrich_admin_structured(structured: dict[str, Any] | None, meta: dict[str, Any]) -> dict[str, Any] | None:
+    out = structured
+    if isinstance(structured, dict) and "workspace_paths" not in structured:
+        ws = [str(p) for p in (meta.get("workspace_paths") or []) if p]
+        if ws:
+            out = dict(structured)
+            out["workspace_paths"] = ws
+    return _clamp_admin_structured(out, max_bytes=ADMIN_STRUCTURED_MAX_BYTES)
+
+
+def _tool_admin(args: dict[str, Any], meta: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+    import ace_admin
+    content, structured = ace_admin.handle_admin_tool(args, _build_admin_meta(meta))
+    return content, _enrich_admin_structured(structured, meta)
+
+
+def _tool_admin_ui_action(
+    args: dict[str, Any], meta: dict[str, Any]
+) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+    raw_nonce = args.get("_ui_nonce") if isinstance(args, dict) else None
+    if not isinstance(raw_nonce, str) or not raw_nonce or not hmac.compare_digest(raw_nonce, _UI_NONCE):
+        err_reason = "SEC-11E: missing or invalid _ui_nonce for app-only admin_ui_action."
+        return (
+            [{"type": "text", "text": f"ERROR: {err_reason}"}],
+            {"ok": False, "error": err_reason, "action_result": {"ok": False, "error": err_reason}},
+        )
+    import ace_admin
+    clean_args = {k: v for k, v in args.items() if k != "_ui_nonce"}
+    content, structured = ace_admin.handle_admin_ui_action(clean_args, _build_admin_meta(meta))
+    return content, _enrich_admin_structured(structured, meta)
+
+
+# -------------------- MCP TOOL DEFINITIONS (6 Eager = 3,294 B <= 3,316 B + 3 Lazy + 1 App-Only) --------------------
 TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "read",
@@ -2982,10 +3242,121 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "required": ["action"],
         },
     },
+    {
+        "name": "admin",
+        "description": "AntiLimity Admin Mode control panel, workspace scope lock, checkpoints, rollback, decision ledger, and recovery status.",
+        "_meta": {
+            "ui": {
+                "resourceUri": ADMIN_PANEL_URI,
+                "visibility": ["model", "app"],
+            },
+            "com.google.antigravity/ui": {
+                "entrypoints": [
+                    {"type": "aux_pane", "title": "Admin Mode"},
+                    {"type": "global", "title": "Admin Mode"},
+                ]
+            },
+        },
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["status", "set_mode", "set_scope", "checkpoint", "rollback", "decide", "recover", "audit", "ui"]},
+                "mode": {"type": "string", "enum": ["request_review", "default", "auto", "turbo", "admin"]},
+                "root": {"type": "string"},
+                "label": {"type": "string"},
+                "paths": {"type": "array", "items": {"type": "string"}},
+                "checkpoint_id": {"type": "string"},
+                "kind": {"type": "string", "enum": ["sha256_snapshot", "cow_branch"]},
+                "title": {"type": "string"},
+                "choice": {"type": "string"},
+                "alternatives": {"type": "array", "items": {"type": "string"}},
+                "rationale": {"type": "string"},
+                "affected_files": {"type": "array", "items": {"type": "string"}},
+                "reversible": {"type": "boolean"},
+                "error_sig": {"type": "string"},
+                "error_kind": {"type": "string"},
+                "error_excerpt": {"type": "string"},
+                "authorized_roots": {"type": "array", "items": {"type": "string"}},
+                "add_roots": {"type": "array", "items": {"type": "string"}},
+                "remove_roots": {"type": "array", "items": {"type": "string"}},
+                "protected_paths": {"type": "array", "items": {"type": "string"}},
+                "add_protected": {"type": "array", "items": {"type": "string"}},
+                "remove_protected": {"type": "array", "items": {"type": "string"}},
+                "allow_local_git": {"type": "boolean"},
+                "require_consent_for_external_push": {"type": "boolean"},
+                "auto_checkpoint_enabled": {"type": "boolean"},
+                "max_auto_recovery_attempts": {"type": "integer"},
+                "auto_verify_toolchain": {"type": "boolean"},
+                "max_auto_nudges_per_turn": {"type": "integer"},
+                "include_new_files": {"type": "boolean"},
+                "limit": {"type": "integer"},
+            },
+        },
+    },
+    {
+        "name": "admin_ui_action",
+        "description": "Internal UI bridge action for AntiLimity Admin Mode panel.",
+        "_meta": {
+            "ui": {
+                "resourceUri": ADMIN_PANEL_URI,
+                "visibility": ["app"],
+            },
+        },
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["get_state", "set_mode", "set_scope", "update_policy", "create_checkpoint", "rollback_checkpoint", "record_decision", "revert_decision", "reset_recovery"]},
+                "mode": {"type": "string", "enum": ["request_review", "default", "auto", "turbo", "admin"]},
+                "root": {"type": "string"},
+                "authorized_roots": {"type": "array", "items": {"type": "string"}},
+                "add_roots": {"type": "array", "items": {"type": "string"}},
+                "remove_roots": {"type": "array", "items": {"type": "string"}},
+                "protected_paths": {"type": "array", "items": {"type": "string"}},
+                "add_protected": {"type": "array", "items": {"type": "string"}},
+                "remove_protected": {"type": "array", "items": {"type": "string"}},
+                "allow_local_git": {"type": "boolean"},
+                "require_consent_for_external_push": {"type": "boolean"},
+                "auto_checkpoint_enabled": {"type": "boolean"},
+                "max_auto_recovery_attempts": {"type": "integer"},
+                "auto_verify_toolchain": {"type": "boolean"},
+                "max_auto_nudges_per_turn": {"type": "integer"},
+                "label": {"type": "string"},
+                "paths": {"type": "array", "items": {"type": "string"}},
+                "kind": {"type": "string", "enum": ["sha256_snapshot", "cow_branch"]},
+                "checkpoint_id": {"type": "string"},
+                "decision_id": {"type": "string"},
+                "include_new_files": {"type": "boolean"},
+                "title": {"type": "string"},
+                "choice": {"type": "string"},
+                "alternatives": {"type": "array", "items": {"type": "string"}},
+                "rationale": {"type": "string"},
+                "affected_files": {"type": "array", "items": {"type": "string"}},
+                "reversible": {"type": "boolean"},
+                "limit": {"type": "integer"},
+                "_ui_nonce": {"type": "string"},
+            },
+        },
+    },
 ]
 
 
-def _handle_tool_call(req_id: Any, params: dict[str, Any]) -> None:
+def _get_tool_definitions(admin_only: bool = False) -> list[dict[str, Any]]:
+    if admin_only:
+        return [t for t in TOOL_DEFINITIONS if t["name"] in _ADMIN_ONLY_TOOL_NAMES]
+    return TOOL_DEFINITIONS
+
+
+def _handle_tool_call(
+    req_id: Any,
+    params: dict[str, Any],
+    admin_only: bool = False,
+    on_response_ready: Optional[Callable[[], None]] = None,
+) -> None:
+    def _emit_response(payload: dict[str, Any]) -> None:
+        if on_response_ready is not None:
+            on_response_ready()
+        _write_json_line(payload)
+
     tool_name = str(params.get("name") or "")
     tool_args = params.get("arguments")
     if not isinstance(tool_args, dict):
@@ -2993,6 +3364,15 @@ def _handle_tool_call(req_id: Any, params: dict[str, Any]) -> None:
     meta = _extract_meta(params)
     req_id_key = str(req_id)
 
+    if admin_only and tool_name not in _ADMIN_ONLY_TOOL_NAMES:
+        _emit_response({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {"code": -32601, "message": f"Unknown tool: {tool_name}"},
+        })
+        return
+
+    structured: dict[str, Any] | None = None
     try:
         if tool_name == "read":
             content = _tool_read(tool_args, meta)
@@ -3010,8 +3390,12 @@ def _handle_tool_call(req_id: Any, params: dict[str, Any]) -> None:
             content = _tool_vm(tool_args, meta)
         elif tool_name == "branch":
             content = _tool_branch(tool_args, meta)
+        elif tool_name == "admin":
+            content, structured = _tool_admin(tool_args, meta)
+        elif tool_name == "admin_ui_action":
+            content, structured = _tool_admin_ui_action(tool_args, meta)
         else:
-            _write_json_line({
+            _emit_response({
                 "jsonrpc": "2.0",
                 "id": req_id,
                 "error": {"code": -32601, "message": f"Unknown tool: {tool_name}"},
@@ -3030,6 +3414,7 @@ def _handle_tool_call(req_id: Any, params: dict[str, Any]) -> None:
             tool_name == "memory"
             and str(tool_args.get("action") or "").strip().lower() == "brief"
         )
+        is_admin_tool = tool_name in _ADMIN_ONLY_TOOL_NAMES
         raw_scope_low = str(tool_args.get("scope") or "").strip().lower()
         is_repo_brief = is_no_spill_brief and (raw_scope_low == "repo" or raw_scope_low.startswith("repo:"))
         for item in content:
@@ -3046,7 +3431,7 @@ def _handle_tool_call(req_id: Any, params: dict[str, Any]) -> None:
                         cap=eff_cap,
                         meta=meta,
                         label=f"{tool_name}:out",
-                        allow_spill=(not is_handle_read and not is_no_spill_brief),
+                        allow_spill=(not is_handle_read and not is_no_spill_brief and not is_admin_tool),
                     )
 
         is_err = (
@@ -3054,10 +3439,13 @@ def _handle_tool_call(req_id: Any, params: dict[str, Any]) -> None:
             and content[0].get("type") == "text"
             and str(content[0].get("text", "")).startswith("ERROR:")
         )
-        _write_json_line({
+        result_obj: dict[str, Any] = {"content": content, "isError": is_err}
+        if structured is not None:
+            result_obj["structuredContent"] = _clamp_admin_structured(structured, max_bytes=ADMIN_STRUCTURED_MAX_BYTES)
+        _emit_response({
             "jsonrpc": "2.0",
             "id": req_id,
-            "result": {"content": content, "isError": is_err},
+            "result": result_obj,
         })
     except Exception as exc:
         _log_err(f"tool {tool_name} exception: {str(exc)[:600]}")
@@ -3072,17 +3460,107 @@ def _handle_tool_call(req_id: Any, params: dict[str, Any]) -> None:
             )
         except Exception:
             err_text = err_raw.encode("utf-8", errors="replace")[:MAX_MCP_UTF8_BYTES].decode("utf-8", errors="ignore")
-        _write_json_line({
+        _emit_response({
             "jsonrpc": "2.0",
             "id": req_id,
             "result": {"content": [{"type": "text", "text": err_text}], "isError": True},
         })
 
 
-def _handle_tool_call_tracked(req_id: Any, params: dict[str, Any]) -> None:
+class _BoundedWorkerPool:
+    """Deterministic bounded daemon worker pool preventing sequential-RPC thread creep.
+
+    Tracks `in_flight` (incremented on submit, decremented RIGHT BEFORE `_write_json_line`
+    flushes the response, with `try/finally` safety) and spawns a new daemon worker thread
+    ONLY when `in_flight > active_workers` (up to `max_workers`). Sequential 1-at-a-time
+    RPCs deterministically reuse Worker #1 (zero spurious per-thread SQLite handle creep),
+    while genuinely concurrent overlapping RPCs parallelize cleanly up to `max_workers`.
+    """
+
+    def __init__(self, max_workers: int = 8, thread_name_prefix: str = "ace_mcp") -> None:
+        self._max_workers = max(1, int(max_workers))
+        self._prefix = thread_name_prefix
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._queue: deque[tuple[Callable[..., Any], tuple[Any, ...]]] = deque()
+        self._workers: list[threading.Thread] = []
+        self._in_flight = 0
+        self._closed = False
+
+    def submit(self, fn: Callable[..., Any], *args: Any) -> None:
+        spawn_thread: Optional[threading.Thread] = None
+        with self._cond:
+            if self._closed:
+                raise RuntimeError("Worker pool is shut down")
+            self._in_flight += 1
+            self._queue.append((fn, args))
+            active_workers = len(self._workers)
+            if self._in_flight > active_workers and active_workers < self._max_workers:
+                t = threading.Thread(
+                    target=self._worker_loop,
+                    name=f"{self._prefix}_{active_workers}",
+                    daemon=True,
+                )
+                self._workers.append(t)
+                spawn_thread = t
+            self._cond.notify()
+        if spawn_thread is not None:
+            spawn_thread.start()
+
+    def _decrement_in_flight(self) -> None:
+        with self._cond:
+            self._in_flight = max(0, self._in_flight - 1)
+
+    def _worker_loop(self) -> None:
+        while True:
+            with self._cond:
+                while not self._queue and not self._closed:
+                    self._cond.wait()
+                if not self._queue and self._closed:
+                    return
+                fn, args = self._queue.popleft()
+            released = False
+
+            def _mark_ready() -> None:
+                nonlocal released
+                if not released:
+                    released = True
+                    self._decrement_in_flight()
+
+            try:
+                fn(*args, on_response_ready=_mark_ready)
+            except Exception as exc:
+                _log_err(f"worker pool task exception: {str(exc)[:600]}")
+            finally:
+                _mark_ready()
+
+    def shutdown(self, wait: bool = True, cancel_pending: bool = False, timeout: float = 5.0) -> None:
+        with self._cond:
+            self._closed = True
+            if cancel_pending:
+                dropped = len(self._queue)
+                self._queue.clear()
+                self._in_flight = max(0, self._in_flight - dropped)
+            workers = list(self._workers)
+            self._cond.notify_all()
+        if wait:
+            deadline = time.monotonic() + max(0.0, float(timeout))
+            for t in workers:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                t.join(timeout=rem)
+
+
+def _handle_tool_call_tracked(
+    req_id: Any,
+    params: dict[str, Any],
+    admin_only: bool = False,
+    on_response_ready: Optional[Callable[[], None]] = None,
+) -> None:
     global _INFLIGHT_COUNT
     try:
-        _handle_tool_call(req_id, params)
+        _handle_tool_call(req_id, params, admin_only=admin_only, on_response_ready=on_response_ready)
     finally:
         with _INFLIGHT_COND:
             _INFLIGHT_COUNT = max(0, _INFLIGHT_COUNT - 1)
@@ -3090,13 +3568,18 @@ def _handle_tool_call_tracked(req_id: Any, params: dict[str, Any]) -> None:
                 _INFLIGHT_COND.notify_all()
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     global _INFLIGHT_COUNT
+    ap = argparse.ArgumentParser(add_help=False)
+    ap.add_argument("--admin-only", action="store_true", default=False)
+    ns, _unknown = ap.parse_known_args(sys.argv[1:] if argv is None else list(argv))
+    admin_only = bool(ns.admin_only)
+
     _init_state_db()
     _write_pid_file()
     atexit.register(_remove_pid_file)
 
-    executor = concurrent.futures.ThreadPoolExecutor(max_workers=8, thread_name_prefix="ace_mcp")
+    executor = _BoundedWorkerPool(max_workers=8, thread_name_prefix="ace_mcp")
     try:
         stdin_buf = sys.stdin.buffer
         while True:
@@ -3141,20 +3624,38 @@ def main() -> int:
                     "id": req_id,
                     "result": {
                         "protocolVersion": neg_ver,
-                        "capabilities": {"tools": {"listChanged": False}},
+                        "capabilities": {
+                            "tools": {"listChanged": False},
+                            "resources": {"listChanged": False},
+                        },
                         "serverInfo": {"name": "ace", "version": ACE_VERSION},
                     },
                 })
-                _schedule_vm_prewarm()
+                if not admin_only:
+                    _schedule_vm_prewarm()
             elif method == "ping":
                 _write_json_line({"jsonrpc": "2.0", "id": req_id, "result": {}})
+            elif method == "resources/list":
+                _write_json_line({"jsonrpc": "2.0", "id": req_id, "result": {"resources": _list_mcp_resources()}})
+            elif method == "resources/templates/list":
+                _write_json_line({"jsonrpc": "2.0", "id": req_id, "result": {"resourceTemplates": []}})
+            elif method == "resources/read":
+                res_obj, err_obj = _handle_resources_read(params)
+                if err_obj is not None:
+                    _write_json_line({"jsonrpc": "2.0", "id": req_id, "error": err_obj})
+                else:
+                    _write_json_line({"jsonrpc": "2.0", "id": req_id, "result": res_obj})
             elif method == "tools/list":
-                _write_json_line({"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOL_DEFINITIONS}})
+                _write_json_line({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {"tools": _get_tool_definitions(admin_only=admin_only)},
+                })
             elif method == "tools/call":
                 with _INFLIGHT_COND:
                     _INFLIGHT_COUNT += 1
                 try:
-                    executor.submit(_handle_tool_call_tracked, req_id, params)
+                    executor.submit(_handle_tool_call_tracked, req_id, params, admin_only)
                 except Exception:
                     with _INFLIGHT_COND:
                         _INFLIGHT_COUNT = max(0, _INFLIGHT_COUNT - 1)
@@ -3184,15 +3685,7 @@ def main() -> int:
                 _INFLIGHT_COND.wait(timeout=rem)
             workers_drained = (_INFLIGHT_COUNT == 0)
 
-        executor.shutdown(wait=False, cancel_futures=True)
-        # Prevent Python 3.12 concurrent.futures.thread._python_exit atexit from blocking up to 280s on stuck workers
-        try:
-            import concurrent.futures.thread as _cft
-            for t in list(_cft._threads_queues.keys()):
-                if getattr(t, "name", "").startswith("ace_mcp"):
-                    _cft._threads_queues.pop(t, None)
-        except Exception:
-            pass
+        executor.shutdown(wait=workers_drained, cancel_pending=not workers_drained, timeout=5.0)
         if workers_drained:
             try:
                 ace_common.shutdown_all_watchers()

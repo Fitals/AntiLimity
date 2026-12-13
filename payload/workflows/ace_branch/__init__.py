@@ -1,4 +1,4 @@
-"""AntiLimity v0.1.2 (ACE) Branch-and-Merge Native Saved Library Workflow (`workflows/ace_branch`).
+"""AntiLimity v0.1.3 (ACE) Branch-and-Merge Native Saved Library Workflow (`workflows/ace_branch`).
 
 Works identically in BOTH modes:
   1. Native Antigravity Library Workflow (`import ace_branch` via `_LibraryFinder`
@@ -368,7 +368,7 @@ def _build_investigate_prompts(
     tag = _make_jail_tag(branch_id)
     standing = (
         f"{tag}\n"
-        f"You are an isolated READ-ONLY investigation branch ({branch_id}) for AntiLimity v0.1.2 (ACE).\n"
+        f"You are an isolated READ-ONLY investigation branch ({branch_id}) for AntiLimity v0.1.3 (ACE).\n"
         f"RULES:\n"
         f"1. Primary repo (READ-ONLY): {repo_root}\n"
         f"2. NEVER edit, write, or delete any file. Any write attempt is blocked by Path-Jail.\n"
@@ -418,7 +418,7 @@ def _build_implement_prompts(
 
     standing = (
         f"{tag}\n"
-        f"You are an isolated implementation branch ({branch_id}) managed by AntiLimity v0.1.2 (ACE).\n"
+        f"You are an isolated implementation branch ({branch_id}) managed by AntiLimity v0.1.3 (ACE).\n"
         f"MANDATORY RULES:\n"
         f"1. Primary repo (DO NOT MODIFY DIRECTLY): {repo_root}\n"
         f"{iso_rule}\n"

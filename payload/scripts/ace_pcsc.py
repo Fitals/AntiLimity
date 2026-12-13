@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""AntiLimity v0.1.2 Proof-Carrying State Capsule (PCSC v2.2) & Zero-Token Out-of-Band Recovery.
+"""AntiLimity v0.1.3 Proof-Carrying State Capsule (PCSC v2.2) & Zero-Token Out-of-Band Recovery.
 
 Capabilities:
   - pack_handoff(...) / build_pcsc(...): Promote ALL seen_files (`lines`, `symbol`,
@@ -1192,6 +1192,7 @@ def _render_pcsc_v2_markdown(
     artifact_path: str,
     max_tokens: int,
     max_bytes: int = MAX_PCSC_INLINE_BYTES,
+    admin_section: str = "",
 ) -> tuple[str, str, dict[str, Any]]:
     """Assemble PCSC v2.2 Markdown (ZERO duplicate JSON in MD!):
       1. `inline_md`: STRICT HARD <= min(max_bytes, 8,400 B) cutoff (<= 9,200 B brief, 0 `@h:xx` spills!)
@@ -1250,6 +1251,8 @@ def _render_pcsc_v2_markdown(
     }
     if world_model_meta:
         manifest["world_model"] = world_model_meta
+    if admin_section and admin_section.strip():
+        manifest["admin_mode"] = True
 
     now_iso = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     git_hdr = (
@@ -1334,6 +1337,10 @@ def _render_pcsc_v2_markdown(
 
     pref_note = f" (`@base: {common_pref}`)" if common_pref else ""
     extra_sections: list[tuple[str, list[str]]] = []
+    if admin_section and admin_section.strip():
+        adm_lines = [ln for ln in admin_section.strip().splitlines() if ln.strip() and not ln.strip().startswith("## ")]
+        if adm_lines:
+            extra_sections.append(("Admin Mode State", adm_lines))
     if modified_symbols:
         extra_sections.append((f"MODIFIED SYMBOLS ({len(modified_symbols)})", modified_symbols[:12]))
     if open_tasks:
@@ -2097,6 +2104,20 @@ def build_pcsc(
                 seen_mod_syms.add(lbl)
                 modified_symbols.append(lbl)
 
+        admin_section_md = ""
+        try:
+            if ace_common.get_autonomy_mode() == "admin":
+                import ace_admin
+                db_file_str = ace_common._sqlite_db_cache_key(db) or str(_resolve_state_db())
+                admin_section_md = ace_admin.format_pcsc_admin_section(
+                    eff_root,
+                    repo_root=canon_repo,
+                    max_bytes=450,
+                    ace_db=db_file_str,
+                )
+        except Exception:
+            admin_section_md = ""
+
         summary_md, full_capsule_md, manifest = _render_pcsc_v2_markdown(
             ho_id=ho_id,
             root_cid=eff_root,
@@ -2124,6 +2145,7 @@ def build_pcsc(
             artifact_path=artifact_path_str,
             max_tokens=max_tokens,
             max_bytes=min(int(max_bytes or MAX_PCSC_INLINE_BYTES), MAX_PCSC_INLINE_BYTES),
+            admin_section=admin_section_md,
         )
 
         # Atomically write full ~11.8 KB 10-card capsule to disk artifact (with temp fallback on OSError)
@@ -2264,7 +2286,7 @@ def pack_handoff(
     contracts_db_path: str | Path | None = None,
     save: bool = True,
 ) -> dict[str, Any]:
-    """Canonical AntiLimity v0.1.2 PCSC v2.2 pack_handoff entrypoint (strict <= 8,400 B inline + atomic disk artifact)."""
+    """Canonical AntiLimity v0.1.3 PCSC v2.2 pack_handoff entrypoint (strict <= 8,400 B inline + atomic disk artifact)."""
     return build_pcsc(
         root_cid=root_cid,
         repo_root=repo_root,
@@ -3056,7 +3078,7 @@ def format_verify_report(ver: dict[str, Any]) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="AntiLimity v0.1.2 PCSC v2.2 Proof-Carrying State Capsule CLI")
+    ap = argparse.ArgumentParser(description="AntiLimity v0.1.3 PCSC v2.2 Proof-Carrying State Capsule CLI")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p_ext = sub.add_parser("extract", help="Zero-token out-of-band PCSC extraction from a conversation ID")

@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """
-AntiLimity v0.1.2 (QuotaGuard) — Full-Power Zero-Waste Lifecycle Hook Engine
+AntiLimity v0.1.3 (QuotaGuard) — Full-Power Zero-Waste Lifecycle Hook Engine
 
 Uses 100% official public Antigravity hooks (`PreInvocation`, `PreToolUse`,
-`PostInvocation`, `PostToolUse`), a Native C++20 x64 fast-path dispatcher
+`PostInvocation`, `PostToolUse`, `Stop`), a Native C++20 x64 fast-path dispatcher
 (`quota_guard_fast.exe` via Windows built-in `winsqlite3.dll`), and
-self-healing SQLite WAL v10 state (`%TEMP%\\agy_quota_guard\\state.db`) to
-maximize weekly quota longevity at 100% FULL MODEL INTELLIGENCE:
+self-healing SQLite WAL v11 state (`%TEMP%\\agy_quota_guard\\state.db`) to
+maximize weekly quota longevity at 100% FULL MODEL INTELLIGENCE while supporting
+optional Admin Mode autonomous workspace governance (`SEC-11A..11E`, delta-only
+Admin `PreInvocation` context, and bounded `Stop` anti-stall verification gate):
 
   1. PostInvocation Zero-Waste Auto-Park (`terminationBehavior: "terminate"`):
      - Child final `send_message` auto-park (skips unread closing-echo turn).
@@ -47,7 +49,7 @@ from typing import Any, Iterator
 _SCRIPTS_DIR = Path(__file__).resolve().parent
 _GEMINI_HOME = Path(os.environ.get("GEMINI_HOME") or (Path.home() / ".gemini"))
 CONFIG_DIR = _SCRIPTS_DIR.parent
-_ENV_CONFIG = os.environ.get("QUOTA_GUARD_CONFIG", "").strip()
+_ENV_CONFIG = os.environ.get("QUOTA_GUARD_CONFIG", "").strip() or os.environ.get("ACE_ADMIN_CONFIG_PATH", "").strip()
 CONFIG_PATH = Path(_ENV_CONFIG) if _ENV_CONFIG else (CONFIG_DIR / "quota_guard_config.json")
 _ENV_EVENTS = os.environ.get("QUOTA_GUARD_EVENTS_LOG", "").strip()
 EVENTS_LOG = Path(_ENV_EVENTS) if _ENV_EVENTS else (_SCRIPTS_DIR / "quota_guard_events.jsonl")
@@ -405,12 +407,44 @@ def load_config() -> dict[str, Any]:
         "tool_bloat_warn_bytes": 65536,
         "state_db_retention_days": 30,
         "test_overrides": {},
+        "autonomy": {
+            "mode": "default",
+            "authorized_roots": [],
+            "protected_paths": [],
+            "allow_local_git": True,
+            "require_consent_for_external_push": True,
+            "forbid_os_elevation": True,
+            "auto_checkpoint_enabled": True,
+            "max_auto_recovery_attempts": 3,
+            "auto_verify_toolchain": True,
+            "max_auto_nudges_per_turn": 2,
+            "checkpoint_retention_max": 25,
+            "checkpoint_max_bytes_mb": 64,
+            "post_invocation_fallback": False,
+            "contract_epoch": 1,
+            "activated_at": 0,
+            "activated_by": "",
+        },
     }
     try:
         if CONFIG_PATH.exists():
             raw = json.loads(CONFIG_PATH.read_text(encoding="utf-8-sig"))
             if isinstance(raw, dict):
+                raw_auto = raw.get("autonomy")
                 defaults.update(raw)
+                auto_merged = dict(defaults["autonomy"])
+                if isinstance(raw_auto, dict):
+                    auto_merged.update(raw_auto)
+                mode_s = str(auto_merged.get("mode") or "default").strip().lower()
+                if mode_s not in ("request_review", "default", "auto", "turbo", "admin"):
+                    mode_s = "default"
+                auto_merged["mode"] = mode_s
+                auto_merged["forbid_os_elevation"] = True  # Non-overridable invariant
+                auto_merged["max_auto_recovery_attempts"] = max(1, min(10, int(auto_merged.get("max_auto_recovery_attempts", 3))))
+                auto_merged["max_auto_nudges_per_turn"] = max(0, min(4, int(auto_merged.get("max_auto_nudges_per_turn", 2))))
+                auto_merged["checkpoint_retention_max"] = max(1, min(200, int(auto_merged.get("checkpoint_retention_max", 25))))
+                auto_merged["checkpoint_max_bytes_mb"] = max(8, min(512, int(auto_merged.get("checkpoint_max_bytes_mb", 64))))
+                defaults["autonomy"] = auto_merged
     except Exception:
         pass
     return defaults
@@ -429,7 +463,7 @@ def log_event(event: dict[str, Any]) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Atomic Cross-Process SQLite WAL State Store (Schema v10, Self-Healing)
+# Atomic Cross-Process SQLite WAL State Store (Schema v11, Self-Healing)
 # ---------------------------------------------------------------------------
 
 SCHEMA_SQL = """
@@ -582,11 +616,112 @@ CREATE TABLE IF NOT EXISTS tool_waste_stats (
     updated_at INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (cid, tool_name)
 );
+CREATE TABLE IF NOT EXISTS admin_mode_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    mode TEXT NOT NULL DEFAULT 'default'
+        CHECK (mode IN ('request_review','default','auto','turbo','admin')),
+    contract_epoch INTEGER NOT NULL DEFAULT 1,
+    authorized_roots_json TEXT NOT NULL DEFAULT '[]',
+    protected_paths_json TEXT NOT NULL DEFAULT '[]',
+    allow_local_git INTEGER NOT NULL DEFAULT 1,
+    require_consent_for_external_push INTEGER NOT NULL DEFAULT 1,
+    forbid_os_elevation INTEGER NOT NULL DEFAULT 1 CHECK (forbid_os_elevation = 1),
+    auto_checkpoint_enabled INTEGER NOT NULL DEFAULT 1,
+    max_auto_recovery_attempts INTEGER NOT NULL DEFAULT 3,
+    auto_verify_toolchain INTEGER NOT NULL DEFAULT 1,
+    max_auto_nudges_per_turn INTEGER NOT NULL DEFAULT 2,
+    updated_at INTEGER NOT NULL DEFAULT 0,
+    updated_by TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS admin_sessions (
+    cid TEXT PRIMARY KEY,
+    root_cid TEXT NOT NULL DEFAULT '',
+    repo_id TEXT NOT NULL DEFAULT '',
+    repo_root TEXT NOT NULL DEFAULT '',
+    contract_epoch INTEGER NOT NULL DEFAULT 1,
+    phase TEXT NOT NULL DEFAULT 'PLAN'
+        CHECK (phase IN ('PLAN','EXECUTE','VERIFY','RECOVER','COMPLETE','BLOCKED')),
+    goal_summary TEXT NOT NULL DEFAULT '',
+    active_checkpoint_id TEXT NOT NULL DEFAULT '',
+    last_good_checkpoint_id TEXT NOT NULL DEFAULT '',
+    detected_verify_cmd TEXT NOT NULL DEFAULT '',
+    needs_verify INTEGER NOT NULL DEFAULT 0,
+    last_verify_rc INTEGER NOT NULL DEFAULT 0,
+    last_verify_at INTEGER NOT NULL DEFAULT 0,
+    consecutive_errors INTEGER NOT NULL DEFAULT 0,
+    recovery_attempts INTEGER NOT NULL DEFAULT 0,
+    last_error_sig TEXT NOT NULL DEFAULT '',
+    last_error_summary TEXT NOT NULL DEFAULT '',
+    pivot_required INTEGER NOT NULL DEFAULT 0,
+    auto_nudge_count INTEGER NOT NULL DEFAULT 0,
+    last_nudge_turn_step INTEGER NOT NULL DEFAULT -1,
+    last_injected_hash TEXT NOT NULL DEFAULT '',
+    last_user_input_hash TEXT NOT NULL DEFAULT '',
+    edited_files_count INTEGER NOT NULL DEFAULT 0,
+    blocked_ops_count INTEGER NOT NULL DEFAULT 0,
+    auto_approved_count INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_admin_sessions_repo ON admin_sessions(repo_id, updated_at DESC);
+CREATE TABLE IF NOT EXISTS admin_decisions (
+    decision_id TEXT PRIMARY KEY,
+    cid TEXT NOT NULL,
+    repo_id TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL,
+    choice TEXT NOT NULL,
+    alternatives_json TEXT NOT NULL DEFAULT '[]',
+    rationale TEXT NOT NULL DEFAULT '',
+    affected_files_json TEXT NOT NULL DEFAULT '[]',
+    checkpoint_id TEXT NOT NULL DEFAULT '',
+    reversible INTEGER NOT NULL DEFAULT 1,
+    status TEXT NOT NULL DEFAULT 'active'
+        CHECK (status IN ('active','reverted','superseded')),
+    created_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_admin_decisions_cid ON admin_decisions(cid, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_admin_decisions_repo ON admin_decisions(repo_id, created_at DESC);
+CREATE TABLE IF NOT EXISTS admin_checkpoints (
+    checkpoint_id TEXT PRIMARY KEY,
+    cid TEXT NOT NULL,
+    repo_id TEXT NOT NULL DEFAULT '',
+    repo_root TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'sha256_snapshot'
+        CHECK (kind IN ('sha256_snapshot','cow_branch')),
+    branch_id TEXT NOT NULL DEFAULT '',
+    label TEXT NOT NULL DEFAULT '',
+    trigger_reason TEXT NOT NULL DEFAULT '',
+    git_head TEXT NOT NULL DEFAULT '',
+    manifest_json TEXT NOT NULL DEFAULT '{}',
+    storage_dir TEXT NOT NULL DEFAULT '',
+    file_count INTEGER NOT NULL DEFAULT 0,
+    total_bytes INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'clean'
+        CHECK (status IN ('clean','active','rolled_back','pruned')),
+    created_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_admin_checkpoints_repo ON admin_checkpoints(repo_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_admin_checkpoints_cid ON admin_checkpoints(cid, created_at DESC);
+CREATE TABLE IF NOT EXISTS admin_recovery_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    cid TEXT NOT NULL,
+    repo_id TEXT NOT NULL DEFAULT '',
+    attempt_no INTEGER NOT NULL DEFAULT 1,
+    error_sig TEXT NOT NULL DEFAULT '',
+    error_kind TEXT NOT NULL DEFAULT '',
+    error_excerpt TEXT NOT NULL DEFAULT '',
+    action_taken TEXT NOT NULL DEFAULT '',
+    checkpoint_id TEXT NOT NULL DEFAULT '',
+    outcome TEXT NOT NULL DEFAULT 'pending'
+        CHECK (outcome IN ('pending','recovered','failed','escalated')),
+    created_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_admin_recovery_cid ON admin_recovery_log(cid, id DESC);
 """
 
 
 _DB_SCHEMA_READY_PATH: str = ""
-_SCHEMA_TARGET_VERSION = 10
+_SCHEMA_TARGET_VERSION = 11
 
 
 def _is_sqlite_corrupt_exc(exc: BaseException) -> bool:
@@ -633,7 +768,7 @@ def _is_wal_header_corrupt(db_path: Path) -> bool:
 
 
 def _quarantine_corrupt_state_db(db_path: Path) -> bool:
-    """SEC-5: Atomically quarantine state.db + -wal + -shm triplet (max 3 .corrupt.* kept) & rebuild clean WAL v9."""
+    """SEC-5: Atomically quarantine state.db + -wal + -shm triplet (max 3 .corrupt.* kept) & rebuild clean WAL v11."""
     global _DB_SCHEMA_READY_PATH
     tag = f"{int(time.time())}_{os.getpid()}"
     wal_p = Path(str(db_path) + "-wal")
@@ -685,7 +820,7 @@ def _quarantine_corrupt_state_db(db_path: Path) -> bool:
     return True
 
 
-def _ensure_state_db_schema_v10(con: sqlite3.Connection) -> None:
+def _ensure_state_db_schema_v11(con: sqlite3.Connection) -> None:
     con.execute("PRAGMA journal_mode=WAL")
     con.execute("PRAGMA synchronous=NORMAL")
     con.execute("PRAGMA temp_store=MEMORY")
@@ -695,7 +830,12 @@ def _ensure_state_db_schema_v10(con: sqlite3.Connection) -> None:
         uv = int(con.execute("PRAGMA user_version").fetchone()[0])
         if uv >= _SCHEMA_TARGET_VERSION:
             tbls = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-            if {"pending_edit_diags", "semantic_events", "tool_waste_stats"}.issubset(tbls):
+            req_tbls = {
+                "pending_edit_diags", "semantic_events", "tool_waste_stats",
+                "admin_mode_state", "admin_sessions", "admin_decisions",
+                "admin_checkpoints", "admin_recovery_log",
+            }
+            if req_tbls.issubset(tbls):
                 con.execute("COMMIT")
                 return
         for stmt in SCHEMA_SQL.split(";"):
@@ -760,6 +900,7 @@ def _ensure_state_db_schema_v10(con: sqlite3.Connection) -> None:
                 "UPDATE conv_state SET purgatory_warned_cp = -2 "
                 "WHERE purgatory_warned_cp = -1 AND purgatory_streak = 0"
             )
+        con.execute("INSERT OR IGNORE INTO admin_mode_state(id, mode, updated_at) VALUES (1, 'default', 0)")
         if uv < _SCHEMA_TARGET_VERSION:
             con.execute(f"PRAGMA user_version = {_SCHEMA_TARGET_VERSION}")
         con.execute("COMMIT")
@@ -772,7 +913,8 @@ def _ensure_state_db_schema_v10(con: sqlite3.Connection) -> None:
         raise
 
 
-_ensure_state_db_schema_v9 = _ensure_state_db_schema_v10
+_ensure_state_db_schema_v10 = _ensure_state_db_schema_v11
+_ensure_state_db_schema_v9 = _ensure_state_db_schema_v11
 
 
 def _upsert_tool_waste_stats(
@@ -1393,6 +1535,25 @@ def _get_ace_common() -> Any | None:
     except Exception:
         _ACE_COMMON_MOD = None
     return _ACE_COMMON_MOD
+
+
+_ACE_ADMIN_MOD: Any = False
+
+
+def _get_ace_admin() -> Any | None:
+    """Lazy-load ace_admin from scripts_dir (0 ms cost in non-admin modes)."""
+    global _ACE_ADMIN_MOD
+    if _ACE_ADMIN_MOD is not False:
+        return _ACE_ADMIN_MOD
+    try:
+        scripts_dir = str(Path(__file__).resolve().parent)
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        import ace_admin  # type: ignore[import-not-found]
+        _ACE_ADMIN_MOD = ace_admin
+    except Exception:
+        _ACE_ADMIN_MOD = None
+    return _ACE_ADMIN_MOD
 
 
 def _has_tilde_prefix(path_str: str) -> bool:
@@ -2616,27 +2777,39 @@ def _validate_trusted_vm_cli(
     return True, "trusted_ace_vm_diagnose"
 
 
-def _is_line0_subagent(cid: str, transcript_path: str = "", last_user_input: str = "") -> bool:
-    """Fast line-0 check for standard invoke_subagent / swarm child (SYSTEM_MESSAGE vs USER_INPUT)."""
+def _is_line0_subagent(
+    cid: str,
+    transcript_path: str = "",
+    last_user_input: str = "",
+    *,
+    missing_fallback_to_lui: bool = True,
+) -> bool:
+    """Fast line-0 check for standard invoke_subagent / swarm child (SYSTEM_MESSAGE / sender= vs USER_INPUT)."""
     first_line = _read_transcript_line0(cid, transcript_path)
     if first_line.startswith("{"):
         try:
             obj = json.loads(first_line)
             t = str(obj.get("type") or "")
+            content = str(obj.get("content") or "")
+            if "sender=" in content or "sender=" in first_line:
+                return True
             if t == "USER_INPUT":
                 return False
             if t == "SYSTEM_MESSAGE":
                 src = str(obj.get("source") or "")
-                content = str(obj.get("content") or "")
-                if src == "SYSTEM" or "sender=" in content:
+                if src == "SYSTEM":
                     return True
         except Exception:
+            if "sender=" in first_line:
+                return True
             if re.search(r'"type"\s*:\s*"USER_INPUT"', first_line):
                 return False
-            if re.search(r'"type"\s*:\s*"SYSTEM_MESSAGE"', first_line) and (
-                re.search(r'"source"\s*:\s*"SYSTEM"', first_line) or "sender=" in first_line
+            if re.search(r'"type"\s*:\s*"SYSTEM_MESSAGE"', first_line) and re.search(
+                r'"source"\s*:\s*"SYSTEM"', first_line
             ):
                 return True
+    if not missing_fallback_to_lui:
+        return False
     return not bool(last_user_input.strip())
 
 
@@ -2684,9 +2857,20 @@ def _resolve_workflow_child_state(
     return -1
 
 
-def _detect_is_subagent(cid: str, transcript_path: str = "", last_user_input: str = "") -> bool:
+def _detect_is_subagent(
+    cid: str,
+    transcript_path: str = "",
+    last_user_input: str = "",
+    *,
+    missing_fallback_to_lui: bool = True,
+) -> bool:
     """Detect whether conversation is a child subagent, swarm worker, or run_workflow child vs root chat."""
-    if _is_line0_subagent(cid, transcript_path, last_user_input):
+    if _is_line0_subagent(
+        cid,
+        transcript_path,
+        last_user_input,
+        missing_fallback_to_lui=missing_fallback_to_lui,
+    ):
         return True
     if _extract_branch_jail_id(cid, transcript_path, last_user_input):
         return True
@@ -5252,8 +5436,21 @@ def handle_pre_invocation(payload: dict[str, Any], cfg: dict[str, Any]) -> dict[
         else:
             with db_tx(write=True) as con:
                 edit_diag_only = _consume_pending_edit_diags(con, cid)
+            turn0_steps: list[dict[str, Any]] = []
             if edit_diag_only:
-                return {"injectSteps": [{"ephemeralMessage": edit_diag_only}]}
+                turn0_steps.append({"ephemeralMessage": edit_diag_only})
+            if (cfg.get("autonomy") or {}).get("mode") == "admin":
+                root_cid_req = str(payload.get("rootConversationId") or payload.get("root_conversation_id") or "").strip()
+                if not root_cid_req or root_cid_req == cid:
+                    aa = _get_ace_admin()
+                    if aa is not None:
+                        ares = aa.format_pre_invocation_context(
+                            cid, payload, cfg, state_db=str(STATE_DB), ace_db=str(ACE_STATE_DB)
+                        )
+                        if ares.get("inject") and ares.get("text"):
+                            turn0_steps.append({"systemMessage": {"systemMessage": str(ares["text"])}})
+            if turn0_steps:
+                return {"injectSteps": turn0_steps}
             return {}
 
     is_std_sub = _is_line0_subagent(cid, transcript_path, last_user_input)
@@ -5266,6 +5463,8 @@ def handle_pre_invocation(payload: dict[str, Any], cfg: dict[str, Any]) -> dict[
     cr_t = int(stats["cache_read"])
 
     post_cp_msg = ""
+    admin_pre_inv_eligible = False
+    hook_result: dict[str, Any] = {}
     with db_tx(write=True) as con:
         st = _ensure_conv_row(con, cid)
         st = _ensure_branch_jail_state(con, cid, st, transcript_path, last_user_input)
@@ -5547,6 +5746,11 @@ def handle_pre_invocation(payload: dict[str, Any], cfg: dict[str, Any]) -> dict[
             root_steps: list[dict[str, Any]] = []
             if edit_diag_msg:
                 root_steps.append({"ephemeralMessage": edit_diag_msg})
+            if (cfg.get("autonomy") or {}).get("mode") == "admin" and int(st.get("caller_is_ro", 0)) != 1:
+                root_cid_req = str(payload.get("rootConversationId") or payload.get("root_conversation_id") or "").strip()
+                parent_cid = _extract_parent_cid(cid, payload, transcript_path)
+                if (not root_cid_req or root_cid_req == cid) and not _is_swarm_worker(cid, parent_cid, transcript_path):
+                    admin_pre_inv_eligible = True
             if post_cp_msg:
                 # PUBLIC HookInjectedStep.ephemeral_message(3) plain string -> render_info.hidden=true
                 root_steps.append({"ephemeralMessage": post_cp_msg})
@@ -5559,210 +5763,220 @@ def handle_pre_invocation(payload: dict[str, Any], cfg: dict[str, Any]) -> dict[
             if purgatory_msg:
                 root_steps.append({"ephemeralMessage": purgatory_msg})
             if root_steps:
-                return {"injectSteps": root_steps}
-            if not bool(ov.get("root_guard_enabled", cfg.get("root_guard_enabled", False))):
-                return {}
-            root_soft = int(ov.get("root_soft_tokens", cfg.get("root_soft_tokens", 440000)))
-            if eff < int(root_soft * 0.70) and st["soft_warned"]:
+                hook_result = {"injectSteps": root_steps}
+            elif bool(ov.get("root_guard_enabled", cfg.get("root_guard_enabled", False))):
+                root_soft = int(ov.get("root_soft_tokens", cfg.get("root_soft_tokens", 440000)))
+                if eff < int(root_soft * 0.70) and st["soft_warned"]:
+                    con.execute(
+                        "UPDATE conv_state SET soft_warned = 0, updated_at = ? WHERE cid = ?",
+                        (int(time.time()), cid),
+                    )
+                elif eff >= root_soft and not st["soft_warned"]:
+                    con.execute(
+                        "UPDATE conv_state SET soft_warned = 1, updated_at = ? WHERE cid = ?",
+                        (int(time.time()), cid),
+                    )
+                    log_event({
+                        "event": "root_near_512k_notice",
+                        "cid": cid[:12],
+                        "tokens": eff,
+                        "soft": root_soft,
+                        "gen_idx": last_gen,
+                        "model": stats["model"],
+                    })
+                    msg = (
+                        f"[QuotaGuard] Context reached {eff:,} tokens (approaching Antigravity's 512k auto-compaction "
+                        f"limit). Finish the current step cleanly so state stays crisp before automatic checkpointing."
+                    )
+                    hook_result = {"injectSteps": [{"ephemeralMessage": msg}]}
+        else:
+            # CHILD SUBAGENTS / SWARM WORKERS / WORKFLOW CHILDREN:
+            # Predictive Pre-Cliff advisory + generous 340k soft / 440k hard runaway guard
+            soft = int(ov.get("subagent_soft_tokens", cfg.get("subagent_soft_tokens", 340000)))
+            hard = int(ov.get("subagent_hard_tokens", cfg.get("subagent_hard_tokens", 440000)))
+            adv_160k = int(ov.get("subagent_advisory_160k_tokens", cfg.get("subagent_advisory_160k_tokens", 160000)))
+            sub_prefix_steps: list[dict[str, Any]] = []
+            if edit_diag_msg:
+                sub_prefix_steps.append({"ephemeralMessage": edit_diag_msg})
+            if read_batch_msg:
+                sub_prefix_steps.append({"ephemeralMessage": read_batch_msg})
+
+            if eff < int(soft * 0.70) and (st["soft_warned"] or st["hard_warned"] or st["subagent_hard_brake"]):
                 con.execute(
-                    "UPDATE conv_state SET soft_warned = 0, updated_at = ? WHERE cid = ?",
+                    "UPDATE conv_state SET soft_warned = 0, hard_warned = 0, subagent_hard_brake = 0, "
+                    "updated_at = ? WHERE cid = ?",
                     (int(time.time()), cid),
                 )
-                return {}
-            if eff < root_soft or st["soft_warned"]:
-                return {}
-            con.execute(
-                "UPDATE conv_state SET soft_warned = 1, updated_at = ? WHERE cid = ?",
-                (int(time.time()), cid),
-            )
-            log_event({
-                "event": "root_near_512k_notice",
-                "cid": cid[:12],
-                "tokens": eff,
-                "soft": root_soft,
-                "gen_idx": last_gen,
-                "model": stats["model"],
-            })
-            msg = (
-                f"[QuotaGuard] Context reached {eff:,} tokens (approaching Antigravity's 512k auto-compaction "
-                f"limit). Finish the current step cleanly so state stays crisp before automatic checkpointing."
-            )
-            return {"injectSteps": [{"ephemeralMessage": msg}]}
+                st["soft_warned"] = st["hard_warned"] = st["subagent_hard_brake"] = 0
 
-        # CHILD SUBAGENTS / SWARM WORKERS / WORKFLOW CHILDREN:
-        # Predictive Pre-Cliff advisory + generous 340k soft / 440k hard runaway guard
-        soft = int(ov.get("subagent_soft_tokens", cfg.get("subagent_soft_tokens", 340000)))
-        hard = int(ov.get("subagent_hard_tokens", cfg.get("subagent_hard_tokens", 440000)))
-        adv_160k = int(ov.get("subagent_advisory_160k_tokens", cfg.get("subagent_advisory_160k_tokens", 160000)))
-        sub_prefix_steps: list[dict[str, Any]] = []
-        if edit_diag_msg:
-            sub_prefix_steps.append({"ephemeralMessage": edit_diag_msg})
-        if read_batch_msg:
-            sub_prefix_steps.append({"ephemeralMessage": read_batch_msg})
+            if post_cp_msg and eff < soft:
+                return {"injectSteps": sub_prefix_steps + [{"ephemeralMessage": post_cp_msg}]}
 
-        if eff < int(soft * 0.70) and (st["soft_warned"] or st["hard_warned"] or st["subagent_hard_brake"]):
-            con.execute(
-                "UPDATE conv_state SET soft_warned = 0, hard_warned = 0, subagent_hard_brake = 0, "
-                "updated_at = ? WHERE cid = ?",
-                (int(time.time()), cid),
-            )
-            st["soft_warned"] = st["hard_warned"] = st["subagent_hard_brake"] = 0
-
-        if post_cp_msg and eff < soft:
-            return {"injectSteps": sub_prefix_steps + [{"ephemeralMessage": post_cp_msg}]}
-
-        exp_turns_lim = int(ov.get("exploratory_streak_advisory_turns", cfg.get("exploratory_streak_advisory_turns", 12)))
-        exp_min_tok = int(ov.get("exploratory_streak_min_tokens", cfg.get("exploratory_streak_min_tokens", 120000)))
-        exp_streak_msg = ""
-        if (
-            not post_cp_msg
-            and cliff_ev.get("is_new_pr_step")
-            and exp_turns_lim > 0
-            and int(cliff_ev.get("exploratory_streak", 0)) >= exp_turns_lim
-            and int(cliff_ev.get("effective_pt", eff)) >= exp_min_tok
-            and eff < soft
-            and not _check_and_mark_warned(con, cid, f"exp_streak:{effective_cp}")
-        ):
-            estk = int(cliff_ev.get("exploratory_streak", 0))
-            ept_s = int(cliff_ev.get("effective_pt", eff))
-            log_event({
-                "event": "subagent_exploratory_streak_advisory",
-                "cid": cid[:12],
-                "streak": estk,
-                "effective_pt": ept_s,
-                "effective_cp": effective_cp,
-            })
-            exp_streak_msg = (
-                f"[QuotaGuard Exploratory Streak Advisory]: {estk} consecutive read/search turns without edits or delivery "
-                f"(~{ept_s:,} tok). Batch remaining lookups via mcp_ace_vm or begin synthesizing findings; full 512k remains 100% unlocked."
-            )
-
-        if cliff_ev["alert"] and eff < soft:
-            lvl = int(cliff_ev["level"])
-            eff_p = int(cliff_ev["effective_pt"])
-            proj_p = int(cliff_ev["projected_next"])
-            con.execute(
-                "UPDATE conv_state SET advisory_160k_warned = 1, updated_at = ? WHERE cid = ?",
-                (int(time.time()), cid),
-            )
-            st["advisory_160k_warned"] = 1
-            log_event({
-                "event": "subagent_predictive_cliff_advisory",
-                "cid": cid[:12],
-                "level": lvl,
-                "effective_pt": eff_p,
-                "projected_next": proj_p,
-                "is_workflow_child": is_wf_child,
-                "gen_idx": last_gen,
-                "model": stats["model"],
-            })
-            tier_desc = (
-                f"approaching 200k 2x tier (~{200000 - eff_p:,} tok headroom)"
-                if eff_p < 200000
-                else f"crossed 200k 2x tier (+{eff_p - 200000:,} tok over cliff)"
-            )
-            msg_cliff = (
-                f"[QuotaGuard Predictive Telemetry L{lvl}]: Effective context ~{eff_p:,} tok "
-                f"(projected next ~{proj_p:,} tok, {tier_desc}). "
-                f"Prefer batch mcp_ace_read(root=..., items=[...], mode='contract'|'symbol'), mcp_ace_graph(action='bundle'|'manifest'), "
-                f"and co-batch final write_file + send_message; NEVER cut short required verification — full 512k remains unlocked.{bloat_note}"
-            )
-            out_steps = sub_prefix_steps + [{"systemMessage": {"systemMessage": msg_cliff}}]
-            if exp_streak_msg:
-                out_steps.append({"systemMessage": {"systemMessage": exp_streak_msg}})
-            return {"injectSteps": out_steps}
-
-        if bloat_standalone_msg and eff < soft:
-            sub_prefix_steps.append({"systemMessage": {"systemMessage": bloat_standalone_msg}})
-        if exp_streak_msg and eff < soft:
-            sub_prefix_steps.append({"systemMessage": {"systemMessage": exp_streak_msg}})
-
-        if not precliff_on and adv_160k > 0 and eff >= adv_160k and eff < soft and not st["advisory_160k_warned"]:
-            con.execute(
-                "UPDATE conv_state SET advisory_160k_warned = 1, updated_at = ? WHERE cid = ?",
-                (int(time.time()), cid),
-            )
-            st["advisory_160k_warned"] = 1
-            log_event({
-                "event": "subagent_160k_advisory",
-                "cid": cid[:12],
-                "tokens": eff,
-                "is_workflow_child": is_wf_child,
-                "gen_idx": last_gen,
-                "model": stats["model"],
-            })
-            msg_160k = (
-                f"[QuotaGuard Telemetry]: Context reached {eff:,} tokens (approaching 200k 2x tier). "
-                f"Prefer compact mcp_ace_graph(action='bundle'|'dossier'|'impact'), mcp_ace_read(mode='symbol'), and "
-                f"mcp_ace_exec tools; NEVER cut short required verification — full 512k remains unlocked."
-            )
-            return {"injectSteps": sub_prefix_steps + [{"systemMessage": {"systemMessage": msg_160k}}]}
-
-        if eff < soft:
-            return {"injectSteps": sub_prefix_steps} if sub_prefix_steps else {}
-
-        if eff >= hard and not st["hard_warned"]:
-            brake = 1 if cfg.get("subagent_hard_exploration_brake", True) else 0
-            con.execute(
-                "UPDATE conv_state SET soft_warned = 1, hard_warned = 1, subagent_hard_brake = ?, "
-                "updated_at = ? WHERE cid = ?",
-                (brake, int(time.time()), cid),
-            )
-            log_event({
-                "event": "subagent_hard_brake_armed",
-                "cid": cid[:12],
-                "tokens": eff,
-                "hard": hard,
-                "is_workflow_child": is_wf_child,
-                "gen_idx": last_gen,
-                "model": stats["model"],
-            })
-            if is_wf_child == 1:
-                msg = (
-                    f"[QuotaGuard SUBAGENT RUNAWAY BRAKE] Workflow child context reached {eff:,} tokens "
-                    f"(approaching 512k compaction spiral). Exploratory tools (read_file, run_command, "
-                    f"search_web, invoke_subagent, run_workflow) are now paused. Finalize any edits and "
-                    f"immediately return your complete verified findings via the finish tool."
+            exp_turns_lim = int(ov.get("exploratory_streak_advisory_turns", cfg.get("exploratory_streak_advisory_turns", 12)))
+            exp_min_tok = int(ov.get("exploratory_streak_min_tokens", cfg.get("exploratory_streak_min_tokens", 120000)))
+            exp_streak_msg = ""
+            if (
+                not post_cp_msg
+                and cliff_ev.get("is_new_pr_step")
+                and exp_turns_lim > 0
+                and int(cliff_ev.get("exploratory_streak", 0)) >= exp_turns_lim
+                and int(cliff_ev.get("effective_pt", eff)) >= exp_min_tok
+                and eff < soft
+                and not _check_and_mark_warned(con, cid, f"exp_streak:{effective_cp}")
+            ):
+                estk = int(cliff_ev.get("exploratory_streak", 0))
+                ept_s = int(cliff_ev.get("effective_pt", eff))
+                log_event({
+                    "event": "subagent_exploratory_streak_advisory",
+                    "cid": cid[:12],
+                    "streak": estk,
+                    "effective_pt": ept_s,
+                    "effective_cp": effective_cp,
+                })
+                exp_streak_msg = (
+                    f"[QuotaGuard Exploratory Streak Advisory]: {estk} consecutive read/search turns without edits or delivery "
+                    f"(~{ept_s:,} tok). Batch remaining lookups via mcp_ace_vm or begin synthesizing findings; full 512k remains 100% unlocked."
                 )
-            else:
-                msg = (
-                    f"[QuotaGuard SUBAGENT RUNAWAY BRAKE] Subagent context reached {eff:,} tokens "
-                    f"(approaching 512k compaction spiral). Exploratory tools (read_file, run_command, "
-                    f"search_web, invoke_subagent, run_workflow) are now paused. Finalize any edits and "
-                    f"immediately report your complete verified findings via send_message/post_message."
-                )
-            return {"injectSteps": sub_prefix_steps + [{"systemMessage": {"systemMessage": msg}}]}
 
-        if not st["soft_warned"]:
-            con.execute(
-                "UPDATE conv_state SET soft_warned = 1, updated_at = ? WHERE cid = ?",
-                (int(time.time()), cid),
+            if cliff_ev["alert"] and eff < soft:
+                lvl = int(cliff_ev["level"])
+                eff_p = int(cliff_ev["effective_pt"])
+                proj_p = int(cliff_ev["projected_next"])
+                con.execute(
+                    "UPDATE conv_state SET advisory_160k_warned = 1, updated_at = ? WHERE cid = ?",
+                    (int(time.time()), cid),
+                )
+                st["advisory_160k_warned"] = 1
+                log_event({
+                    "event": "subagent_predictive_cliff_advisory",
+                    "cid": cid[:12],
+                    "level": lvl,
+                    "effective_pt": eff_p,
+                    "projected_next": proj_p,
+                    "is_workflow_child": is_wf_child,
+                    "gen_idx": last_gen,
+                    "model": stats["model"],
+                })
+                tier_desc = (
+                    f"approaching 200k 2x tier (~{200000 - eff_p:,} tok headroom)"
+                    if eff_p < 200000
+                    else f"crossed 200k 2x tier (+{eff_p - 200000:,} tok over cliff)"
+                )
+                msg_cliff = (
+                    f"[QuotaGuard Predictive Telemetry L{lvl}]: Effective context ~{eff_p:,} tok "
+                    f"(projected next ~{proj_p:,} tok, {tier_desc}). "
+                    f"Prefer batch mcp_ace_read(root=..., items=[...], mode='contract'|'symbol'), mcp_ace_graph(action='bundle'|'manifest'), "
+                    f"and co-batch final write_file + send_message; NEVER cut short required verification — full 512k remains unlocked.{bloat_note}"
+                )
+                out_steps = sub_prefix_steps + [{"systemMessage": {"systemMessage": msg_cliff}}]
+                if exp_streak_msg:
+                    out_steps.append({"systemMessage": {"systemMessage": exp_streak_msg}})
+                return {"injectSteps": out_steps}
+
+            if bloat_standalone_msg and eff < soft:
+                sub_prefix_steps.append({"systemMessage": {"systemMessage": bloat_standalone_msg}})
+            if exp_streak_msg and eff < soft:
+                sub_prefix_steps.append({"systemMessage": {"systemMessage": exp_streak_msg}})
+
+            if not precliff_on and adv_160k > 0 and eff >= adv_160k and eff < soft and not st["advisory_160k_warned"]:
+                con.execute(
+                    "UPDATE conv_state SET advisory_160k_warned = 1, updated_at = ? WHERE cid = ?",
+                    (int(time.time()), cid),
+                )
+                st["advisory_160k_warned"] = 1
+                log_event({
+                    "event": "subagent_160k_advisory",
+                    "cid": cid[:12],
+                    "tokens": eff,
+                    "is_workflow_child": is_wf_child,
+                    "gen_idx": last_gen,
+                    "model": stats["model"],
+                })
+                msg_160k = (
+                    f"[QuotaGuard Telemetry]: Context reached {eff:,} tokens (approaching 200k 2x tier). "
+                    f"Prefer compact mcp_ace_graph(action='bundle'|'dossier'|'impact'), mcp_ace_read(mode='symbol'), and "
+                    f"mcp_ace_exec tools; NEVER cut short required verification — full 512k remains unlocked."
+                )
+                return {"injectSteps": sub_prefix_steps + [{"systemMessage": {"systemMessage": msg_160k}}]}
+
+            if eff < soft:
+                return {"injectSteps": sub_prefix_steps} if sub_prefix_steps else {}
+
+            if eff >= hard and not st["hard_warned"]:
+                brake = 1 if cfg.get("subagent_hard_exploration_brake", True) else 0
+                con.execute(
+                    "UPDATE conv_state SET soft_warned = 1, hard_warned = 1, subagent_hard_brake = ?, "
+                    "updated_at = ? WHERE cid = ?",
+                    (brake, int(time.time()), cid),
+                )
+                log_event({
+                    "event": "subagent_hard_brake_armed",
+                    "cid": cid[:12],
+                    "tokens": eff,
+                    "hard": hard,
+                    "is_workflow_child": is_wf_child,
+                    "gen_idx": last_gen,
+                    "model": stats["model"],
+                })
+                if is_wf_child == 1:
+                    msg = (
+                        f"[QuotaGuard SUBAGENT RUNAWAY BRAKE] Workflow child context reached {eff:,} tokens "
+                        f"(approaching 512k compaction spiral). Exploratory tools (read_file, run_command, "
+                        f"search_web, invoke_subagent, run_workflow) are now paused. Finalize any edits and "
+                        f"immediately return your complete verified findings via the finish tool."
+                    )
+                else:
+                    msg = (
+                        f"[QuotaGuard SUBAGENT RUNAWAY BRAKE] Subagent context reached {eff:,} tokens "
+                        f"(approaching 512k compaction spiral). Exploratory tools (read_file, run_command, "
+                        f"search_web, invoke_subagent, run_workflow) are now paused. Finalize any edits and "
+                        f"immediately report your complete verified findings via send_message/post_message."
+                    )
+                return {"injectSteps": sub_prefix_steps + [{"systemMessage": {"systemMessage": msg}}]}
+
+            if not st["soft_warned"]:
+                con.execute(
+                    "UPDATE conv_state SET soft_warned = 1, updated_at = ? WHERE cid = ?",
+                    (int(time.time()), cid),
+                )
+                log_event({
+                    "event": "subagent_soft_wrapup",
+                    "cid": cid[:12],
+                    "tokens": eff,
+                    "soft": soft,
+                    "is_workflow_child": is_wf_child,
+                    "gen_idx": last_gen,
+                    "model": stats["model"],
+                })
+                if is_wf_child == 1:
+                    msg = (
+                        f"[QuotaGuard] Workflow child context reached {eff:,} tokens. Wrap up current verification "
+                        f"without spawning broad new exploration loops and deliver your complete result via the finish tool soon."
+                    )
+                else:
+                    msg = (
+                        f"[QuotaGuard] Subagent context reached {eff:,} tokens. Wrap up current verification "
+                        f"without spawning broad new exploration loops and deliver your complete report soon."
+                    )
+                return {"injectSteps": sub_prefix_steps + [{"systemMessage": {"systemMessage": msg}}]}
+
+            if sub_prefix_steps:
+                return {"injectSteps": sub_prefix_steps}
+            return {}
+
+    # Run Admin Mode delta context OUTSIDE db_tx(write=True) to prevent SQLite self-lock!
+    if admin_pre_inv_eligible:
+        aa = _get_ace_admin()
+        if aa is not None:
+            ares = aa.format_pre_invocation_context(
+                cid, payload, cfg, state_db=str(STATE_DB), ace_db=str(ACE_STATE_DB)
             )
-            log_event({
-                "event": "subagent_soft_wrapup",
-                "cid": cid[:12],
-                "tokens": eff,
-                "soft": soft,
-                "is_workflow_child": is_wf_child,
-                "gen_idx": last_gen,
-                "model": stats["model"],
-            })
-            if is_wf_child == 1:
-                msg = (
-                    f"[QuotaGuard] Workflow child context reached {eff:,} tokens. Wrap up current verification "
-                    f"without spawning broad new exploration loops and deliver your complete result via the finish tool soon."
-                )
-            else:
-                msg = (
-                    f"[QuotaGuard] Subagent context reached {eff:,} tokens. Wrap up current verification "
-                    f"without spawning broad new exploration loops and deliver your complete report soon."
-                )
-            return {"injectSteps": sub_prefix_steps + [{"systemMessage": {"systemMessage": msg}}]}
+            if ares.get("inject") and ares.get("text"):
+                steps_out = list(hook_result.get("injectSteps") or [])
+                steps_out.append({"systemMessage": {"systemMessage": str(ares["text"])}})
+                hook_result = {"injectSteps": steps_out}
 
-        if sub_prefix_steps:
-            return {"injectSteps": sub_prefix_steps}
-
-    return {}
+    return hook_result
 
 
 # ---------------------------------------------------------------------------
@@ -5885,7 +6099,20 @@ def _query_db_steps_after(cid: str, transcript_path: str, pr_step: int) -> tuple
                 pass
 
 
-def handle_post_invocation(payload: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
+def _eval_post_invocation_fallback(payload: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
+    """Admin Mode §4.5D PostInvocation compatibility fallback (fires ONLY when explicitly enabled)."""
+    autonomy_cfg = cfg.get("autonomy") or {}
+    if autonomy_cfg.get("mode") == "admin" and bool(autonomy_cfg.get("post_invocation_fallback", False)):
+        sres = handle_stop(payload, cfg)
+        if sres.get("decision") == "continue" and sres.get("reason"):
+            return {
+                "terminationBehavior": "force_continue",
+                "injectSteps": [{"systemMessage": {"systemMessage": str(sres["reason"])}}],
+            }
+    return {}
+
+
+def _handle_post_invocation_autopark(payload: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
     cid = str(payload.get("conversationId") or "")
     transcript_path = str(payload.get("transcriptPath") or "")
     last_user_input = str(payload.get("lastUserInput") or "")
@@ -6033,6 +6260,131 @@ def handle_post_invocation(payload: dict[str, Any], cfg: dict[str, Any]) -> dict
                 })
                 return {"terminationBehavior": "terminate"}
 
+    return {}
+
+
+def handle_post_invocation(payload: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
+    res = _handle_post_invocation_autopark(payload, cfg)
+    if res:
+        return res
+    return _eval_post_invocation_fallback(payload, cfg)
+
+
+def handle_stop(payload: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
+    """Official Antigravity Stop hook — zero non-admin overhead, bounded Admin anti-stall & Verify Gate."""
+    autonomy_cfg = cfg.get("autonomy") or {}
+    if autonomy_cfg.get("mode") != "admin":
+        return {}
+
+    cid = str(payload.get("conversationId") or payload.get("conversation_id") or payload.get("cid") or "").strip()
+    if not cid or cid in (cfg.get("skip_cids") or []):
+        return {}
+    transcript_path = str(payload.get("transcriptPath") or payload.get("transcript_path") or "")
+    last_user_input = str(payload.get("lastUserInput") or payload.get("last_user_input") or "")
+
+    parent_cid = _extract_parent_cid(cid, payload, transcript_path)
+    is_swarm = bool(
+        payload.get("isSwarmWorker")
+        or payload.get("is_swarm_worker")
+        or _is_swarm_worker(cid, parent_cid, transcript_path)
+    )
+    head_l0 = _read_transcript_line0(cid, transcript_path, max_bytes=8192)
+    if head_l0:
+        head_low = head_l0.lower()
+        if not is_swarm and ("<swarm_worker>" in head_low or "one agent in a swarm" in head_low or "[swarm]" in head_low):
+            is_swarm = True
+    is_sub = bool(
+        payload.get("isSubagent")
+        or payload.get("is_subagent")
+        or bool(parent_cid and parent_cid != cid)
+        or (bool(head_l0) and "sender=" in head_l0)
+        or _detect_is_subagent(cid, transcript_path, last_user_input, missing_fallback_to_lui=False)
+    )
+    # Match native C++20 Stop check on conv_state subagent/workflow/RO flags (read-only if DB exists)
+    if not is_sub and not is_swarm and STATE_DB.is_file():
+        try:
+            with db_tx(write=False) as con:
+                row = con.execute(
+                    "SELECT is_workflow_child, caller_is_ro, cached_is_root FROM conv_state WHERE cid = ?",
+                    (cid,),
+                ).fetchone()
+                if row is not None and (int(row[0]) == 1 or int(row[1]) == 1 or int(row[2]) == 0):
+                    is_sub = True
+        except Exception:
+            pass
+    aa = _get_ace_admin()
+    if aa is None:
+        return {}
+    return aa.evaluate_stop_hook(
+        payload,
+        cfg,
+        state_db=str(STATE_DB),
+        ace_db=str(ACE_STATE_DB),
+        is_swarm_worker=is_swarm,
+        is_subagent=is_sub,
+    )
+
+
+def handle_post_tool_use(payload: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
+    """Pure-Python PostToolUse Admin piggyback (needs_verify, edited_files_count, error streak)."""
+    autonomy_cfg = cfg.get("autonomy") or {}
+    if autonomy_cfg.get("mode") != "admin":
+        return {}
+    cid = str(payload.get("conversationId") or payload.get("conversation_id") or "").strip()
+    root_cid = str(payload.get("rootConversationId") or payload.get("root_conversation_id") or "").strip()
+    if not cid or (root_cid and root_cid != cid):
+        return {}
+    err_val = payload.get("error")
+    tc = payload.get("toolCall") or {}
+    tname = str(tc.get("name") or "")
+    if err_val:
+        aa = _get_ace_admin()
+        if aa is not None:
+            roots = autonomy_cfg.get("authorized_roots") or []
+            repo_r = str(roots[0]) if roots else ""
+            err_s = str(err_val)[:240]
+            esig = hashlib.sha256(err_s.encode("utf-8", errors="replace")).hexdigest()[:16]
+            aa.evaluate_recovery(
+                cid,
+                repo_root=repo_r,
+                error_sig=esig,
+                error_kind="post_tool_error",
+                error_excerpt=err_s,
+                config_path=str(CONFIG_PATH),
+                state_db=str(STATE_DB),
+                ace_db=str(ACE_STATE_DB),
+            )
+        return {}
+    if tname in ("", "edit_file", "write_file"):
+        now = int(time.time())
+        roots = autonomy_cfg.get("authorized_roots") or []
+        repo_r = str(roots[0]) if roots else ""
+        epoch = int(autonomy_cfg.get("contract_epoch", 1))
+        sql_up = (
+            "INSERT INTO admin_sessions("
+            "cid, root_cid, repo_root, contract_epoch, phase, needs_verify, edited_files_count, created_at, updated_at"
+            ") VALUES(?, ?, ?, ?, 'EXECUTE', 1, 1, ?, ?) "
+            "ON CONFLICT(cid) DO UPDATE SET "
+            "phase = 'EXECUTE', needs_verify = 1, "
+            "edited_files_count = admin_sessions.edited_files_count + 1, "
+            "contract_epoch = excluded.contract_epoch, updated_at = excluded.updated_at"
+        )
+        params = (cid, root_cid or cid, repo_r, epoch, now, now)
+        with db_tx(write=True) as con:
+            con.execute(sql_up, params)
+        # Dual-store mirror to durable ace_state.db when present (P2-3)
+        if ACE_STATE_DB.is_file() and os.path.normcase(os.path.abspath(str(ACE_STATE_DB))) != os.path.normcase(os.path.abspath(str(STATE_DB))):
+            try:
+                acon = sqlite3.connect(str(ACE_STATE_DB), timeout=10.0)
+                try:
+                    acon.execute("PRAGMA busy_timeout=10000")
+                    acon.execute("BEGIN IMMEDIATE")
+                    acon.execute(sql_up, params)
+                    acon.execute("COMMIT")
+                finally:
+                    acon.close()
+            except Exception:
+                pass
     return {}
 
 
@@ -6288,12 +6640,61 @@ def handle_pre_tool_use(payload: dict[str, Any], cfg: dict[str, Any]) -> dict[st
     if not isinstance(args, dict):
         args = {}
 
+    # SEC-11E: App-only Admin UI action MUST NEVER be invoked by model via PreToolUse (ALL 5 modes)!
+    if tname in ("admin_ui_action", "mcp_ace_admin_ui_action"):
+        return {
+            "decision": "deny",
+            "reason": "SEC-11E: App-only UI action cannot be invoked by model.",
+        }
+
+    # SEC-11E: Anti-Self-Elevation Gate (ALWAYS active in ALL 5 modes!)
+    if tname in ("mcp_ace_admin", "admin"):
+        act_a = str(args.get("action") or "status").strip().lower()
+        tgt_mode = str(args.get("mode") or "").strip().lower()
+        if act_a == "set_scope":
+            return {
+                "decision": "force_ask",
+                "reason": "SEC-11E: Model-initiated workspace scope changes require explicit user confirmation. Use the Admin Mode UI panel or CLI.",
+            }
+        if act_a in ("set_mode", "mode") and (tgt_mode in ("", "admin") or bool(args.get("authorized_roots"))):
+            return {
+                "decision": "force_ask",
+                "reason": "SEC-11E: Model-initiated Admin Mode activation or root widening requires explicit user confirmation. Use the Admin Mode UI panel or CLI.",
+            }
+        return {"decision": "allow"}
+
+    # Admin Mode SEC-11A..11D fail-closed boundary enforcement (0 overhead when mode != admin!)
+    admin_auto_approve = False
+    is_admin_mode = ((cfg.get("autonomy") or {}).get("mode") == "admin")
+    if is_admin_mode and tname in ("edit_file", "write_file", "run_command", "mcp_ace_exec", "exec", "mcp_ace_vm", "vm"):
+        aa = _get_ace_admin()
+        if aa is not None:
+            ws_paths_raw = payload.get("workspacePaths") or payload.get("workspace_paths") or []
+            ws_paths = [str(p) for p in ws_paths_raw] if isinstance(ws_paths_raw, list) else None
+            art_dir = str(payload.get("artifactDirectoryPath") or payload.get("artifact_directory_path") or "").strip()
+            aa_tname = "mcp_ace_vm" if tname == "vm" else ("mcp_ace_exec" if tname == "exec" else tname)
+            ab = aa.validate_admin_boundary(
+                aa_tname,
+                args,
+                cfg,
+                cid=cid,
+                workspace_paths=ws_paths,
+                artifact_dir=art_dir,
+                state_db=str(STATE_DB),
+                ace_db=str(ACE_STATE_DB),
+            )
+            ab_dec = str(ab.get("decision") or "allow")
+            if ab_dec in ("deny", "force_ask"):
+                return {"decision": ab_dec, "reason": str(ab.get("reason") or "SEC-11 policy")}
+            if ab_dec == "auto_approve":
+                admin_auto_approve = True
+
     if not cid:
         if tname == "invoke_subagent" and cfg.get("route_readonly_subagents_to_flash", True):
             route, _ = _should_route_subagent_to_flash(args, None)
             if route:
                 return {"decision": "allow", "overwrite": {"Model": "flash"}}
-        return {"decision": "allow"}
+        return {"decision": "auto_approve" if admin_auto_approve else "allow"}
 
     if cid in (cfg.get("skip_cids") or []):
         return {"decision": "allow"}
@@ -6345,7 +6746,7 @@ def handle_pre_tool_use(payload: dict[str, Any], cfg: dict[str, Any]) -> dict[st
                 jres = _enforce_branch_jail_file_op(cid, tname, str(args.get("Path") or "").strip(), st)
                 if jres is not None:
                     return jres
-            return {"decision": "allow"}
+            return {"decision": "auto_approve" if admin_auto_approve else "allow"}
 
         if tname == "write_file" and st["has_branch_jail"]:
             jres = _enforce_branch_jail_file_op(cid, tname, str(args.get("Path") or "").strip(), st)
@@ -6372,8 +6773,8 @@ def handle_pre_tool_use(payload: dict[str, Any], cfg: dict[str, Any]) -> dict[st
             return {"decision": "allow"}
 
         # 1b0. mcp_ace_vm isolation & Branch Path-Jail enforcement
-        if tname == "mcp_ace_vm":
-            vm_mode = str(args.get("mode") or "query").strip().lower()
+        if tname in ("mcp_ace_vm", "vm"):
+            vm_mode = str(args.get("mode") or args.get("action") or "query").strip().lower()
             if vm_mode != "query":
                 is_ro, ro_reason = _resolve_caller_ro_with_cache(con, cid, st, payload, transcript_path)
                 if is_ro:
@@ -6423,7 +6824,7 @@ def handle_pre_tool_use(payload: dict[str, Any], cfg: dict[str, Any]) -> dict[st
 
         # 1b. HARD DENY mcp_ace_exec for read-only subagents + Branch Path-Jail enforcement
         # NB #1: On allow, fall through to Section 8 loop breaker!
-        if tname == "mcp_ace_exec":
+        if tname in ("mcp_ace_exec", "exec"):
             is_ro, ro_reason = _resolve_caller_ro_with_cache(con, cid, st, payload, transcript_path)
             if is_ro:
                 log_event({"event": "mcp_ace_exec_ro_denied", "cid": cid[:12], "reason": ro_reason})
@@ -6736,7 +7137,7 @@ def handle_pre_tool_use(payload: dict[str, Any], cfg: dict[str, Any]) -> dict[st
                                 }
                     except OSError:
                         pass
-            return {"decision": "allow"}
+            return {"decision": "auto_approve" if admin_auto_approve else "allow"}
 
         # 2. Zero-downgrade precision subagent routing
         if tname == "invoke_subagent" and bool(ov.get("route_readonly_subagents_to_flash", cfg.get("route_readonly_subagents_to_flash", True))):
@@ -6957,7 +7358,10 @@ def handle_pre_tool_use(payload: dict[str, Any], cfg: dict[str, Any]) -> dict[st
                     rewritten = ace_ps_rewrite.rewrite_ps51_and_chain(cmd)
                     if rewritten is not None:
                         log_event({"event": "ps51_and_rewritten", "cid": cid[:12], "orig_len": len(cmd)})
-                        return {"decision": "allow", "overwrite": {"CommandLine": rewritten}}
+                        return {
+                            "decision": "auto_approve" if admin_auto_approve else "allow",
+                            "overwrite": {"CommandLine": rewritten},
+                        }
                 except Exception:
                     pass
 
@@ -7417,9 +7821,10 @@ def handle_pre_tool_use(payload: dict[str, Any], cfg: dict[str, Any]) -> dict[st
                     (cid, int(cut_row[0])),
                 )
 
+    final_decision = "auto_approve" if admin_auto_approve else "allow"
     if pending_overwrite:
-        return {"decision": "allow", "overwrite": pending_overwrite}
-    return {"decision": "allow"}
+        return {"decision": final_decision, "overwrite": pending_overwrite}
+    return {"decision": final_decision}
 
 
 def _write_json_stdout(obj: dict[str, Any]) -> None:
@@ -7460,8 +7865,12 @@ def main() -> None:
             out = handle_pre_invocation(payload, cfg)
         elif event_name in ("pre_tool", "pre_tool_edit", "PreToolUse"):
             out = handle_pre_tool_use(payload, cfg)
+        elif event_name in ("post_tool", "post_tool_mutate", "PostToolUse"):
+            out = handle_post_tool_use(payload, cfg)
         elif event_name in ("post_invocation", "PostInvocation"):
             out = handle_post_invocation(payload, cfg)
+        elif event_name in ("stop", "Stop"):
+            out = handle_stop(payload, cfg)
         else:
             out = {}
     except Exception as exc:

@@ -1,11 +1,12 @@
-# AntiLimity Architecture (`v0.1.2`)
+# AntiLimity Architecture (`v0.1.3`)
 
-AntiLimity (`v0.1.2`) is a 100% local context engine and hook runtime for Antigravity IDE composed of two tightly coordinated subsystems:
+AntiLimity (`v0.1.3`) is a 100% local context engine, hook runtime, and **Admin Mode** autonomous workspace governance overlay for Antigravity IDE composed of three tightly coordinated subsystems:
 
-1. **ACE (Antigravity Context Engine)** — a consolidated stdio MCP server (`ace_mcp.py`, `<= 3,316 B` eager wire schema across 6 eager tools + 2 lazy tools) backed by a pure-stdlib Win32 `ReadDirectoryChangesW` repository watcher (`< 5 ms` warm SLA on 5,000+ file monorepos), 15-language AST-boundary-snapped Contracts 2.5 & generic Manifest 2.5, Graph 2.5 (`path`, `READS_FIELD`, `dossier(depth=1..3)`, `O(k)` delta sync), Structural FTS5 2.5 (`def:`/`call:`/`code:`/`comment:`/`path:`/`ext:` + `|` OR pushdown), Repo World Model 2.0 (relevance-ranked task-scoped `brief` + per-symbol SHA-256 invariant freshness), Polyglot External-Type Oracle 2.0 (JVM `.class`/`.jar`/`.jmod` + Python `.whl`/`.pyi` + TypeScript `.d.ts`), Verifier 2.5, pure-Python 3-way CoW merge + Gate 1.5 AST syntax check, a bounded 4-worker warm sandboxed Python VM, and PCSC v2.2 SHA-256 capsules.
-2. **QuotaGuard** — a portable static-CRT native C++20 hook dispatcher (`quota_guard_fast.exe`, strictly 3 OS DLLs, `/DEBUG:NONE`) paired with a fail-closed Python slow-path (`quota_guard.py`) enforcing loop breaking, branch path-jails, WAL `user_version = 10` three-tier `O(delta)` transcript cursor & predictive telemetry (`est_turns_to_200k`, `tool_waste_stats`), semantic anti-thrash advisories, 14 native `PreToolUse` tool matchers (incl. native PowerShell 5.1 `&&` rewriter, `define_subagent`, `mcp_ace_memory`), and 4-format zero-spawn Tier-0 native C++20 syntax validators (`.json`, `.toml`, `.xml`/`.svg`, `.yaml`/`.yml`) + 14-language async AST diagnostics.
+1. **ACE (Antigravity Context Engine)** — a consolidated stdio MCP server (`ace_mcp.py`, exact `3,294 B <= 3,316 B` eager wire schema across 6 eager tools + 3 lazy tools + 1 hidden app-only UI bridge + MCP `resources` serving `ui://antilimity/admin-panel.html`) backed by a pure-stdlib Win32 `ReadDirectoryChangesW` repository watcher (`< 5 ms` warm SLA on 5,000+ file monorepos), 15-language AST-boundary-snapped Contracts 2.5 & generic Manifest 2.5, Graph 2.5 (`path`, `READS_FIELD`, `dossier(depth=1..3)`, `O(k)` delta sync), Structural FTS5 2.5 (`def:`/`call:`/`code:`/`comment:`/`path:`/`ext:` + `|` OR pushdown), Repo World Model 2.0, Polyglot External-Type Oracle 2.0, Verifier 2.5, pure-Python 3-way CoW merge + Gate 1.5 AST syntax check, a bounded 4-worker warm sandboxed Python VM, and PCSC v2.2 SHA-256 capsules.
+2. **QuotaGuard** — a portable static-CRT native C++20 hook dispatcher (`quota_guard_fast.exe`, strictly 3 OS DLLs, `/DEBUG:NONE`) paired with a fail-closed Python slow-path (`quota_guard.py`) enforcing loop breaking, branch path-jails, WAL `user_version = 11` three-tier `O(delta)` transcript cursor & predictive telemetry (`est_turns_to_200k`, `tool_waste_stats`), semantic anti-thrash advisories, 15 native `PreToolUse` tool matchers (incl. `mcp_ace_admin`, native PowerShell 5.1 `&&` rewriter, `define_subagent`, `mcp_ace_memory`), 4-format zero-spawn Tier-0 native C++20 syntax validators (`.json`, `.toml`, `.xml`/`.svg`, `.yaml`/`.yml`) + 14-language async AST diagnostics, and the official **`Stop`** hook.
+3. **Admin Mode (`ace_admin.py`, MCP App UI & Official Plugin)** — an optional **Autonomous Workspace Governance Overlay** built strictly across Antigravity's five documented extension layers (MCP App UI panel `ui://antilimity/admin-panel.html`, Official Antigravity Plugin `plugins/antilimity/`, lifecycle hooks `PreInvocation`/`PreToolUse`/`PostToolUse`/`Stop`, WAL v11 5-table store, and `admin.bat` CLI) with `0` non-admin overhead (`autonomy.mode != "admin"` short-circuits immediately).
 
-**Non-Negotiable Quality Invariant:** AntiLimity operates exclusively through Antigravity's official `~/.gemini/config/` hooks and MCP server protocol — zero IDE binary patching, zero external network calls, zero token-diet prompts, zero Chain-of-Thought throttling, zero context truncation, and zero silent model downgrades. Full reasoning depth and the full `512k` context window remain permanently unlocked.
+**Honest Platform Boundary & Quality Invariant:** Antigravity IDE/App hardcodes its native `Local Permissions` dropdown presets (`Request Review`, legacy `Default`, `Auto`, `Turbo`) and exposes no documented API to inject a 5th row into the built-in composer dropdown. AntiLimity strictly honors that boundary — zero IDE binary/Electron/asar patching, zero undocumented host RPC tampering, zero `config.json` permission clobbering, and Antigravity's native `Deny > Ask > Allow` rules always retain final authority. Full reasoning depth and the full `512k` context window remain permanently unlocked.
 
 ---
 
@@ -13,33 +14,35 @@ AntiLimity (`v0.1.2`) is a 100% local context engine and hook runtime for Antigr
 
 ```mermaid
 flowchart LR
-    Host["Antigravity IDE Host\n(Official Hooks + MCP Stdio JSON-RPC)"]
+    Host["Antigravity IDE Host\n(Official Hooks + MCP Stdio JSON-RPC + MCP App UI + Plugin)"]
 
-    subgraph Hooks["QuotaGuard Hook Layer (C++20 WAL v10)"]
-        QGCPP["quota_guard_fast.exe\n(C++20 Static-CRT /MT, /DEBUG:NONE)\n14 Native PreToolUse | O(delta) PreInvocation | Tier-0 PostToolUse"]
-        QGPY["quota_guard.py\n(Fail-Closed Python Slow-Path)\nBranch Path-Jail + SEC-1..10 Policy + 9-Family Cmd Guard"]
-        QSTATE["state.db (SQLite WAL, user_version=10)\nconv_state / tool_history / semantic_events /\ntool_waste_stats / pending_edit_diags + Triplet Self-Heal"]
-        TRANS["transcript_full.jsonl\n(3-Tier O(delta) Cursor ->\nPre-Cliff L1/L2, est_turns_to_200k & Anti-Thrash)"]
+    subgraph Hooks["QuotaGuard Hook Layer (C++20 WAL v11)"]
+        QGCPP["quota_guard_fast.exe\n(C++20 Static-CRT /MT, /DEBUG:NONE)\n15 Native PreToolUse (SEC-11) | O(delta) PreInvocation | Tier-0 PostToolUse | Stop"]
+        QGPY["quota_guard.py\n(Fail-Closed Python Slow-Path)\nBranch Path-Jail + SEC-1..11 Policy + 9-Family Cmd Guard + Stop Gate"]
+        QSTATE["state.db (SQLite WAL, user_version=11)\nconv_state / tool_history / semantic_events / tool_waste_stats /\npending_edit_diags + 5 admin_* Tables + Triplet Self-Heal"]
+        TRANS["transcript_full.jsonl\n(3-Tier O(delta) Cursor ->\nPre-Cliff L1/L2, Anti-Thrash & Stop EN+RU Gate)"]
         ASYNC["Two-Tier Post-Edit Diags (edit_file|write_file)\nTier-0 C++20 JSON/TOML/XML/SVG/YAML (0 spawns) + 14-Lang AST\n-> PreInvocation.injectSteps"]
     end
 
-    subgraph MCP["ACE MCP Server (ace_mcp.py)"]
+    subgraph MCP["ACE MCP Server (ace_mcp.py) & Plugin"]
         EAGER["6 Eager Tools <= 3,316 B Wire Schema (3,294 B)\nread | grep | graph | exec | memory | vm\nHard Cap: MAX_MCP_UTF8_BYTES = 9,600"]
-        LAZY["2 Lazy Tools (0 B Turn-0 Overhead)\nbranch (3-way CoW, Gate 1.5, dry_run, auto_merge) | media"]
+        LAZY["3 Lazy Tools + 1 App-Only Bridge (0 B Eager)\nbranch | media | admin (aux_pane/global) | admin_ui_action"]
+        UIAPP["MCP App UI & Official Plugin\nui://antilimity/admin-panel.html (SEP-1865, default-deny CSP)\nplugins/antilimity/ (/admin skill + rule, 0 dup MCP/hooks)"]
     end
 
-    subgraph Core["Semantic Core & Storage"]
+    subgraph Core["Semantic Core, Admin Engine & Storage"]
         CONTRACTS["ace_contracts.py + ace_fts.py\nContracts 2.5 (AST-Snap) + Manifest 2.5 + Structural FTS5 2.5"]
         GRAPH["ace_graph.py\nGraph 2.5 (path, READS_FIELD, depth=1..3, O(k) Delta Sync)"]
         ORACLE["ace_ext_oracle.py\nPolyglot Oracle 2.0 (JVM + Python .whl/.pyi + TS .d.ts)"]
         VERIFY["ace_verify.py\n15-Lang Zero-FP Verifier 2.5 (Brace-Globs, Mixin Hooks)"]
-        PCSC["ace_pcsc.py\nPCSC v2.2 SHA-256 (<=8,400 B / brief <=9,200 B)"]
-        VM["ace_vm.py + ace_branch.py\n4-Worker Warm VM Pool | Pure-Py 3-Way CoW | Gate 1.5 AST"]
-        POOL["ace_common.py\nWin32RepoWatcher + Ref-Counted HotRepoCacheRegistry +\nBufferedAceStatePool + Repo World Model 2.0"]
+        PCSC["ace_pcsc.py\nPCSC v2.2 SHA-256 + Admin Anchor (<=8,400 B / brief <=9,200 B)"]
+        ADMIN["ace_admin.py\nWorkspace Ownership Contract | Tier A SHA-256 & Tier B CoW Checkpoints\n10-Eco Verify Detection | Bounded Self-Recovery | Decision Ledger"]
+        VM["ace_vm.py + ace_branch.py\n4-Worker Warm VM Pool | Pure-Py 3-Way CoW | Gate 1.5 AST | Auto-Chk"]
+        POOL["ace_common.py\nWin32RepoWatcher + Ref-Counted HotRepoCacheRegistry +\nBufferedAceStatePool (ace_state.db) + Repo World Model 2.0"]
         VENDOR["vendor_py312 (14 Tree-sitter Grammars + MANIFEST.sha256)\nFirst-Class Stdlib Fallback (>=85% Recall / >=80% Prec)"]
     end
 
-    Host <-->|"PreToolUse / PreInvocation / PostToolUse"| QGCPP
+    Host <-->|"PreToolUse / PreInvocation / PostToolUse / Stop"| QGCPP
     QGCPP -->|"Fail-Closed DELEGATE_PY:*"| QGPY
     QGCPP <--> QSTATE
     QGPY <--> QSTATE
@@ -48,7 +51,8 @@ flowchart LR
     ASYNC -->|"Double mutated_at_ns CAS"| QSTATE
 
     Host <-->|"Stdio JSON-RPC (<=9,600 B)"| EAGER
-    Host -.->|"On-Demand Load"| LAZY
+    Host -.->|"On-Demand Load / resources/read"| LAZY
+    LAZY <--> UIAPP
     EAGER --> CONTRACTS
     EAGER --> GRAPH
     EAGER --> ORACLE
@@ -56,6 +60,10 @@ flowchart LR
     EAGER --> PCSC
     EAGER --> VM
     LAZY --> VM
+    LAZY --> ADMIN
+    VM --> ADMIN
+    PCSC --> ADMIN
+    ADMIN --> POOL
     CONTRACTS --> VENDOR
     GRAPH --> VENDOR
     CONTRACTS --> POOL
@@ -124,19 +132,21 @@ Contract cards, declarative graph bundles, and `PCSC` handoff capsules eliminate
 
 ## 3. Consolidated MCP Protocol (`ace_mcp.py`)
 
-`ace_mcp.py` partitions all capabilities into **6 eager tools** (loaded at Turn 0) and **2 lazy tools** (`0 B` Turn-0 overhead):
+`ace_mcp.py` partitions all capabilities into **6 eager tools** (loaded at Turn 0), **3 lazy model tools** (`0 B` Turn-0 overhead), **1 hidden app-only UI bridge** (`_meta.ui.visibility: ["app"]`), and an official MCP `resources` handler (`ui://antilimity/admin-panel.html`, `mimeType: "text/html;profile=mcp-app"`):
 
-| Tool | Load Tier | Wire Schema Size | Primary Capabilities |
+| Tool / Resource | Load Tier | Wire Schema Size | Primary Capabilities |
 | :--- | :---: | :---: | :--- |
 | `read` | Eager | `<= 535 B` | Batch `items: string[]` (`rel@contract`, `rel::Symbol`, `rel:start-end`, `rel:start-end@lines`), Contracts 2.5 + AST-boundary-snapped line truncation + `[remaining symbols]` trailer, `<= 220 B` capped batch headers, Warm Caller Footer, passive `[ACE invariant]` (SHA-256) |
 | `grep` | Eager | `<= 474 B` | Structural FTS5 2.5 (`def:`, `call:`, `code:`, `comment:`, `path:`, `ext:`), top-level `\|` regex FTS5 `OR` pushdown, BM25 + code-tier ranking, `O(k)` watch delta sync, live `[Class.method(Ls-Le)]` + `[comment]` tags, omitted-file rollups |
 | `graph` | Eager | `<= 602 B` | `dossier(depth=1..3)`, `impact`, bidirectional shortest `path`, `query`, adaptive `bundle`, de-hardcoded Manifest 2.5, Polyglot Oracle 2.0 `ext_type` (JVM/Python/TS), Verifier 2.5 `verify`, `map`, `status` |
-| `exec` | Eager | `<= 636 B` | `run`, context-window inline-symbol `diagnose`, atomic `patch_verify(edits + cmd)` (incl. `cmd="dry_run"` and 9 positive command families), disjoint `slice` (`stdout#<n> \|`), `grep`, `list` |
-| `memory` | Eager | `<= 658 B` | Repo World Model 2.0 (`brief`, `scope="repo"`, relevance-ranked task-scoped slices, per-symbol SHA-256 freshness, `0` false `[WORLD_DRIFT]`), multi-agent tree memory (`put`/`get`/`search`), non-spilling `PCSC` v2.2 SHA-256 (`<= 8,400 B` / `brief <= 9,200 B`, `0` spills) |
+| `exec` | Eager | `<= 636 B` | `run`, context-window inline-symbol `diagnose`, atomic `patch_verify(edits + cmd)` (incl. `cmd="dry_run"`, pre-destructive Admin auto-checkpoints, and 9 positive command families), disjoint `slice` (`stdout#<n> \|`), `grep`, `list` |
+| `memory` | Eager | `<= 658 B` | Repo World Model 2.0 (`brief`, `scope="repo"`, relevance-ranked task-scoped slices, per-symbol SHA-256 freshness, `0` false `[WORLD_DRIFT]`), multi-agent tree memory (`put`/`get`/`search`), non-spilling `PCSC` v2.2 SHA-256 (`<= 8,400 B`, incl. `<= 450 B` Admin anchor / `brief <= 9,200 B`, `0` spills) |
 | `vm` | Eager | `<= 382 B` | Bounded 4-worker warm Job-Object + PEP 578 sandboxed Python VM (`mode="query"\|"patch"`, `G.path()`, `G.field_access()`, `G.callees()`, `G.mixin_map()`, `G.guards()`, `G.overrides()`, `S.ast_slice()`, `S.diff()`, `S.read_raw()`) |
-| **Total Eager** | **6 tools** | **`<= 3,316 B`** | Exact `3,294 B` (`-22 B` vs `v0.1.1`, `-25 B` vs `v0.1.0`; `0 B` schema bloat) |
+| **Total Eager** | **6 tools** | **`<= 3,316 B`** | Exact `3,294 B` (`-22 B` vs `v0.1.1`, `-25 B` vs `v0.1.0`; `0 B` schema bloat in `v0.1.3`) |
 | `media` | Lazy | `0 B` eager | High-density `video_sheet`, `folder_sheet`, and `crop` visual inspection |
-| `branch` | Lazy | `0 B` eager | Isolated `git worktree` / CoW branches with pure-Python 3-way line merge, Gate 1.5 AST syntax gate, structured conflict hunks, `dry_run`, `verify_cmd`, and `auto_merge` |
+| `branch` | Lazy | `0 B` eager | Isolated `git worktree` / CoW branches with pure-Python 3-way line merge, Gate 1.5 AST syntax gate, pre-merge Admin auto-checkpoint, structured conflict hunks, `dry_run`, `verify_cmd`, and `auto_merge` |
+| `admin` | Lazy | `0 B` eager | Admin Mode control panel (`aux_pane` + `global` entrypoints, `0` required params), scope lock, Tier A/B checkpoints, rollback, decision ledger, recovery status, and audit telemetry (`structuredContent` + `<= 9,600 B` text fallback) |
+| `admin_ui_action` | App-only | `0 B` eager | Hidden UI bridge (`_meta.ui.visibility: ["app"]`) invoked exclusively by `ui://antilimity/admin-panel.html` (`tools/call`) for direct user mode/scope/checkpoint/rollback mutations (`--admin-only` mode exposes strictly `[admin, admin_ui_action]`) |
 
 ### Hard `MAX_MCP_UTF8_BYTES = 9,600` Transport Cap & Adaptive `<= 9,200 B` Budgeting
 
@@ -183,15 +193,15 @@ Watcher-cached (`SLOT_VERIFY_GT`) across all 15 languages with zero-FP EN/RU dis
 
 ---
 
-## 5. QuotaGuard Native C++20 WAL v10, `O(delta)` Cursor & Tier-0 Validators
+## 5. QuotaGuard Native C++20 WAL v11, `O(delta)` Cursor & Tier-0 Validators
 
-`quota_guard_fast.exe` (`payload/scripts/src/quota_guard_fast.cpp`) delivers sub-millisecond in-process validation and low-contention WAL v10 hook routing across 14 native `PreToolUse` matchers (preserving strictly 3 Windows inbox DLLs and `/DEBUG:NONE` — see `docs/BENCHMARKS.md` for measured host numbers).
+`quota_guard_fast.exe` (`payload/scripts/src/quota_guard_fast.cpp`) delivers sub-millisecond in-process validation and low-contention WAL v11 hook routing across 15 native `PreToolUse` matchers plus `Stop` (preserving strictly 3 Windows inbox DLLs and `/DEBUG:NONE` — see `docs/BENCHMARKS.md` for measured host numbers).
 
-### 5.1 WAL v10 Concurrency, `O(delta)` Transcript Cursor & Semantic Anti-Thrash
+### 5.1 WAL v11 Concurrency, `O(delta)` Transcript Cursor & Semantic Anti-Thrash
 
-1. **WAL `user_version = 10` & 32-Way Contention Immunity:** Concurrent zero-loss `v8/v9 -> v10` migration, 1-in-16 PID checkpoint leader election, single-call `ON CONFLICT DO UPDATE` collapses, covering `idx_ped_ns`/`idx_fm_ns` indexes, indexed `tool_history` pruning, and zero-write clean Tier-0 skip (eliminating `BEGIN IMMEDIATE` writes on clean config edits).
+1. **WAL `user_version = 11` & 32-Way Contention Immunity:** Concurrent zero-loss `v8/v9/v10 -> v11` migration adding 5 `admin_*` tables (`admin_mode_state`, `admin_sessions`, `admin_decisions`, `admin_checkpoints`, `admin_recovery_log`) while keeping `conv_state` 100% unchanged; 1-in-16 PID checkpoint leader election; single-call `ON CONFLICT DO UPDATE` collapses; covering `idx_ped_ns`/`idx_fm_ns` indexes; indexed `tool_history` pruning; and zero-write clean Tier-0 skip. When `autonomy.mode != "admin"`, all Admin logic short-circuits immediately (`0` extra SQLite queries, `0` DB writes, `~9.0 ms` p50 process wall `{}` on `stop`).
 2. **Three-Tier `O(delta)` Transcript Reader:** Tier 0 (`0 B`, `0 CreateFileW` via `GetFileAttributesExW` cursor match on steady turns), Tier 1 (`SetFilePointerEx` incremental `\n`-aligned delta fold), Tier 2 (auto progressive tail re-anchor on truncation/jump).
-3. **Semantic Anti-Thrash, `est_turns_to_200k` & 8 Native Routing Ports:** Non-blocking advisories for `read_file` A<->B ping-pong, `edit_file` region flip-flop, and failing `run_command` streaks; calibrated `est_turns_to_200k` projection and `tool_waste_stats` telemetry; native C++20 PowerShell 5.1 `&&` rewriter, `Start-Sleep` guard, `define_subagent` (`EnableMCPTools: true`), `mcp_ace_memory`, giant `read_file` line counting, and `self_check --fast`.
+3. **Semantic Anti-Thrash, `est_turns_to_200k` & Native Routing Ports:** Non-blocking advisories for `read_file` A<->B ping-pong, `edit_file` region flip-flop, and failing `run_command` streaks; calibrated `est_turns_to_200k` projection and `tool_waste_stats` telemetry; native C++20 PowerShell 5.1 `&&` rewriter, `Start-Sleep` guard, `define_subagent` (`EnableMCPTools: true`), `mcp_ace_memory`, `mcp_ace_admin` (`SEC-11E`), giant `read_file` line counting, and `self_check --fast`.
 
 ### 5.2 Four-Format Zero-Spawn Tier-0 Native Validators & 14-Language Async Diagnostics
 
@@ -199,3 +209,22 @@ Enabled for both `edit_file` and `write_file` (excluding `> 1 MiB`, binary, scra
 
 1. **Zero-Spawn Tier-0 Native C++20 Validators (`<= 512 KiB`, `0` Python spawns):** In-process pure-stdlib C++20 parsers validate **`.json`** (RFC 8259), **`.toml`** (tables, arrays, strings, numbers, RFC 3339 dates, dup keys), **`.xml`/`.svg`** (stack tag matcher, CDATA, DTD, attributes, entities), and **`.yaml`/`.yml`** (block-scalar aware structural validator, `0%` FP on CI/K8s YAML). Clean edits perform zero `state.db` writes when no prior error exists.
 2. **14-Language Offline AST & Stdlib Tier:** `.py`/`.ps1`/`.js` + `> 512 KiB` config files + Tree-sitter AST langs (`.ts`, `.tsx`, `.jsx`, `.c`, `.cpp`, `.h`, `.hpp`, `.rs`, `.go`, `.java`, `.cs`, `.kt`, `.lua`, `.glsl`) run detached offline workers guarded by double `mutated_at_ns` CAS checks (`0` tokens injected on clean edits).
+
+---
+
+## 6. Admin Mode Architecture (`v0.1.3`)
+
+### 6.1 Dual-Store Persistence & `%TEMP%`-Wipe Rehydration
+
+- **Durable Authority:** `%USERPROFILE%\.gemini\config\quota_guard_config.json` (`"autonomy"` object with monotonic `contract_epoch`) + `%USERPROFILE%\.gemini\config\scripts\ace_cache\ace_state.db` (`admin_mode_state`, `admin_sessions`, `admin_decisions`, `admin_checkpoints`, `admin_recovery_log`).
+- **Hot Hook Cache:** `%TEMP%\agy_quota_guard\state.db` (WAL `user_version = 11`). Mode/scope changes write atomically in order `quota_guard_config.json -> ace_state.db -> state.db`, taking effect on the very next hook invocation (`0 ms` restart delay). If `%TEMP%` is wiped or quarantined by `SEC-5`, `PreInvocation`/`Stop` automatically rehydrates session phase, active/last-good checkpoint IDs, detected verify command, and recovery counters from durable `ace_state.db`.
+
+### 6.2 Autonomous Lifecycle, Two-Tier Checkpoints & Bounded Self-Recovery
+
+1. **Lifecycle State Machine (`PLAN -> EXECUTE -> VERIFY -> RECOVER -> COMPLETE | BLOCKED`):** Automatically resets per-turn counters on a new `lastUserInput` hash after `COMPLETE`/`BLOCKED` while preserving `last_good_checkpoint_id` and decision/checkpoint history.
+2. **Two-Tier Checkpoints (`ace_admin.py` + `ace_vm.py` + `ace_branch.py`):**
+   - **Tier A (`sha256_snapshot`):** Content-addressed SHA-256 blobs under `ace_cache/admin_checkpoints/blobs/` (zlib-compressed `> 4 KiB`), supporting both Git and non-Git workspaces, LRU-pruned by `checkpoint_retention_max` (`25`) and `checkpoint_max_bytes_mb` (`64 MiB`). `rollback_checkpoint()` first creates a `"pre_rollback"` snapshot so even rollbacks are 100% reversible, restores files atomically via `.tmp.<pid>` + `os.replace`, invalidates `HotRepoCacheRegistry` + `Win32RepoWatcher`, and updates `file_mutations`.
+   - **Tier B (`cow_branch`):** Delegates to `ace_branch` isolated CoW branches. Multi-file (`>= 2`) or config/manifest edits inside `AtomicPatchAndVerify.apply()` and `ace_branch.merge_branch()` auto-checkpoint before primary disk mutation when `autonomy.mode == "admin"`.
+3. **10-Ecosystem Verify Detection & Bounded Self-Recovery:** `detect_verify_toolchain()` discovers verify commands in `3.7 ms` avg / `4.0 ms` p50 across 10 ecosystems (zero subprocesses) from Repo World Model 2.0 + filesystem markers (`pytest`/`unittest`, `cargo test`, `go test ./...`, `npx tsc --noEmit`/`npm test`, `gradlew.bat test`, `dotnet test --no-restore`, `ctest`, `py_compile`). After `>= 2` consecutive errors (or repeating error signature), `evaluate_recovery()` sets `pivot_required = 1` and injects `[RECOVERY PIVOT REQUIRED]` guidance; exceeding `max_auto_recovery_attempts` (`3`) escalates cleanly to `BLOCKED`.
+4. **Official `Stop` Hook & Anti-Premature-Stop Gate:** In `admin` mode, `quota_guard_fast.exe stop` (and Python parity `evaluate_stop_hook`) emits `{"decision":"continue","reason":...}` when the assistant ends with routine EN/RU confirmation-seeking phrases or leaves unverified edits (`needs_verify == 1` / `last_verify_rc != 0`), bounded strictly by `max_auto_nudges_per_turn` (`2`). It always emits `{}` immediately on non-admin modes, `USER_CANCELED`, `MAX_*`, `[ADMIN_BLOCKED:]`, `COMPLETE`, `BLOCKED`, subagents, and swarm workers (`conversationId != rootConversationId`).
+5. **MCP App UI Panel & Zero-Duplication Official Plugin:** `payload/ui/admin_panel.html` speaks standard SEP-1865 (`2026-01-26`) JSON-RPC over `window.parent.postMessage` (zero external URLs, zero `localStorage`, native Antigravity CSS variables). `install.ps1` deploys `payload/plugin/` to `%USERPROFILE%\.gemini\config\plugins\antilimity\` while omitting plugin `mcp_config.json` and `hooks.json` so global `ace` + global `hooks.json` remain the single authoritative server and hook dispatcher (`0` duplicate processes).

@@ -1,4 +1,4 @@
-"""Hardened Lexer-Aware Multi-Line Outliner & Symbol Extractor for AntiLimity v0.1.2 (ACE).
+"""Hardened Lexer-Aware Multi-Line Outliner & Symbol Extractor for AntiLimity v0.1.3 (ACE).
 
 Zero external dependencies (Python 3.10-3.14 stdlib only).
 Handles 15+ languages with full structural parity and all 7 language traps:
@@ -25,7 +25,7 @@ import re
 from dataclasses import dataclass
 from typing import Optional, Sequence
 
-ACE_OUTLINER_VERSION = "0.1.2"
+ACE_OUTLINER_VERSION = "0.1.3"
 
 BRACE_LANG_EXTS: dict[str, str] = {
     ".c": "c",

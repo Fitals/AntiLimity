@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-AntiLimity v0.1.2 Quota, Diagnostics, Cache Lifecycle & Telemetry Audit CLI (agy_quota_audit.py)
+AntiLimity v0.1.3 Quota, Diagnostics, Admin Mode, Cache Lifecycle & Telemetry Audit CLI (agy_quota_audit.py)
 
 Usage:
   python agy_quota_audit.py [--days 7] [--cid <prefix>] [--events] [--radar] [--db-mtime]
@@ -8,16 +8,23 @@ Usage:
   python agy_quota_audit.py --gc-cache [--dry-run] [--max-age-days 30] [--vacuum] [--purge-reverts] [--json]
   python agy_quota_audit.py --compare <cid_a> <cid_b> [--json]
   python agy_quota_audit.py --tools <cid|all> [--days 7] [--json]
+  python agy_quota_audit.py --mode <request_review|default|auto|turbo|admin> [--root <dir>]... [--json]
+  python agy_quota_audit.py --admin-status [--cid <cid>] [--root <dir>] [--json]
+  python agy_quota_audit.py --admin-audit [--cid <cid>] [--root <dir>] [--json]
+  python agy_quota_audit.py --admin-rollback <checkpoint_id> [--cid <cid>] [--json]
 
-Features (v0.1.2):
+Features (v0.1.3):
   - Exact per-call timestamp (`call_ts`) filtering by default (pass --db-mtime for legacy DB mtime).
   - Exact `f9` (thinking) vs `f10` (visible output) split without double-counting.
   - Strict 511MB-blob immunity (`length(data) <= 16 MiB` streaming SQL).
-  - 15-point `--doctor [--deep] [--fix] [--json]` health, PE32+ binary purity, Win32 watcher loopback,
-    deep SQLite WAL/freelist integrity, cache disk breakdown, N=10 native hook bench, and vendor SHA-256 check.
-  - Lock-safe `--gc-cache [--dry-run] [--max-age-days 30] [--vacuum] [--purge-reverts] [--json]` lifecycle GC.
-  - WAL v10 `--compare <a> <b>` side-by-side A/B session comparator with Per-Tool Delta Matrix & Waste Delta.
-  - WAL v10 `--tools <cid|all>` calibrated `bpt_ema` inflow heatmap, waste stats, ACE-vs-Raw ratio & hints.
+  - 11-point (16-point with `--deep`) `--doctor [--deep] [--fix] [--json]` health, Admin Mode & WAL v11
+    verification, PE32+ binary purity, Win32 watcher loopback, deep SQLite WAL/freelist integrity,
+    cache disk breakdown, N=10 native hook bench (incl. `Stop`), and vendor SHA-256 check.
+  - Admin Mode CLI (`--mode`, `--root`, `--admin-status`, `--admin-audit`, `--admin-rollback`).
+  - Lock-safe `--gc-cache [--dry-run] [--max-age-days 30] [--vacuum] [--purge-reverts] [--json]` lifecycle GC
+    (including orphaned Admin checkpoint blob pruning).
+  - WAL v11 `--compare <a> <b>` side-by-side A/B session comparator with Per-Tool Delta Matrix & Waste Delta.
+  - WAL v11 `--tools <cid|all>` calibrated `bpt_ema` inflow heatmap, waste stats, ACE-vs-Raw ratio & hints.
   - Live QuotaGuard & ACE cache/telemetry breakdown + 50-min KV-cache expiry radar.
 """
 
@@ -80,10 +87,17 @@ def _resolve_target_version() -> str:
                 return ver
     except Exception:
         pass
-    return "0.1.2"
+    return "0.1.3"
 
 
 TARGET_VERSION = _resolve_target_version()
+_ADMIN_TABLES = (
+    "admin_mode_state",
+    "admin_sessions",
+    "admin_decisions",
+    "admin_checkpoints",
+    "admin_recovery_log",
+)
 CONV_DIR = next((d for d in CONV_DIRS if d.is_dir()), CONV_DIRS[0])
 MAX_GEN_BLOB_BYTES = 16 * 1024 * 1024
 _EXPECTED_EXE_DLLS = ["winsqlite3.dll", "bcrypt.dll", "KERNEL32.dll"]
@@ -548,8 +562,8 @@ def _run_doctor_deep_checks(
     live_pids: list[dict[str, Any]],
     cflags: int,
 ) -> None:
-    """Checks (11)-(15) executed under `agy_quota_audit.py --doctor --deep`."""
-    # (11) Win32 ReadDirectoryChangesW Watcher Health & 150ms Loopback Probe
+    """Checks (12)-(16) executed under `agy_quota_audit.py --doctor --deep`."""
+    # (12) Win32 ReadDirectoryChangesW Watcher Health & 150ms Loopback Probe
     try:
         if str(scripts_dir) not in sys.path:
             sys.path.insert(0, str(scripts_dir))
@@ -557,7 +571,7 @@ def _run_doctor_deep_checks(
         watcher_cls = getattr(ace_common, "Win32RepoWatcher", None)
         if os.name != "nt" or watcher_cls is None:
             add_check(
-                11,
+                12,
                 "win32_watcher_health",
                 "WARN",
                 f"Win32RepoWatcher unavailable (os={os.name}, live_mcp_pids={len(live_pids)})",
@@ -603,7 +617,7 @@ def _run_doctor_deep_checks(
                     shutil.rmtree(td, ignore_errors=True)
             ok_w = bool(got_event and rmtree_ok and not err_msg)
             add_check(
-                11,
+                12,
                 "win32_watcher_health",
                 "PASS" if ok_w else ("WARN" if (not err_msg and rmtree_ok) else "FAIL"),
                 f"live_mcp_pids={len(live_pids)} loopback_event={got_event} ({event_ms}ms) teardown={close_ms}ms rmtree_clean={rmtree_ok}"
@@ -617,9 +631,9 @@ def _run_doctor_deep_checks(
                 },
             )
     except Exception as exc:
-        add_check(11, "win32_watcher_health", "WARN", f"watcher check error: {exc}")
+        add_check(12, "win32_watcher_health", "WARN", f"watcher check error: {exc}")
 
-    # (12) Deep SQLite WAL + PRAGMA integrity_check + Freelist Audit
+    # (13) Deep SQLite WAL + PRAGMA integrity_check + WAL v11 Admin Tables + Freelist Audit
     deep_dbs: dict[str, Any] = {}
     deep_fail = False
     deep_warn = False
@@ -640,14 +654,17 @@ def _run_doctor_deep_checks(
                 fc = int(con.execute("PRAGMA freelist_count").fetchone()[0])
                 av = int(con.execute("PRAGMA auto_vacuum").fetchone()[0])
                 uv = int(con.execute("PRAGMA user_version").fetchone()[0])
+                tbls = {str(r[0]) for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
             finally:
                 con.close()
             fl_pct = round(100.0 * fc / max(1, pc), 1)
             wal_p = Path(str(dbp) + "-wal")
             wal_kb = round(wal_p.stat().st_size / 1024.0, 1) if wal_p.is_file() else 0.0
+            admin_present = sum(1 for t in _ADMIN_TABLES if t in tbls)
             deep_dbs[lbl] = {
                 "integrity": ic,
                 "user_version": uv,
+                "admin_tables": f"{admin_present}/5",
                 "pages": pc,
                 "freelist": fc,
                 "freelist_pct": fl_pct,
@@ -656,7 +673,9 @@ def _run_doctor_deep_checks(
             }
             if ic != "ok":
                 deep_fail = True
-            if lbl == "state.db" and uv != 10:
+            if lbl == "state.db" and (uv != 11 or admin_present != 5):
+                deep_warn = True
+            if lbl == "ace_cache/ace_state.db" and admin_present != 5:
                 deep_warn = True
             if fl_pct > 20.0 or wal_kb > 4096.0:
                 deep_warn = True
@@ -664,16 +683,16 @@ def _run_doctor_deep_checks(
             deep_dbs[lbl] = f"LOCKED_OR_ERR:{exc}"
             deep_warn = True
     add_check(
-        12,
+        13,
         "sqlite_wal_deep_integrity",
         "FAIL" if deep_fail else ("WARN" if deep_warn else "PASS"),
         f"checked={len([v for v in deep_dbs.values() if v != 'absent'])} dbs fail={deep_fail} warn={deep_warn}",
         deep_dbs,
     )
 
-    # (13) Cache Disk Footprint Breakdown (ace_cache, STATE_DIR, %TEMP%/ace_branches)
+    # (14) Cache Disk Footprint Breakdown (ace_cache, admin_checkpoints, STATE_DIR, %TEMP%/ace_branches)
     ace_by_kind: dict[str, int] = {
-        "graph": 0, "fts": 0, "contracts": 0, "ext_oracle": 0, "ace_state": 0, "memory": 0, "other": 0,
+        "graph": 0, "fts": 0, "contracts": 0, "ext_oracle": 0, "ace_state": 0, "admin_checkpoints": 0, "memory": 0, "other": 0,
     }
     ace_total_b = 0
     if ace_cache_dir.is_dir():
@@ -685,8 +704,11 @@ def _run_doctor_deep_checks(
             except OSError:
                 continue
             ace_total_b += sz
+            rel_low = str(p.relative_to(ace_cache_dir)).replace("\\", "/").lower()
             nm = p.name.lower()
-            if nm.startswith("graph_"):
+            if rel_low.startswith("admin_checkpoints/"):
+                ace_by_kind["admin_checkpoints"] += sz
+            elif nm.startswith("graph_"):
                 ace_by_kind["graph"] += sz
             elif nm.startswith("fts_"):
                 ace_by_kind["fts"] += sz
@@ -733,16 +755,16 @@ def _run_doctor_deep_checks(
         "branches_revert": br_revert,
     }
     add_check(
-        13,
+        14,
         "cache_disk_breakdown",
         "WARN" if (grand_mb > 512.0 or br_orphan >= 5) else "PASS",
         f"total={grand_mb:.2f}MB (ace_cache={disk_data['ace_cache_mb']:.2f}MB state={disk_data['state_dir_mb']:.2f}MB branches={disk_data['ace_branches_mb']:.2f}MB orphan_branches={br_orphan})",
         disk_data,
     )
 
-    # (14) N=10 Native Hook Micro-Bench + 16-Way Contention Burst
+    # (15) N=10 Native Hook Micro-Bench + Stop Fast-Exit + 16-Way Contention Burst
     if exe_path is None:
-        add_check(14, "hook_latency_deep_bench", "WARN", "skipped deep native bench (no .exe)")
+        add_check(15, "hook_latency_deep_bench", "WARN", "skipped deep native bench (no .exe)")
     else:
         try:
             with tempfile.TemporaryDirectory(prefix="antilimity_deepbench_") as btd:
@@ -753,7 +775,7 @@ def _run_doctor_deep_checks(
                 f_toml = bdp / "s.toml"
                 f_xml = bdp / "s.xml"
                 f_yaml = bdp / "s.yaml"
-                f_json.write_text('{"ok": true, "v": "0.1.2"}\n', encoding="utf-8")
+                f_json.write_text('{"ok": true, "v": "0.1.3"}\n', encoding="utf-8")
                 f_toml.write_text('[pkg]\nname = "demo"\nver = 1\n', encoding="utf-8")
                 f_xml.write_text('<root><item id="1">ok</item></root>\n', encoding="utf-8")
                 f_yaml.write_text('name: ci\njobs:\n  test:\n    runs-on: windows-latest\n', encoding="utf-8")
@@ -767,7 +789,8 @@ def _run_doctor_deep_checks(
                 from quota_guard import SCHEMA_SQL
                 c.executescript(SCHEMA_SQL)
                 c.execute("PRAGMA journal_mode=WAL")
-                c.execute("PRAGMA user_version=10")
+                c.execute("PRAGMA user_version=11")
+                c.execute("INSERT OR IGNORE INTO admin_mode_state(id, mode, updated_at) VALUES(1, 'default', 0)")
                 c.execute(
                     "INSERT INTO conv_state(cid, is_workflow_child, caller_is_ro, last_pr_step, last_pt, jail_line0_checked, updated_at) "
                     "VALUES('bench-cid', 0, 0, 1, 24000, 1, ?)",
@@ -813,6 +836,7 @@ def _run_doctor_deep_checks(
                 b_res["post_tool_xml"] = _bench_n("post_tool", {"conversationId": "bench-cid", "error": "", "toolCall": {"name": "edit_file", "args": {"Path": str(f_xml)}}})
                 b_res["post_tool_yaml"] = _bench_n("post_tool", {"conversationId": "bench-cid", "error": "", "toolCall": {"name": "edit_file", "args": {"Path": str(f_yaml)}}})
                 b_res["post_inv_prose"] = _bench_n("post_invocation", {"conversationId": "bench-cid", "transcriptPath": str(b_tp)})
+                b_res["stop_fast_exit"] = _bench_n("stop", {"conversationId": "bench-cid", "transcriptPath": str(b_tp)})
 
                 # 16-way burst contention
                 burst_raw = json.dumps({"conversationId": "bench-cid", "transcriptPath": str(b_tp), "toolCall": {"name": "edit_file", "args": {"Path": str(f_json)}}}).encode("utf-8")
@@ -822,28 +846,28 @@ def _run_doctor_deep_checks(
                 burst_errs = sum(1 for rc, _ in outs if rc != 0)
                 burst_ts = [ms for _, ms in outs]
                 b_res["burst_16way"] = {"p50": _percentile(burst_ts, 50), "p95": _percentile(burst_ts, 95), "errors": burst_errs}
-                st_14 = "FAIL" if burst_errs > 0 else ("WARN" if (b_res["pre_tool_edit"]["p50"] > 30.0 or b_res["burst_16way"]["p95"] > 150.0) else "PASS")
+                st_15 = "FAIL" if burst_errs > 0 else ("WARN" if (b_res["pre_tool_edit"]["p50"] > 30.0 or b_res["burst_16way"]["p95"] > 150.0) else "PASS")
                 add_check(
-                    14,
+                    15,
                     "hook_latency_deep_bench",
-                    st_14,
+                    st_15,
                     f"pre_edit={b_res['pre_tool_edit']['p50']}ms steady={b_res['pre_inv_steady']['p50']}ms delta={b_res['pre_inv_delta']['p50']}ms "
-                    f"tier0(j/t/x/y)={b_res['post_tool_json']['p50']}/{b_res['post_tool_toml']['p50']}/{b_res['post_tool_xml']['p50']}/{b_res['post_tool_yaml']['p50']}ms "
+                    f"stop={b_res['stop_fast_exit']['p50']}ms tier0(j/t/x/y)={b_res['post_tool_json']['p50']}/{b_res['post_tool_toml']['p50']}/{b_res['post_tool_xml']['p50']}/{b_res['post_tool_yaml']['p50']}ms "
                     f"16way={b_res['burst_16way']['p50']}/{b_res['burst_16way']['p95']}ms(err={burst_errs})",
                     b_res,
                 )
         except Exception as exc:
-            add_check(14, "hook_latency_deep_bench", "WARN", f"deep bench error: {exc}")
+            add_check(15, "hook_latency_deep_bench", "WARN", f"deep bench error: {exc}")
 
-    # (15) vendor_py312/MANIFEST.sha256 Independent Verification
+    # (16) vendor_py312/MANIFEST.sha256 Independent Verification
     vdir = _find_vendor_dir(scripts_dir)
     if vdir is None:
-        add_check(15, "vendor_manifest_sha256", "WARN", "vendor_py312 absent (stdlib fallback active)", {"present": False})
+        add_check(16, "vendor_manifest_sha256", "WARN", "vendor_py312 absent (stdlib fallback active)", {"present": False})
     else:
         manifest = vdir / "MANIFEST.sha256"
         if not manifest.is_file():
             add_check(
-                15,
+                16,
                 "vendor_manifest_sha256",
                 "WARN",
                 f"vendor dir={vdir.name} present, MANIFEST.sha256 absent",
@@ -879,18 +903,18 @@ def _run_doctor_deep_checks(
                         mismatched.append(rel)
                 ok_v = (checked > 0 and not missing and not mismatched)
                 add_check(
-                    15,
+                    16,
                     "vendor_manifest_sha256",
                     "PASS" if ok_v else ("FAIL" if mismatched or missing else "WARN"),
                     f"verified={checked} missing={len(missing)} mismatched={len(mismatched)} ({vdir.name})",
                     {"checked": checked, "missing": missing[:10], "mismatched": mismatched[:10]},
                 )
             except Exception as exc:
-                add_check(15, "vendor_manifest_sha256", "FAIL", f"manifest error: {exc}")
+                add_check(16, "vendor_manifest_sha256", "FAIL", f"manifest error: {exc}")
 
 
 def run_doctor(fix: bool = False, as_json: bool = False, deep: bool = False) -> int:
-    """10-point (15-point with --deep) AntiLimity v0.1.2 self-diagnostics with optional --fix maintenance."""
+    """11-point (16-point with --deep) AntiLimity v0.1.3 self-diagnostics with optional --fix maintenance."""
     scripts_dir = Path(__file__).resolve().parent
     ace_cache_dir = _resolve_ace_cache_dir()
     exe_path = _find_native_exe()
@@ -1020,7 +1044,8 @@ def run_doctor(fix: bool = False, as_json: bool = False, deep: bool = False) -> 
                 from quota_guard import SCHEMA_SQL
                 c.executescript(SCHEMA_SQL)
                 c.execute("PRAGMA journal_mode=WAL")
-                c.execute("PRAGMA user_version=10")
+                c.execute("PRAGMA user_version=11")
+                c.execute("INSERT OR IGNORE INTO admin_mode_state(id, mode, updated_at) VALUES(1, 'default', 0)")
                 c.execute(
                     "INSERT INTO conv_state(cid, is_workflow_child, caller_is_ro, last_pr_step, last_pt, jail_line0_checked, updated_at) "
                     "VALUES('doc-cid', 0, 0, 1, 25000, 1, ?)",
@@ -1047,16 +1072,18 @@ def run_doctor(fix: bool = False, as_json: bool = False, deep: bool = False) -> 
                 pt_ms = _bench("pre_tool", {"conversationId": "doc-cid", "transcriptPath": str(t_tp), "toolCall": {"name": "edit_file", "args": {"Path": str(t_json)}}})
                 pi_ms = _bench("pre_invocation", {"conversationId": "doc-cid", "transcriptPath": str(t_tp)})
                 po_ms = _bench("post_tool", {"conversationId": "doc-cid", "error": "", "toolCall": {"name": "edit_file", "args": {"Path": str(t_json)}}})
+                st_ms = _bench("stop", {"conversationId": "doc-cid", "transcriptPath": str(t_tp)})
                 lat_data = {
                     "pre_tool_p50_ms": _percentile(pt_ms, 50),
                     "pre_inv_p50_ms": _percentile(pi_ms, 50),
                     "post_tool_json_p50_ms": _percentile(po_ms, 50),
+                    "stop_p50_ms": _percentile(st_ms, 50),
                 }
                 add_check(
                     3,
                     "hook_latency_probe",
                     "PASS" if lat_data["pre_tool_p50_ms"] <= 30.0 else "WARN",
-                    f"pre_tool={lat_data['pre_tool_p50_ms']}ms pre_inv={lat_data['pre_inv_p50_ms']}ms post_tool(.json)={lat_data['post_tool_json_p50_ms']}ms",
+                    f"pre_tool={lat_data['pre_tool_p50_ms']}ms pre_inv={lat_data['pre_inv_p50_ms']}ms post_tool(.json)={lat_data['post_tool_json_p50_ms']}ms stop={lat_data['stop_p50_ms']}ms",
                     lat_data,
                 )
         except Exception as exc:
@@ -1235,6 +1262,90 @@ def run_doctor(fix: bool = False, as_json: bool = False, deep: bool = False) -> 
         {"recent_24h_errors": recent_errs},
     )
 
+    # (11) Admin Mode, WAL v11 & Stop Hook Health
+    admin_info: dict[str, Any] = {
+        "ace_admin_ok": False,
+        "mode": "unknown",
+        "forbid_os_elevation": True,
+        "authorized_roots_count": 0,
+        "ui_panel_present": False,
+        "stop_hook_registered": None,
+        "state_db_v11": None,
+    }
+    admin_status_lbl = "PASS"
+    admin_notes: list[str] = []
+    try:
+        if str(scripts_dir) not in sys.path:
+            sys.path.insert(0, str(scripts_dir))
+        import ace_admin as _aa  # type: ignore[import-not-found]
+        admin_info["ace_admin_ok"] = True
+        st_a = _aa.get_status(
+            config_path=str(CONFIG_PATH),
+            state_db=str(STATE_DB),
+            ace_db=str(ace_cache_dir / "ace_state.db"),
+            limit=3,
+        )
+        auto_d = st_a.get("autonomy") or {}
+        admin_info["mode"] = str(st_a.get("mode") or auto_d.get("mode") or "default")
+        admin_info["forbid_os_elevation"] = bool(auto_d.get("forbid_os_elevation", True))
+        admin_info["authorized_roots_count"] = len(auto_d.get("authorized_roots") or [])
+        if not admin_info["forbid_os_elevation"]:
+            admin_status_lbl = "FAIL"
+            admin_notes.append("forbid_os_elevation!=True")
+    except Exception as exc:
+        admin_status_lbl = "WARN"
+        admin_notes.append(f"ace_admin_err={exc}")
+
+    ui_cands = [
+        scripts_dir / "ui" / "admin_panel.html",
+        scripts_dir.parent / "ui" / "admin_panel.html",
+    ]
+    admin_info["ui_panel_present"] = any(p.is_file() for p in ui_cands)
+
+    hooks_json_p = CONFIG_DIR / "hooks.json"
+    if hooks_json_p.is_file():
+        try:
+            hj = json.loads(hooks_json_p.read_text(encoding="utf-8-sig"))
+            has_stop = isinstance(hj, dict) and (
+                "Stop" in hj
+                or any(isinstance(v, dict) and "Stop" in v for v in hj.values())
+            )
+            admin_info["stop_hook_registered"] = bool(has_stop)
+            if not has_stop and admin_status_lbl == "PASS":
+                admin_status_lbl = "WARN"
+                admin_notes.append("Stop hook not registered in hooks.json")
+        except Exception:
+            admin_info["stop_hook_registered"] = False
+
+    if STATE_DB.is_file():
+        try:
+            scon = sqlite3.connect(STATE_DB.resolve().as_uri() + "?mode=ro", uri=True, timeout=1.0)
+            try:
+                suv = int(scon.execute("PRAGMA user_version").fetchone()[0])
+                stbls = {str(r[0]) for r in scon.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+                acnt = sum(1 for t in _ADMIN_TABLES if t in stbls)
+            finally:
+                scon.close()
+            admin_info["state_db_v11"] = (suv >= 11 and acnt == 5)
+            admin_info["state_db_user_version"] = suv
+            admin_info["state_db_admin_tables"] = f"{acnt}/5"
+            if suv < 11 or acnt < 5:
+                if admin_status_lbl == "PASS":
+                    admin_status_lbl = "WARN"
+                admin_notes.append(f"state.db uv={suv} admin_tables={acnt}/5")
+        except Exception:
+            pass
+
+    add_check(
+        11,
+        "admin_mode_health",
+        admin_status_lbl,
+        f"mode={admin_info['mode']} roots={admin_info['authorized_roots_count']} forbid_elev={admin_info['forbid_os_elevation']} "
+        f"ui_panel={admin_info['ui_panel_present']} stop_hook={admin_info['stop_hook_registered']}"
+        + (f" ({'; '.join(admin_notes)})" if admin_notes else ""),
+        admin_info,
+    )
+
     if deep:
         _run_doctor_deep_checks(checks, add_check, scripts_dir, ace_cache_dir, exe_path, live_pids, cflags)
 
@@ -1296,6 +1407,7 @@ def run_gc_cache(
         "pruned_sheets": 0,
         "pruned_corrupt_files": 0,
         "pruned_dead_pids": 0,
+        "pruned_admin_blobs": 0,
         "state_db_rows_deleted": 0,
         "events_log_truncated": False,
         "details": [],
@@ -1598,6 +1710,51 @@ def run_gc_cache(
         except OSError:
             report["locked_skipped"] += 1
 
+    # 8b. Prune orphaned Admin Mode checkpoint blobs not referenced by active/clean admin_checkpoints
+    admin_blobs_dir = ace_cache_dir / "admin_checkpoints" / "blobs"
+    if admin_blobs_dir.is_dir():
+        ref_shas: set[str] = set()
+        adb_p = ace_cache_dir / "ace_state.db"
+        if adb_p.is_file():
+            try:
+                con_ab = sqlite3.connect(adb_p.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.5)
+                try:
+                    for (mjson,) in con_ab.execute(
+                        "SELECT manifest_json FROM admin_checkpoints WHERE status IN ('clean','active')"
+                    ).fetchall():
+                        try:
+                            md = json.loads(str(mjson or "{}"))
+                            files_m = md.get("files") if isinstance(md, dict) else None
+                            if isinstance(files_m, dict):
+                                for entry in files_m.values():
+                                    if isinstance(entry, dict) and entry.get("sha256"):
+                                        ref_shas.add(str(entry["sha256"]).lower())
+                        except Exception:
+                            pass
+                finally:
+                    con_ab.close()
+            except Exception:
+                pass
+        for bp in admin_blobs_dir.rglob("*"):
+            if not bp.is_file():
+                continue
+            bname = bp.name.lower()
+            if bname in ref_shas:
+                continue
+            try:
+                st_b = bp.stat()
+                if (now - st_b.st_mtime) < 300:
+                    continue
+                if dry_run:
+                    report["pruned_admin_blobs"] += 1
+                    _account(st_b.st_size, False)
+                else:
+                    bp.unlink(missing_ok=True)
+                    report["pruned_admin_blobs"] += 1
+                    _account(st_b.st_size, True)
+            except OSError:
+                report["locked_skipped"] += 1
+
     report["reclaimable_mb"] = round(report["reclaimable_bytes"] / (1024.0 * 1024.0), 2)
     report["reclaimed_mb"] = round(report["reclaimed_bytes"] / (1024.0 * 1024.0), 2)
     if as_json:
@@ -1619,7 +1776,7 @@ def run_gc_cache(
 
 
 def _load_state_db_session_telemetry(cid: str) -> tuple[dict[str, Any], dict[str, dict[str, int]]]:
-    """Read WAL v10 conv_state + tool_waste_stats for `cid` (or all if cid=='') from STATE_DB (RO)."""
+    """Read WAL v11 conv_state + tool_waste_stats for `cid` (or all if cid=='') from STATE_DB (RO)."""
     conv_meta: dict[str, Any] = {"bpt_ema": 3.1, "est_turns_to_200k": -1, "last_velocity": 0}
     waste_map: dict[str, dict[str, int]] = {}
     if not STATE_DB.is_file():
@@ -1848,7 +2005,7 @@ def run_compare(cid_a: str, cid_b: str, as_json: bool = False) -> int:
                 f"{td['delta_kb_pct']:>10s} {td['a_calls']:>5d}->{td['b_calls']:<5d}"
             )
     if wa_sum or wb_sum:
-        print("\nWaste Events Delta (WAL v10):")
+        print("\nWaste Events Delta (WAL v11):")
         for wk in ("bloat_events", "reread_blocks", "loop_blocks", "thrash_warnings"):
             print(f"  {wk:18s} A={wa_tot[wk]:4d}  B={wb_tot[wk]:4d}  ({_pct_delta(wa_tot[wk], wb_tot[wk])})")
     return 0
@@ -2002,6 +2159,108 @@ def run_tools_roi(cid_prefix: str, as_json: bool = False, days: float = 7.0) -> 
     return 0
 
 
+def _load_ace_admin_mod() -> Any:
+    scripts_dir = str(Path(__file__).resolve().parent)
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import ace_admin  # type: ignore[import-not-found]
+    return ace_admin
+
+
+def run_admin_mode_switch(mode: str, roots: list[str] | None = None, as_json: bool = False) -> int:
+    ace_cache_dir = _resolve_ace_cache_dir()
+    aa = _load_ace_admin_mod()
+    res = aa.set_mode(
+        mode,
+        authorized_roots=(roots if roots else None),
+        updated_by="doctor",
+        config_path=str(CONFIG_PATH),
+        state_db=str(STATE_DB),
+        ace_db=str(ace_cache_dir / "ace_state.db"),
+    )
+    if as_json:
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+    else:
+        if res.get("ok"):
+            auto_d = res.get("autonomy") or {}
+            print(
+                f"=== AntiLimity v{TARGET_VERSION} Autonomy Mode Updated ===\n"
+                f"  mode={res.get('mode')} epoch={res.get('contract_epoch')} "
+                f"forbid_os_elevation={auto_d.get('forbid_os_elevation', True)} "
+                f"roots={auto_d.get('authorized_roots', [])}"
+            )
+        else:
+            print(f"ERROR: {res.get('error', 'mode switch failed')}")
+    return 0 if res.get("ok") else 1
+
+
+def run_admin_status_cmd(cid: str = "", root: str = "", as_json: bool = False, audit_mode: bool = False) -> int:
+    ace_cache_dir = _resolve_ace_cache_dir()
+    aa = _load_ace_admin_mod()
+    st = aa.get_status(
+        cid=cid,
+        root=root,
+        config_path=str(CONFIG_PATH),
+        state_db=str(STATE_DB),
+        ace_db=str(ace_cache_dir / "ace_state.db"),
+        limit=(25 if audit_mode else 10),
+    )
+    if as_json:
+        print(json.dumps(st, indent=2, ensure_ascii=False))
+        return 0 if st.get("ok") else 1
+    auto_d = st.get("autonomy") or {}
+    tel = st.get("telemetry") or {}
+    hdr = "Admin Audit Ledger" if audit_mode else "Admin Mode Status"
+    print(f"=== AntiLimity v{TARGET_VERSION} {hdr} ===")
+    print(
+        f"  mode={st.get('mode')} epoch={auto_d.get('contract_epoch', 1)} "
+        f"phase={tel.get('phase', 'PLAN')} needs_verify={tel.get('needs_verify', False)} "
+        f"forbid_os_elevation={auto_d.get('forbid_os_elevation', True)}"
+    )
+    print(f"  authorized_roots={auto_d.get('authorized_roots', [])}")
+    print(
+        f"  telemetry: auto_approved={tel.get('auto_approved_count', 0)} blocked={tel.get('blocked_ops_count', 0)} "
+        f"edits={tel.get('edited_files_count', 0)} recoveries={tel.get('recovery_attempts', 0)} "
+        f"nudges={tel.get('auto_nudge_count', 0)}"
+    )
+    chks = st.get("checkpoints") or []
+    decs = st.get("decisions") or []
+    recs = st.get("recoveries") or []
+    print(f"  checkpoints={len(chks)} decisions={len(decs)} recoveries={len(recs)}")
+    if audit_mode:
+        for d in decs[:15]:
+            print(f"  [DEC] {d.get('decision_id')} ({d.get('status')}): {d.get('title')} -> {d.get('choice')}")
+        for c in chks[:15]:
+            print(f"  [CHK] {c.get('checkpoint_id')} ({c.get('kind')}/{c.get('status')}): {c.get('label')} files={c.get('file_count')}")
+        for r in recs[:15]:
+            print(f"  [REC] #{r.get('attempt_no')} ({r.get('outcome')}): {r.get('error_kind')} -> {r.get('action_taken')}")
+    return 0 if st.get("ok") else 1
+
+
+def run_admin_rollback_cmd(checkpoint_id: str, cid: str = "", as_json: bool = False) -> int:
+    ace_cache_dir = _resolve_ace_cache_dir()
+    aa = _load_ace_admin_mod()
+    res = aa.rollback_checkpoint(
+        checkpoint_id,
+        cid=cid,
+        config_path=str(CONFIG_PATH),
+        state_db=str(STATE_DB),
+        ace_db=str(ace_cache_dir / "ace_state.db"),
+    )
+    if as_json:
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+    else:
+        if res.get("ok"):
+            print(
+                f"=== AntiLimity v{TARGET_VERSION} Admin Rollback Complete ===\n"
+                f"  checkpoint={res.get('checkpoint_id')} pre_rollback={res.get('pre_rollback_checkpoint_id')} "
+                f"restored={len(res.get('restored_files') or [])} removed={len(res.get('removed_files') or [])}"
+            )
+        else:
+            print(f"ERROR: {res.get('error', 'rollback failed')}")
+    return 0 if res.get("ok") else 1
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=f"AntiLimity v{TARGET_VERSION} Quota & Diagnostics Audit CLI")
     ap.add_argument("--days", type=float, default=7.0)
@@ -2009,8 +2268,8 @@ def main() -> None:
     ap.add_argument("--events", action="store_true")
     ap.add_argument("--radar", action="store_true")
     ap.add_argument("--db-mtime", action="store_true", help="Legacy DB mtime filter instead of exact call_ts")
-    ap.add_argument("--doctor", action="store_true", help="Run 10-point (15-point with --deep) AntiLimity self-diagnostics")
-    ap.add_argument("--deep", action="store_true", help="Enable deep checks (11-15) with --doctor")
+    ap.add_argument("--doctor", action="store_true", help="Run 11-point (16-point with --deep) AntiLimity self-diagnostics")
+    ap.add_argument("--deep", action="store_true", help="Enable deep checks (12-16) with --doctor")
     ap.add_argument("--fix", action="store_true", help="Safe maintenance with --doctor (prune dead PIDs, GC state.db)")
     ap.add_argument("--gc-cache", action="store_true", help="Lock-safe garbage collection across ACE cache, WAL, branches & sheets")
     ap.add_argument("--dry-run", action="store_true", help="Report reclaimable bytes without mutating files (with --gc-cache)")
@@ -2019,9 +2278,33 @@ def main() -> None:
     ap.add_argument("--purge-reverts", action="store_true", help="Also purge <7d branch revert backups (with --gc-cache)")
     ap.add_argument("--compare", nargs=2, metavar=("CID_A", "CID_B"), help="Side-by-side A/B session comparison")
     ap.add_argument("--tools", type=str, default="", help="Per-tool inflow heatmap & waste ROI for CID prefix or 'all'")
-    ap.add_argument("--json", action="store_true", help="Machine-readable JSON output for --doctor/--gc-cache/--compare/--tools")
+    ap.add_argument(
+        "--mode",
+        type=str,
+        choices=["request_review", "default", "auto", "turbo", "admin"],
+        default="",
+        help="Switch AntiLimity autonomy mode (request_review|default|auto|turbo|admin)",
+    )
+    ap.add_argument(
+        "--root",
+        action="append",
+        default=[],
+        help="Authorized workspace root directory (repeatable with --mode, or filter with --admin-status/--admin-audit)",
+    )
+    ap.add_argument("--admin-status", action="store_true", help="Display Admin Mode status, locked roots, and session telemetry")
+    ap.add_argument("--admin-audit", action="store_true", help="Display Admin Mode decision ledger, checkpoints, and recovery log")
+    ap.add_argument("--admin-rollback", type=str, default="", metavar="CHECKPOINT_ID", help="Atomically roll back an Admin checkpoint")
+    ap.add_argument("--json", action="store_true", help="Machine-readable JSON output for --doctor/--gc-cache/--compare/--tools/--mode/--admin-*")
     args = ap.parse_args()
 
+    if args.mode:
+        raise SystemExit(run_admin_mode_switch(args.mode, roots=args.root, as_json=args.json))
+    if args.admin_status:
+        raise SystemExit(run_admin_status_cmd(cid=args.cid, root=(args.root[0] if args.root else ""), as_json=args.json, audit_mode=False))
+    if args.admin_audit:
+        raise SystemExit(run_admin_status_cmd(cid=args.cid, root=(args.root[0] if args.root else ""), as_json=args.json, audit_mode=True))
+    if args.admin_rollback:
+        raise SystemExit(run_admin_rollback_cmd(args.admin_rollback, cid=args.cid, as_json=args.json))
     if args.doctor:
         raise SystemExit(run_doctor(fix=args.fix, as_json=args.json, deep=args.deep))
     if args.gc_cache:

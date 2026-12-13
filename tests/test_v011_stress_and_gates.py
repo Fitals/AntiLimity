@@ -694,7 +694,7 @@ def main() -> int:
             init_r = next(m["result"] for m in msgs if m.get("id") == 1)
             assert init_r["serverInfo"]["version"] == EXPECTED_VER, init_r
             tools = next(m["result"]["tools"] for m in msgs if m.get("id") == 2)
-            eager = [t for t in tools if t["name"] not in ("branch", "media")]
+            eager = [t for t in tools if t["name"] not in ("branch", "media", "admin", "admin_ui_action")]
             assert len(eager) == 6, [t["name"] for t in eager]
             eager_bytes = len(json.dumps(eager, separators=(",", ":")).encode("utf-8"))
             assert eager_bytes <= 3316, f"Eager wire schema {eager_bytes} B > 3,316 B"

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Deadlock-proof fail-open launcher for AntiLimity v0.1.2 (QuotaGuard) hooks.
+Deadlock-proof fail-open launcher for AntiLimity v0.1.3 (QuotaGuard) hooks.
 Catches ALL BaseException (including SyntaxError / ImportError / re.error)
 so a bug in quota_guard.py can NEVER block or lock out Antigravity tools.
 Compatible with `python.exe -S -B` (skips site-packages & .pyc writes).
@@ -21,7 +21,7 @@ def _fail_open(mode: str, exc: BaseException) -> None:
             f.write(traceback.format_exc() + "\n")
     except Exception:
         pass
-    out = b'{"decision":"allow"}' if mode in ("pre_tool", "PreToolUse") else b"{}"
+    out = b'{"decision":"allow"}' if mode in ("pre_tool", "pre_tool_edit", "PreToolUse") else b"{}"
     try:
         sys.stdout.buffer.write(out)
         sys.stdout.buffer.flush()

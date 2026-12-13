@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""AntiLimity v0.1.2 (ACE) Production Zero-FP Polyglot Report / Citation / Mixin / Symbol Verifier 2.5.
+"""AntiLimity v0.1.3 (ACE) Production Zero-FP Polyglot Report / Citation / Mixin / Symbol Verifier 2.5.
 
 Hardened invariants:
   - Explicit on-demand verifier ONLY (NEVER hard-denies `write_file`).
@@ -35,7 +35,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 import ace_common
 import ace_contracts
 
-ACE_VERIFY_VERSION = "0.1.2"
+ACE_VERIFY_VERSION = "0.1.3"
 
 HARD_ERROR_CODES: tuple[str, ...] = (
     "MISSING_FILE",
@@ -2415,7 +2415,7 @@ def format_verify_report(res: dict[str, Any]) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="AntiLimity v0.1.2 (ACE) Zero-FP Polyglot Report/Citation/Mixin Verifier CLI")
+    ap = argparse.ArgumentParser(description="AntiLimity v0.1.3 (ACE) Zero-FP Polyglot Report/Citation/Mixin Verifier CLI")
     ap.add_argument("--source", type=Path, required=True, help="Target repository root")
     ap.add_argument("--verify", type=Path, required=True, help="Markdown report file to verify")
     ap.add_argument("--db", type=Path, default=None, help="Optional isolated SQLite contracts cache DB path")

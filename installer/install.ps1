@@ -2,6 +2,8 @@
     [string]$TargetHome = "",
     [Alias("Mode")]
     [string]$Profile = "",
+    [string]$AutonomyMode = "",
+    [string]$AdminRoot = "",
     [Alias("Silent")]
     [switch]$NonInteractive,
     [switch]$SkipVenv,
@@ -13,7 +15,7 @@ $ErrorActionPreference = "Stop"
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $OutputEncoding = [System.Text.Encoding]::UTF8
 
-$AntiLimityVersion = "0.1.2"
+$AntiLimityVersion = "0.1.3"
 $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $PackRoot  = Split-Path -Parent $ScriptDir
@@ -32,6 +34,8 @@ $ScriptsDir   = Join-Path $ConfigDir  "scripts"
 $RulesDir     = Join-Path $ConfigDir  "rules"
 $SkillsDir    = Join-Path $ConfigDir  "skills"
 $WorkflowsDir = Join-Path $ConfigDir  "workflows"
+$UiDir        = Join-Path $ConfigDir  "ui"
+$PluginsDir   = Join-Path $ConfigDir  "plugins"
 
 function Write-Info([string]$msg) { Write-Host $msg -ForegroundColor Cyan }
 function Write-Ok([string]$msg)   { Write-Host "[OK] $msg" -ForegroundColor Green }
@@ -149,6 +153,36 @@ function Copy-TreeMerge([string]$src, [string]$dst) {
             Copy-TreeMerge $entry.FullName $target
         } else {
             Copy-FileSafe $entry.FullName $target
+        }
+    }
+}
+
+function Copy-PluginTreeNoDup([string]$src, [string]$dst, [string]$homeStr, [string]$homeEscStr, [bool]$isRoot = $true) {
+    if (-not (Test-Path -LiteralPath $dst)) {
+        New-Item -ItemType Directory -Path $dst -Force | Out-Null
+    }
+    # Zero-duplication rule: omit plugin mcp_config.json and hooks.json because global ace + hooks.json are authoritative
+    $skipRootFiles = @("mcp_config.json", "hooks.json")
+    foreach ($entry in @(Get-ChildItem -LiteralPath $src -Force)) {
+        if ($isRoot -and -not $entry.PSIsContainer -and ($skipRootFiles -contains $entry.Name.ToLowerInvariant())) {
+            continue
+        }
+        $target = Join-Path $dst $entry.Name
+        if ($entry.PSIsContainer) {
+            Copy-PluginTreeNoDup $entry.FullName $target $homeStr $homeEscStr $false
+        } else {
+            if ($entry.Extension -ieq ".md") {
+                $rawMd = [System.IO.File]::ReadAllText($entry.FullName, [System.Text.Encoding]::UTF8)
+                $renMd = $rawMd.Replace("<USERPROFILE>\\", "$homeEscStr\\").Replace("<USERPROFILE>\", "$homeStr\").Replace("<USERPROFILE>", $homeStr)
+                Write-Utf8NoBom $target $renMd
+            } else {
+                Copy-FileSafe $entry.FullName $target
+            }
+        }
+    }
+    if ($isRoot) {
+        foreach ($dupF in $skipRootFiles) {
+            Remove-FileSafe (Join-Path $dst $dupF)
         }
     }
 }
@@ -588,6 +622,31 @@ if ($Profile -notin @("clean", "engineer")) {
 }
 Write-Ok "Selected profile: $Profile"
 
+# Optional Autonomy / Admin Mode selection (non-intrusive; never breaks unattended CI/E2E)
+$ValidAutonomyModes = @("request_review", "default", "auto", "turbo", "admin")
+if (-not [string]::IsNullOrWhiteSpace($AutonomyMode)) {
+    $AutonomyMode = $AutonomyMode.Trim().ToLowerInvariant()
+    if ($AutonomyMode -notin $ValidAutonomyModes) {
+        Write-Err "Invalid -AutonomyMode value '$AutonomyMode'. Use one of: $($ValidAutonomyModes -join ', ')."
+        exit 1
+    }
+    Write-Ok "Requested autonomy mode: $AutonomyMode"
+} elseif (-not $NonInteractive) {
+    Write-Host ""
+    Write-Host "Optional: Enable AntiLimity Admin Mode (autonomous workspace ownership overlay)?" -ForegroundColor White
+    Write-Host "  You can also toggle it anytime via the Admin Mode UI panel, /admin, or admin.bat."
+    $ansAdm = Read-Host "Enable Admin Mode now? [y/N]"
+    if ($ansAdm -match "^[YyДд]") {
+        $AutonomyMode = "admin"
+        if ([string]::IsNullOrWhiteSpace($AdminRoot)) {
+            $defaultRoot = (Get-Location).Path
+            $rIn = Read-Host "Workspace root to lock for Admin Mode [$defaultRoot]"
+            if ([string]::IsNullOrWhiteSpace($rIn)) { $AdminRoot = $defaultRoot } else { $AdminRoot = $rIn.Trim() }
+        }
+        Write-Ok "Admin Mode will be activated for workspace root: $AdminRoot"
+    }
+}
+
 # --- 4. Automatic Timestamped Backup (millisecond-unique even on back-to-back runs) ---
 Write-Info "[3/8] Creating timestamped backup of current configuration..."
 if (-not (Test-Path -LiteralPath $ConfigDir)) {
@@ -614,7 +673,7 @@ foreach ($fname in @("AGENTS.md", "config.json", "hooks.json", "mcp_config.json"
         $backedUp++
     }
 }
-foreach ($dname in @("rules", "skills", "workflows")) {
+foreach ($dname in @("rules", "skills", "workflows", "ui", "plugins")) {
     $srcD = Join-Path $ConfigDir $dname
     if (Test-Path -LiteralPath $srcD -PathType Container) {
         Copy-TreeMerge $srcD (Join-Path $BackupDir $dname)
@@ -669,11 +728,11 @@ if (-not $hasValidPrePtr) {
 Write-Ok "Backup saved ($backedUp items) -> $BackupDir"
 
 $scriptFiles = @(
-    "ace_branch.py", "ace_branch_runner.py", "ace_common.py", "ace_contracts.py",
-    "ace_ext_oracle.py", "ace_fts.py", "ace_graph.py", "ace_mcp.py",
-    "ace_outliner.py", "ace_pcsc.py", "ace_ps_rewrite.py", "ace_verify.py",
-    "ace_vm.py", "agy_quota_audit.py", "quota_guard.py", "quota_guard_runner.py",
-    "quota_media_sheets.py"
+    "ace_admin.py", "ace_branch.py", "ace_branch_runner.py", "ace_common.py",
+    "ace_contracts.py", "ace_ext_oracle.py", "ace_fts.py", "ace_graph.py",
+    "ace_mcp.py", "ace_outliner.py", "ace_pcsc.py", "ace_ps_rewrite.py",
+    "ace_verify.py", "ace_vm.py", "agy_quota_audit.py", "quota_guard.py",
+    "quota_guard_runner.py", "quota_media_sheets.py"
 )
 
 function Restore-PreInstallState {
@@ -712,7 +771,7 @@ function Restore-PreInstallState {
                 Remove-FileSafe (Join-Path $RulesDir $rf)
             }
         }
-        foreach ($sk in @("ace-context-engine", "deep-review", "root-cause-debug")) {
+        foreach ($sk in @("ace-context-engine", "admin", "deep-review", "root-cause-debug")) {
             if (-not (Test-Path -LiteralPath (Join-Path $BackupDir "skills\$sk") -PathType Container)) {
                 $skCur = Join-Path $SkillsDir $sk
                 if (Test-Path -LiteralPath $skCur) {
@@ -726,6 +785,29 @@ function Restore-PreInstallState {
             if (Test-Path -LiteralPath $wfCur) {
                 Clear-ReadOnlyTree $wfCur
                 Remove-Item -LiteralPath $wfCur -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
+        if (-not (Test-Path -LiteralPath (Join-Path $BackupDir "ui\admin_panel.html") -PathType Leaf)) {
+            Remove-FileSafe (Join-Path $UiDir "admin_panel.html")
+            if ((Test-Path -LiteralPath $UiDir -PathType Container) -and (@(Get-ChildItem -LiteralPath $UiDir -Force -ErrorAction SilentlyContinue).Count -eq 0)) {
+                Remove-Item -LiteralPath $UiDir -Force -ErrorAction SilentlyContinue
+            }
+        }
+        if (-not (Test-Path -LiteralPath (Join-Path $BackupDir "scripts\ui") -PathType Container)) {
+            $scrUiCur = Join-Path $ScriptsDir "ui"
+            if (Test-Path -LiteralPath $scrUiCur) {
+                Clear-ReadOnlyTree $scrUiCur
+                Remove-Item -LiteralPath $scrUiCur -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
+        if (-not (Test-Path -LiteralPath (Join-Path $BackupDir "plugins\antilimity") -PathType Container)) {
+            $plgCur = Join-Path $PluginsDir "antilimity"
+            if (Test-Path -LiteralPath $plgCur) {
+                Clear-ReadOnlyTree $plgCur
+                Remove-Item -LiteralPath $plgCur -Recurse -Force -ErrorAction SilentlyContinue
+            }
+            if ((Test-Path -LiteralPath $PluginsDir -PathType Container) -and (@(Get-ChildItem -LiteralPath $PluginsDir -Force -ErrorAction SilentlyContinue).Count -eq 0)) {
+                Remove-Item -LiteralPath $PluginsDir -Force -ErrorAction SilentlyContinue
             }
         }
         # Clean stale swap/temp files
@@ -835,6 +917,29 @@ $skillRaw = [System.IO.File]::ReadAllText((Join-Path $Payload "skills\ace-contex
 $homeEsc = $TargetHome.Replace("\", "\\")
 $skillRendered = $skillRaw.Replace("<USERPROFILE>\\", "$homeEsc\\").Replace("<USERPROFILE>\", "$TargetHome\").Replace("<USERPROFILE>", $TargetHome)
 Write-Utf8NoBom (Join-Path $SkillsDir "ace-context-engine\SKILL.md") $skillRendered
+
+# Admin Mode UI panel (MCP App resource), /admin skill & Official Antigravity Plugin (zero-duplication rule)
+$adminUiSrc = Join-Path $Payload "ui\admin_panel.html"
+if (Test-Path -LiteralPath $adminUiSrc -PathType Leaf) {
+    Copy-FileSafe $adminUiSrc (Join-Path $UiDir "admin_panel.html")
+    Copy-FileSafe $adminUiSrc (Join-Path $ScriptsDir "ui\admin_panel.html")
+    Write-Ok "Installed Admin Mode MCP App UI panel -> ui\admin_panel.html"
+}
+
+$adminSkillSrc = Join-Path $Payload "skills\admin\SKILL.md"
+if (Test-Path -LiteralPath $adminSkillSrc -PathType Leaf) {
+    $adminSkillRaw = [System.IO.File]::ReadAllText($adminSkillSrc, [System.Text.Encoding]::UTF8)
+    $adminSkillRendered = $adminSkillRaw.Replace("<USERPROFILE>\\", "$homeEsc\\").Replace("<USERPROFILE>\", "$TargetHome\").Replace("<USERPROFILE>", $TargetHome)
+    Write-Utf8NoBom (Join-Path $SkillsDir "admin\SKILL.md") $adminSkillRendered
+    Write-Ok "Installed /admin skill -> skills\admin\SKILL.md"
+}
+
+$pluginSrc = Join-Path $Payload "plugin"
+$pluginDst = Join-Path $PluginsDir "antilimity"
+if (Test-Path -LiteralPath (Join-Path $pluginSrc "plugin.json") -PathType Leaf) {
+    Copy-PluginTreeNoDup $pluginSrc $pluginDst $TargetHome $homeEsc $true
+    Write-Ok "Installed Official Antigravity Plugin -> plugins\antilimity\ (zero duplicate MCP/hooks)"
+}
 
 # Rules & optional engineering skills (with hash-tracked engineer -> clean cleanup)
 Copy-FileSafe (Join-Path $Payload "rules\multi-agent-orchestration.md") (Join-Path $RulesDir "multi-agent-orchestration.md")
@@ -1001,7 +1106,7 @@ assert ok and len(loaded) == 14, f"vendor_py312 incomplete: {loaded} err={err}"
 # --- 7. Generate Configs (Non-Destructive Merge for quota_guard_config.json, config.json, mcp_config.json, hooks.json) ---
 Write-Info "[6/8] Generating AntiLimity v$AntiLimityVersion configs (preserving existing customizations)..."
 
-# quota_guard_config.json: zero-data-loss deep-merge (adds new version defaults, preserves user overrides)
+# quota_guard_config.json: zero-data-loss deep-merge (adds new version + autonomy defaults, preserves user overrides)
 $qgCfgSrc = Join-Path $Payload "config\quota_guard_config.json"
 $qgCfgDst = Join-Path $ConfigDir "quota_guard_config.json"
 $qgDefaultRaw = [System.IO.File]::ReadAllText($qgCfgSrc, [System.Text.Encoding]::UTF8)
@@ -1010,8 +1115,11 @@ if (Test-Path -LiteralPath $qgCfgDst -PathType Leaf) {
         $qgBaseObj = $qgDefaultRaw | ConvertFrom-Json
         $qgUserObj = ([System.IO.File]::ReadAllText($qgCfgDst, [System.Text.Encoding]::UTF8)) | ConvertFrom-Json
         $qgMerged  = Merge-JsonDeep $qgBaseObj $qgUserObj @("product", "version", "release")
+        if ($qgMerged.Contains("autonomy") -and ($qgMerged["autonomy"] -is [System.Collections.IDictionary])) {
+            $qgMerged["autonomy"]["forbid_os_elevation"] = $true
+        }
         Write-Utf8NoBom $qgCfgDst (($qgMerged | ConvertTo-Json -Depth 16) + "`n")
-        Write-Ok "quota_guard_config.json upgraded to v$AntiLimityVersion (existing user customizations preserved)"
+        Write-Ok "quota_guard_config.json upgraded to v$AntiLimityVersion (existing user customizations + autonomy defaults preserved)"
     } catch {
         Write-Warn "Existing quota_guard_config.json could not be parsed — writing clean v$AntiLimityVersion defaults (original saved in backup)."
         Write-Utf8NoBom $qgCfgDst ($qgDefaultRaw.TrimEnd() + "`n")
@@ -1019,6 +1127,61 @@ if (Test-Path -LiteralPath $qgCfgDst -PathType Leaf) {
 } else {
     Write-Utf8NoBom $qgCfgDst ($qgDefaultRaw.TrimEnd() + "`n")
     Write-Ok "quota_guard_config.json installed (v$AntiLimityVersion defaults, zero-BOM UTF-8)"
+}
+
+# Apply optional -AutonomyMode / -AdminRoot via ace_admin.py (fail-closed scope validation + dual-store persistence)
+if (-not [string]::IsNullOrWhiteSpace($AutonomyMode)) {
+    $isLiveHome = ($TargetHome.ToLowerInvariant() -eq $env:USERPROFILE.TrimEnd('\').ToLowerInvariant())
+    $admTmpDir = ""
+    $admStateDb = ""
+    if (-not $isLiveHome) {
+        $admTmpDir = Join-Path $env:TEMP ("antilimity_adm_" + [guid]::NewGuid().ToString("N"))
+        New-Item -ItemType Directory -Path $admTmpDir -Force | Out-Null
+        $admStateDb = Join-Path $admTmpDir "state.db"
+    }
+    $applyAdminCode = @'
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import ace_admin
+cfg_path = sys.argv[2]
+ace_db = sys.argv[3]
+state_db = sys.argv[4] or None
+mode = sys.argv[5]
+root = sys.argv[6]
+roots = [root] if root else None
+res = ace_admin.set_mode(
+    mode,
+    authorized_roots=roots,
+    updated_by="installer",
+    config_path=cfg_path,
+    state_db=state_db,
+    ace_db=ace_db,
+)
+print(json.dumps(res, ensure_ascii=False))
+if not res.get("ok"):
+    raise SystemExit(1)
+'@
+    try {
+        $admAceDb = Join-Path $ScriptsDir "ace_cache\ace_state.db"
+        $admRes = Invoke-ProcessStdin $PythonExe @(
+            "-B", "-",
+            (Format-WinArg $ScriptsDir),
+            (Format-WinArg $qgCfgDst),
+            (Format-WinArg $admAceDb),
+            (Format-WinArg $admStateDb),
+            (Format-WinArg $AutonomyMode),
+            (Format-WinArg $AdminRoot)
+        ) $applyAdminCode 20000
+        if ($admRes.ExitCode -ne 0) {
+            throw "Failed to apply -AutonomyMode '$AutonomyMode': $($admRes.Stdout.Trim()) $($admRes.Stderr.Trim())"
+        }
+        $admRootNote = if ($AdminRoot) { " (locked root: $AdminRoot)" } else { "" }
+        Write-Ok "Autonomy mode configured -> $AutonomyMode$admRootNote"
+    } finally {
+        if ($admTmpDir -and (Test-Path -LiteralPath $admTmpDir)) {
+            Remove-Item -LiteralPath $admTmpDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
 }
 
 # config.json non-destructive merge
@@ -1043,7 +1206,7 @@ if (Test-Path -LiteralPath $userCfgPath -PathType Leaf) {
     Write-Utf8NoBom $userCfgPath ($newUserCfg + "`n")
 }
 
-# mcp_config.json non-destructive merge (6 eager + 2 lazy media/branch; preserves existing MCP servers)
+# mcp_config.json non-destructive merge (6 eager + 3 lazy media/branch/admin; preserves existing MCP servers)
 $mcpPath = Join-Path $ConfigDir "mcp_config.json"
 $aceMcpPy = Join-Path $ScriptsDir "ace_mcp.py"
 $aceServerEntry = [ordered]@{
@@ -1059,6 +1222,7 @@ $aceServerEntry = [ordered]@{
         graph  = [ordered]@{ eager = $true }
         vm     = [ordered]@{ eager = $true }
         branch = [ordered]@{ eager = $false }
+        admin  = [ordered]@{ eager = $false }
     }
 }
 $mcpRoot = [ordered]@{}
@@ -1087,9 +1251,9 @@ if (Test-Path -LiteralPath $mcpPath -PathType Leaf) {
 $mcpServers["ace"] = $aceServerEntry
 $mcpRoot["mcpServers"] = $mcpServers
 Write-Utf8NoBom $mcpPath (($mcpRoot | ConvertTo-Json -Depth 16) + "`n")
-Write-Ok "mcp_config.json updated (ACE: 6 eager + 2 lazy media/branch, existing MCP servers preserved)"
+Write-Ok "mcp_config.json updated (ACE: 6 eager + 3 lazy media/branch/admin, existing MCP servers preserved)"
 
-# Probe native C++20 binary using isolated temp state.db & temp ACE_CACHE_DIR (zero live DB mutation)
+# Probe native C++20 binary using isolated temp state.db, temp ACE_CACHE_DIR & default-mode config (zero live DB mutation)
 $RunnerPath = Join-Path $ScriptsDir "quota_guard_runner.py"
 $UseNativeFast = $false
 if (Test-Path -LiteralPath $FastExePath -PathType Leaf) {
@@ -1097,28 +1261,33 @@ if (Test-Path -LiteralPath $FastExePath -PathType Leaf) {
     $ProbeTmpDb     = Join-Path $ProbeTmpDir "state.db"
     $ProbeTmpAceDir = Join-Path $ProbeTmpDir "ace_cache"
     $ProbeTmpAceDb  = Join-Path $ProbeTmpAceDir "ace_state.db"
+    $ProbeTmpCfg    = Join-Path $ProbeTmpDir "probe_config.json"
     New-Item -ItemType Directory -Path $ProbeTmpAceDir -Force | Out-Null
+    Write-Utf8NoBom $ProbeTmpCfg ($qgDefaultRaw.TrimEnd() + "`n")
     $probeEnv = @{
-        QUOTA_GUARD_STATE_DB = $ProbeTmpDb
-        ACE_CACHE_DIR        = $ProbeTmpAceDir
+        QUOTA_GUARD_STATE_DB  = $ProbeTmpDb
+        ACE_CACHE_DIR         = $ProbeTmpAceDir
+        ACE_ADMIN_CONFIG_PATH = $ProbeTmpCfg
     }
     try {
         $qDb    = Format-WinArg $ProbeTmpDb
         $qAceDb = Format-WinArg $ProbeTmpAceDb
-        $qCfg   = Format-WinArg $qgCfgDst
+        $qCfg   = Format-WinArg $ProbeTmpCfg
         $probeSelf = Invoke-ProcessStdin $FastExePath @("self_check") "" 10000 $probeEnv
         $probePre  = Invoke-ProcessStdin $FastExePath @("pre_invocation", "--state-db", $qDb, "--ace-db", $qAceDb, "--config", $qCfg) '{"conversationId":""}' 10000 $probeEnv
         $probePost = Invoke-ProcessStdin $FastExePath @("post_invocation", "--state-db", $qDb, "--ace-db", $qAceDb, "--config", $qCfg) '{"conversationId":""}' 10000 $probeEnv
+        $probeStop = Invoke-ProcessStdin $FastExePath @("stop", "--state-db", $qDb, "--ace-db", $qAceDb, "--config", $qCfg) '{"conversationId":""}' 10000 $probeEnv
         $probeEdit = Invoke-ProcessStdin $FastExePath @("pre_tool_edit", "--state-db", $qDb, "--ace-db", $qAceDb, "--config", $qCfg) '{"conversationId":"","toolCall":{"name":"edit_file","args":{}}}' 10000 $probeEnv
         $probeAce  = Invoke-ProcessStdin $FastExePath @("pre_tool", "--state-db", $qDb, "--ace-db", $qAceDb, "--config", $qCfg) '{"conversationId":"","toolCall":{"name":"mcp_ace_read","args":{"path":"C:/dummy.py"}}}' 10000 $probeEnv
         $verRx = '"version"\s*:\s*"' + [regex]::Escape($AntiLimityVersion) + '"'
         if ($probeSelf.ExitCode -eq 0 -and $probeSelf.Stdout -match $verRx `
             -and $probePre.ExitCode -eq 0 -and $probePre.Stdout.Trim() -eq "{}" `
             -and $probePost.ExitCode -eq 0 -and $probePost.Stdout.Trim() -eq "{}" `
+            -and $probeStop.ExitCode -eq 0 -and $probeStop.Stdout.Trim() -eq "{}" `
             -and $probeEdit.ExitCode -eq 0 -and $probeEdit.Stdout -match '"decision"\s*:\s*"allow"' `
             -and $probeAce.ExitCode -eq 0 -and $probeAce.Stdout -match '"decision"\s*:\s*"allow"') {
             $UseNativeFast = $true
-            Write-Ok "Native C++20 hook accelerator active (v$AntiLimityVersion, 3 OS DLLs, <= 14 ms)!"
+            Write-Ok "Native C++20 hook accelerator active (v$AntiLimityVersion, 3 OS DLLs, WAL v11, <= 14 ms)!"
         } else {
             Write-Warn "Native .exe probe did not pass on this host — using pure-Python -S -B hook fallback."
         }
@@ -1131,12 +1300,13 @@ if (Test-Path -LiteralPath $FastExePath -PathType Leaf) {
 
 $preInvCmd     = if ($UseNativeFast) { "`"$FastExePath`" pre_invocation" }  else { "`"$PythonExe`" -S -B `"$RunnerPath`" pre_invocation" }
 $postInvCmd    = if ($UseNativeFast) { "`"$FastExePath`" post_invocation" } else { "`"$PythonExe`" -S -B `"$RunnerPath`" post_invocation" }
+$stopCmd       = if ($UseNativeFast) { "`"$FastExePath`" stop" }            else { "`"$PythonExe`" -S -B `"$RunnerPath`" stop" }
 $preEditCmd    = if ($UseNativeFast) { "`"$FastExePath`" pre_tool_edit" }   else { "`"$PythonExe`" -S -B `"$RunnerPath`" pre_tool" }
 $preFastAceCmd = if ($UseNativeFast) { "`"$FastExePath`" pre_tool" }        else { "`"$PythonExe`" -S -B `"$RunnerPath`" pre_tool" }
 $postToolCmd   = if ($UseNativeFast) { "`"$FastExePath`" post_tool" }       else { "`"$PythonExe`" -S -B `"$RunnerPath`" post_tool" }
 $preToolPyCmd  = "`"$PythonExe`" -S -B `"$RunnerPath`" pre_tool"
 
-# hooks.json non-destructive merge (routes 14 tools incl. mcp_ace_memory & define_subagent to native pre_tool)
+# hooks.json non-destructive merge (routes 16 tools incl. mcp_ace_admin & mcp_ace_admin_ui_action for SEC-11E + Stop hook)
 $hooksPath = Join-Path $ConfigDir "hooks.json"
 $hooksRoot = [ordered]@{}
 if (Test-Path -LiteralPath $hooksPath -PathType Leaf) {
@@ -1159,6 +1329,9 @@ $hooksRoot["quota-guard"] = [ordered]@{
     PostInvocation = @(
         [ordered]@{ type = "command"; command = $postInvCmd; timeout = 10 }
     )
+    Stop = @(
+        [ordered]@{ type = "command"; command = $stopCmd; timeout = 10 }
+    )
     PreToolUse = @(
         [ordered]@{
             matcher = "edit_file"
@@ -1167,7 +1340,7 @@ $hooksRoot["quota-guard"] = [ordered]@{
             )
         },
         [ordered]@{
-            matcher = "mcp_ace_read|mcp_ace_grep|mcp_ace_graph|mcp_ace_vm|mcp_ace_exec|mcp_ace_media|mcp_ace_memory|read_file|write_file|run_command|search_web|manage_task|send_message|define_subagent"
+            matcher = "mcp_ace_read|mcp_ace_grep|mcp_ace_graph|mcp_ace_vm|mcp_ace_exec|mcp_ace_media|mcp_ace_memory|mcp_ace_admin|mcp_ace_admin_ui_action|read_file|write_file|run_command|search_web|manage_task|send_message|define_subagent"
             hooks = @(
                 [ordered]@{ type = "command"; command = $preFastAceCmd; timeout = 10 }
             )
@@ -1189,7 +1362,7 @@ $hooksRoot["quota-guard"] = [ordered]@{
     )
 }
 Write-Utf8NoBom $hooksPath (($hooksRoot | ConvertTo-Json -Depth 16) + "`n")
-Write-Ok "hooks.json generated for this machine (zero-BOM UTF-8, 14 native pre_tool matchers, custom hooks preserved)"
+Write-Ok "hooks.json generated for this machine (zero-BOM UTF-8, 16 native pre_tool matchers + Stop hook, custom hooks preserved)"
 
 # --- 8. Live Self-Test (Strictly Isolated Temp ACE_CACHE_DIR & Temp state.db — Zero Live DB Writes!) ---
 Write-Info "[7/8] Running AntiLimity v$AntiLimityVersion isolated live self-test..."
@@ -1217,11 +1390,26 @@ qg_cfg = json.loads((cfg_dir / "quota_guard_config.json").read_text(encoding="ut
 assert qg_cfg.get("version") == expected_ver, f"Bad quota_guard_config version: {qg_cfg.get('version')}"
 assert qg_cfg.get("product") == "AntiLimity", f"Bad product: {qg_cfg.get('product')}"
 assert isinstance(qg_cfg.get("test_overrides"), dict), f"Bad test_overrides: {qg_cfg.get('test_overrides')}"
+assert isinstance(qg_cfg.get("autonomy"), dict), f"Missing autonomy block: {qg_cfg}"
+assert qg_cfg["autonomy"].get("forbid_os_elevation") is True, f"forbid_os_elevation must be True: {qg_cfg['autonomy']}"
 
 mcp_cfg = json.loads((cfg_dir / "mcp_config.json").read_text(encoding="utf-8"))
 ace_tools = mcp_cfg["mcpServers"]["ace"]["tools"]
-assert ace_tools["media"]["eager"] is False and ace_tools["branch"]["eager"] is False, ace_tools
+assert ace_tools["media"]["eager"] is False and ace_tools["branch"]["eager"] is False and ace_tools["admin"]["eager"] is False, ace_tools
 assert sum(1 for v in ace_tools.values() if v.get("eager")) == 6, ace_tools
+
+hooks_cfg = json.loads((cfg_dir / "hooks.json").read_text(encoding="utf-8"))
+qg_hooks = hooks_cfg.get("quota-guard", {})
+assert isinstance(qg_hooks.get("Stop"), list) and len(qg_hooks["Stop"]) >= 1, f"Missing Stop hook in hooks.json: {qg_hooks}"
+pre_matchers_all = "|".join(str(e.get("matcher", "")) for e in qg_hooks.get("PreToolUse", []))
+assert "mcp_ace_admin" in pre_matchers_all and "mcp_ace_admin_ui_action" in pre_matchers_all, f"Missing mcp_ace_admin/mcp_ace_admin_ui_action matcher in hooks.json: {pre_matchers_all}"
+
+plugin_dir = cfg_dir / "plugins" / "antilimity"
+if (plugin_dir / "plugin.json").is_file():
+    pj = json.loads((plugin_dir / "plugin.json").read_text(encoding="utf-8"))
+    assert pj.get("version") == expected_ver, f"Bad plugin.json version: {pj}"
+    assert not (plugin_dir / "mcp_config.json").exists(), "Duplicate mcp_config.json inside global plugin folder!"
+    assert not (plugin_dir / "hooks.json").exists(), "Duplicate hooks.json inside global plugin folder!"
 
 for pyf in sorted(list(scripts_dir.glob("*.py")) + [cfg_dir / "workflows" / "ace_branch" / "__init__.py"]):
     raw = pyf.read_bytes()
@@ -1238,17 +1426,24 @@ with tempfile.TemporaryDirectory(prefix="antilimity_st_") as td:
     tmp_ace_db = str(tmp_ace_cache / "ace_state.db")
     tmp_json = td_path / "clean_sample.json"
     tmp_json.write_text('{"ok": true}\n', encoding="utf-8")
+    # Default-mode copy of config so hook fast-path tests pass cleanly even when -AutonomyMode admin was selected
+    tmp_cfg_obj = json.loads(json.dumps(qg_cfg))
+    tmp_cfg_obj.setdefault("autonomy", {})["mode"] = "default"
+    tmp_cfg_path = str(td_path / "selftest_config.json")
+    Path(tmp_cfg_path).write_text(json.dumps(tmp_cfg_obj, indent=2) + "\n", encoding="utf-8")
 
     iso_env = dict(os.environ)
     iso_env["QUOTA_GUARD_STATE_DB"] = tmp_db
+    iso_env["QUOTA_GUARD_EVENTS_LOG"] = str(td_path / "quota_guard_events.jsonl")
     iso_env["ACE_CACHE_DIR"] = str(tmp_ace_cache)
+    iso_env["ACE_ADMIN_CONFIG_PATH"] = tmp_cfg_path
     iso_env["PYTHONIOENCODING"] = "utf-8"
     iso_env["PYTHONUTF8"] = "1"
     iso_env["PYTHONDONTWRITEBYTECODE"] = "1"
 
     def call_hook(mode, payload, native=False):
         if native and use_fast:
-            cmd = [fast_exe, mode, "--state-db", tmp_db, "--ace-db", tmp_ace_db, "--config", qg_cfg_path]
+            cmd = [fast_exe, mode, "--state-db", tmp_db, "--ace-db", tmp_ace_db, "--config", tmp_cfg_path]
         else:
             cmd = [py_exe, "-S", "-B", runner, mode]
         res = subprocess.run(cmd, input=json.dumps(payload).encode("utf-8"), capture_output=True, env=iso_env, timeout=12)
@@ -1258,6 +1453,7 @@ with tempfile.TemporaryDirectory(prefix="antilimity_st_") as td:
     test_cid = "install-selftest-antilimity"
     assert call_hook("pre_invocation", {"conversationId": test_cid}, native=True) == {}
     assert call_hook("post_invocation", {"conversationId": test_cid}, native=True) == {}
+    assert call_hook("stop", {"conversationId": test_cid}, native=True) == {}
     assert call_hook("pre_tool", {"conversationId": test_cid, "toolCall": {"name": "mcp_ace_read", "args": {"path": "C:/dummy.py"}}}, native=True).get("decision") == "allow"
     assert call_hook("pre_tool", {"conversationId": test_cid, "toolCall": {"name": "mcp_ace_memory", "args": {"action": "brief", "scope": "repo"}}}, native=True).get("decision") == "allow"
     assert call_hook("pre_tool", {"conversationId": test_cid, "toolCall": {"name": "define_subagent", "args": {"Name": "selftest_helper"}}}, native=True).get("decision") == "allow"
@@ -1273,7 +1469,7 @@ with tempfile.TemporaryDirectory(prefix="antilimity_st_") as td:
     r_slp = call_hook("pre_tool", {"conversationId": test_cid, "toolCall": {"name": "run_command", "args": {"CommandLine": "Start-Sleep -Seconds 5"}}}, native=True)
     assert r_slp.get("decision") == "deny", f"sleep guard failed: {r_slp}"
 
-    # Live stdio JSON-RPC check of ace_mcp.py + 6 eager tools (<= 3,316 B) + ACE-VM sandbox
+    # Live stdio JSON-RPC check of ace_mcp.py + 6 eager tools (<= 3,316 B) + MCP App resource + ACE-VM sandbox
     p = subprocess.Popen(
         [py_exe, "-u", "-B", str(scripts_dir / "ace_mcp.py")],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -1283,7 +1479,9 @@ with tempfile.TemporaryDirectory(prefix="antilimity_st_") as td:
         {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "antilimity-installer", "version": expected_ver}}},
         {"jsonrpc": "2.0", "method": "notifications/initialized"},
         {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
-        {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "vm", "arguments": {"mode": "query", "path": str(scripts_dir), "code": "print(21 * 2)"}}},
+        {"jsonrpc": "2.0", "id": 3, "method": "resources/list", "params": {}},
+        {"jsonrpc": "2.0", "id": 4, "method": "resources/read", "params": {"uri": "ui://antilimity/admin-panel.html"}},
+        {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "vm", "arguments": {"mode": "query", "path": str(scripts_dir), "code": "print(21 * 2)"}}},
     ]
     for r in reqs:
         p.stdin.write(json.dumps(r) + "\n")
@@ -1294,13 +1492,21 @@ with tempfile.TemporaryDirectory(prefix="antilimity_st_") as td:
     msgs = [json.loads(ln) for ln in lines]
     init_r = next(m["result"] for m in msgs if m.get("id") == 1)
     tools = next(m["result"]["tools"] for m in msgs if m.get("id") == 2)
-    vm_r = next(m["result"] for m in msgs if m.get("id") == 3)
+    res_list = next(m["result"] for m in msgs if m.get("id") == 3)
+    res_read = next(m["result"] for m in msgs if m.get("id") == 4)
+    vm_r = next(m["result"] for m in msgs if m.get("id") == 5)
     assert init_r.get("serverInfo", {}).get("version") == expected_ver, init_r
+    assert "resources" in init_r.get("capabilities", {}), init_r
     names = {t["name"] for t in tools}
-    assert {"read", "grep", "exec", "memory", "media", "graph", "vm", "branch"}.issubset(names), names
-    eager_tools = [t for t in tools if t["name"] not in ("branch", "media")]
+    assert {"read", "grep", "exec", "memory", "media", "graph", "vm", "branch", "admin", "admin_ui_action"}.issubset(names), names
+    eager_tools = [t for t in tools if t["name"] not in ("branch", "media", "admin", "admin_ui_action")]
+    assert len(eager_tools) == 6, [t["name"] for t in eager_tools]
     eager_bytes = len(json.dumps(eager_tools, separators=(",", ":")).encode("utf-8"))
     assert eager_bytes <= 3316, f"Expected <= 3316 B for 6 eager tools, got {eager_bytes}"
+    uris = [r.get("uri") for r in res_list.get("resources", [])]
+    assert "ui://antilimity/admin-panel.html" in uris, res_list
+    contents = res_read.get("contents", [])
+    assert contents and contents[0].get("mimeType") == "text/html;profile=mcp-app" and len(contents[0].get("text", "")) > 500, res_read
     vm_txt = "".join(c.get("text", "") for c in vm_r.get("content", []))
     assert "42" in vm_txt, f"VM self-test failed: {vm_txt}"
 
@@ -1370,16 +1576,20 @@ if (-not $NoRestart -and -not $NonInteractive) {
     }
 }
 
-$engineLabel = if ($UseNativeFast) { "Native C++20 (<= 14 ms, 3 OS DLLs) + Python -S -B" } else { "Python -S -B (portable fallback)" }
+$engineLabel = if ($UseNativeFast) { "Native C++20 (<= 14 ms, 3 OS DLLs, WAL v11 + Stop hook) + Python -S -B" } else { "Python -S -B (portable fallback)" }
 $ffLabel     = if ($FfmpegExe) { "ACTIVE (ffmpeg found)" } else { "Optional (install via: winget install Gyan.FFmpeg)" }
 $modeLabel   = if ($Profile -eq "engineer") { "[2] Full Engineering Profile (Root-Cause First & Ground-Truth rules, no persona)" } else { "[1] Clean Engine (pure optimization & semantic tools, zero persona)" }
+$autoRootNote = if ($AdminRoot) { " (locked: $AdminRoot)" } else { "" }
+$autoLabel    = if (-not [string]::IsNullOrWhiteSpace($AutonomyMode)) { "$AutonomyMode$autoRootNote" } else { "default (switch anytime via Admin Mode UI panel, /admin, or admin.bat)" }
 $rsNote      = if ($Restarted) { "Antigravity has been restarted — AntiLimity v$AntiLimityVersion is active!" } else { "Restart Antigravity (or run MCP Refresh) to activate AntiLimity v$AntiLimityVersion." }
 
 $summary = @"
 AntiLimity v$AntiLimityVersion installed successfully!
 
   Profile     : $modeLabel
-  MCP Server  : ON (6 eager <= 3,316 B + 2 lazy media/branch)
+  Autonomy    : $autoLabel
+  MCP Server  : ON (6 eager <= 3,316 B + 3 lazy media/branch/admin + MCP App UI)
+  Plugin      : plugins\antilimity\ (/admin skill + Admin Mode panel, zero duplicates)
   AST Indexer : $TsStatus
   Hook Engine : $engineLabel
   Media Sheets: $ffLabel
@@ -1388,6 +1598,7 @@ AntiLimity v$AntiLimityVersion installed successfully!
 
 $rsNote
 
+Admin CLI   : admin.bat
 Health check: doctor.bat
 Quota audit : check_quota_audit.bat
 1-click undo: uninstall.bat

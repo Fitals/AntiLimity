@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-AntiLimity v0.1.2 — Reproducible Windows Release Packager.
+AntiLimity v0.1.3 — Reproducible Windows Release Packager.
 
 Builds:
   - dist/AntiLimity-v<VERSION>-win64.zip
@@ -75,8 +75,14 @@ ROOT_DOCTOR_BAT = (
     "exit /b %ERRORLEVEL%\r\n"
 )
 
+ROOT_ADMIN_BAT = (
+    "@echo off\r\n"
+    "call \"%~dp0installer\\admin.bat\" %*\r\n"
+    "exit /b %ERRORLEVEL%\r\n"
+)
+
 SKIP_VENDOR_DIRS = {"__pycache__"}
-SKIP_VENDOR_EXTS = {".pyc", ".pyo", ".pdb", ".tmp"}
+SKIP_VENDOR_EXTS = {".pyc", ".pyo", ".pdb", ".tmp", ".jsonl"}
 SKIP_VENDOR_FILES = {"pyvenv.cfg", "MANIFEST.sha256"}
 
 
@@ -218,7 +224,8 @@ def build_release(
             add_bytes_to_zip(zf, ROOT_UNINSTALL_BAT.format(ver=ver).encode("utf-8"), f"{archive_stem}/uninstall.bat")
             add_bytes_to_zip(zf, ROOT_AUDIT_BAT.encode("utf-8"), f"{archive_stem}/check_quota_audit.bat")
             add_bytes_to_zip(zf, ROOT_DOCTOR_BAT.encode("utf-8"), f"{archive_stem}/doctor.bat")
-            file_count += 4
+            add_bytes_to_zip(zf, ROOT_ADMIN_BAT.encode("utf-8"), f"{archive_stem}/admin.bat")
+            file_count += 5
 
             # 2. Root docs & legal metadata (include README/CHANGELOG if present)
             for doc in ("VERSION", "LICENSE", "THIRD_PARTY_NOTICES.md", "README.md", "README.ru.md", "CHANGELOG.md"):
@@ -235,15 +242,24 @@ def build_release(
                     add_file_to_zip(zf, f, f"{archive_stem}/{rel}")
                     file_count += 1
 
-            # 4. payload/ source tree (excluding any accidental caches/binaries)
+            # 4. payload/ source tree (incl. payload/ui/, payload/plugin/, payload/skills/admin/; excluding caches/binaries)
             payload_dir = repo / "payload"
+            required_payload = [
+                "scripts/ace_admin.py",
+                "ui/admin_panel.html",
+                "plugin/plugin.json",
+                "skills/admin/SKILL.md",
+            ]
+            missing_req = [rp for rp in required_payload if not (payload_dir / rp).is_file()]
+            if missing_req:
+                raise FileNotFoundError(f"Missing required v{ver} payload asset(s): {missing_req}")
             for f in sorted(payload_dir.rglob("*")):
                 if not f.is_file():
                     continue
                 rel_parts = f.relative_to(payload_dir).parts
                 if any(pt in {"__pycache__", "ace_cache", "vendor_py312"} or pt.startswith(".venv") for pt in rel_parts):
                     continue
-                if f.suffix.lower() in {".pyc", ".pyo", ".exe", ".db", ".db-wal", ".db-shm"} or f.name == "pyvenv.cfg":
+                if f.suffix.lower() in {".pyc", ".pyo", ".exe", ".db", ".db-wal", ".db-shm", ".jsonl"} or f.name == "pyvenv.cfg":
                     continue
                 rel = f.relative_to(repo).as_posix()
                 add_file_to_zip(zf, f, f"{archive_stem}/{rel}")

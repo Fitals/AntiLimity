@@ -1,6 +1,6 @@
 @echo off
 chcp 65001 >nul
-title AntiLimity v0.1.2 - Installer
+title AntiLimity v0.1.3 - Installer
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0install.ps1" %*
 set "RC=%ERRORLEVEL%"
 echo.

@@ -1,24 +1,28 @@
 #!/usr/bin/env python3
 """
-AntiLimity v0.1.2 — 8-Scenario Cyrillic+Spaces+Special-Chars Sandbox Installer & Upgrade E2E Suite.
+AntiLimity v0.1.3 — 9-Scenario Cyrillic+Spaces+Special-Chars Sandbox Installer, Admin Mode & Upgrade E2E Suite.
 
 Scenarios:
-  1. Clean Engine install (-Profile clean -NonInteractive) from Release ZIP (+ doctor.bat / MANIFEST.sha256 / 14 native hooks)
+  1. Clean Engine install (-Profile clean -NonInteractive) from Release ZIP (+ doctor.bat / admin.bat / Stop hook / UI & plugin / 15 native hooks)
   2. Full Engineering Profile install (-Profile engineer -NonInteractive) from Release ZIP
   3. Non-destructive upgrade over pre-existing user config (custom MCP, hooks, AGENTS.md, config.json)
   4. Idempotent 2x back-to-back re-install (millisecond-unique backups, zero duplicate blocks, MANIFEST skip)
-  5. Clean Uninstall & Full Rollback (both upgraded custom config & fresh install, zero directory nesting)
+  5. Clean Uninstall & Full Rollback (both upgraded custom config & fresh install, zero directory nesting, plugin/UI/Stop cleanup)
   6. Raw git clone install without prebuilt binaries (6a: pure-Python + AST fallback; 6b: default auto-compile/fallback)
-  7. Zero-Data-Loss v0.1.0 -> v0.1.2 upgrade (custom quota_guard_config.json deep-merge, live ace_state.db rows
+  7. Zero-Data-Loss v0.1.0 -> v0.1.3 upgrade (custom quota_guard_config.json deep-merge, live ace_state.db rows
      preserved across isolated self-test, missing MANIFEST.sha256 upgrade, locked quota_guard_fast.exe atomic
      rename-swap, --doctor check, and uninstall.ps1 -KeepMemory verification)
-  8. v0.1.1 -> v0.1.2 Upgrade & Hardening (INS-1..5): pre-install backup pointer preservation across multi-hop
+  8. v0.1.1 -> v0.1.3 Upgrade & Hardening (INS-1..5): pre-install backup pointer preservation across multi-hop
      upgrades, engineer -> clean unmodified rule/skill cleanup with user-edit preservation, ReadOnly file swap,
      mid-install self-test failure transactional auto-rollback, sibling mcp_config.json top-level key preservation
      on uninstall, and Cyrillic+&-path safety.
+  9. v0.1.2 -> v0.1.3 Upgrade + Admin Mode Activation (-AutonomyMode admin -AdminRoot <repo>): deep-merge of
+     "autonomy" block preserving v0.1.2 overrides, Stop hook & mcp_ace_admin matcher wiring, UI panel & /admin
+     skill & zero-duplication plugins/antilimity/ deployment (0 dup mcp_config.json/hooks.json), invalid root
+     rejection with transactional rollback, and clean uninstall teardown.
 
 Usage:
-  python -B tests/test_installer_e2e.py --zip dist/AntiLimity-v0.1.2-win64.zip
+  python -B tests/test_installer_e2e.py --zip dist/AntiLimity-v0.1.3-win64.zip
 """
 from __future__ import annotations
 
@@ -123,7 +127,7 @@ def release_win_handle(handle: int) -> None:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description=f"AntiLimity v{EXPECTED_VER} 8-scenario installer & upgrade E2E test")
+    ap = argparse.ArgumentParser(description=f"AntiLimity v{EXPECTED_VER} 9-scenario installer & upgrade E2E test")
     ap.add_argument("--zip", required=True, help=f"Path to built AntiLimity-v{EXPECTED_VER}-win64.zip")
     args = ap.parse_args()
 
@@ -165,24 +169,33 @@ def main() -> int:
             mcp = assert_zero_bom_json(cfg / "mcp_config.json")
             tools = mcp["mcpServers"]["ace"]["tools"]
             assert sum(1 for v in tools.values() if v.get("eager")) == 6
-            assert tools["media"]["eager"] is False and tools["branch"]["eager"] is False
+            assert tools["media"]["eager"] is False and tools["branch"]["eager"] is False and tools["admin"]["eager"] is False
             hooks = assert_zero_bom_json(cfg / "hooks.json")
             assert "quota_guard_fast.exe" in hooks["quota-guard"]["PreInvocation"][0]["command"]
+            assert "Stop" in hooks["quota-guard"] and "quota_guard_fast.exe" in hooks["quota-guard"]["Stop"][0]["command"]
             pre_matchers = {entry["matcher"]: entry["hooks"][0]["command"] for entry in hooks["quota-guard"]["PreToolUse"]}
             native_matcher = next((m for m in pre_matchers if "mcp_ace_read" in m), "")
-            for newly_native in ("mcp_ace_memory", "define_subagent", "write_file", "run_command", "search_web", "manage_task", "send_message"):
+            for newly_native in ("mcp_ace_memory", "mcp_ace_admin", "define_subagent", "write_file", "run_command", "search_web", "manage_task", "send_message"):
                 assert newly_native in native_matcher, f"{newly_native} missing from native PreToolUse matcher: {native_matcher}"
             assert "quota_guard_fast.exe" in pre_matchers[native_matcher]
             qg = assert_zero_bom_json(cfg / "quota_guard_config.json")
             assert qg["version"] == EXPECTED_VER and qg["product"] == "AntiLimity" and qg["test_overrides"] == {}
+            assert isinstance(qg.get("autonomy"), dict) and qg["autonomy"].get("forbid_os_elevation") is True
             assert (cfg / "scripts" / "quota_guard_fast.exe").is_file()
+            assert (cfg / "scripts" / "ace_admin.py").is_file()
+            assert (cfg / "ui" / "admin_panel.html").is_file() and (cfg / "scripts" / "ui" / "admin_panel.html").is_file()
+            assert (cfg / "skills" / "admin" / "SKILL.md").is_file()
+            assert (cfg / "plugins" / "antilimity" / "plugin.json").is_file()
+            assert not (cfg / "plugins" / "antilimity" / "mcp_config.json").exists(), "Duplicate mcp_config.json in plugin!"
+            assert not (cfg / "plugins" / "antilimity" / "hooks.json").exists(), "Duplicate hooks.json in plugin!"
             assert (cfg / "scripts" / "vendor_py312" / "tree_sitter").is_dir()
             assert (cfg / "scripts" / "vendor_py312" / "MANIFEST.sha256").is_file()
             assert (pack_root / "doctor.bat").is_file() and (pack_root / "installer" / "doctor.bat").is_file()
+            assert (pack_root / "admin.bat").is_file() and (pack_root / "installer" / "admin.bat").is_file()
             assert not list((cfg / "scripts" / "vendor_py312").rglob("__pycache__"))
             skill_txt = (cfg / "skills" / "ace-context-engine" / "SKILL.md").read_text(encoding="utf-8")
             assert "<USERPROFILE>" not in skill_txt and str(home1) in skill_txt
-            return "native C++20 (14 native hooks) + vendor_py312 MANIFEST + doctor.bat + Clean AGENTS.md OK"
+            return "native C++20 (15 native hooks + Stop) + UI/plugin (0 dup) + admin.bat + vendor_py312 MANIFEST + Clean AGENTS.md OK"
 
         run_scenario("Scenario 1: Clean Engine (Release ZIP)", s1_clean_engine)
 
@@ -289,8 +302,13 @@ def main() -> int:
             assert not (cfg5 / "rules" / "rules").exists(), "Copy-TreeMerge nesting bug!"
             assert not (cfg5 / "quota_guard_config.json").exists()
             assert not (cfg5 / "scripts" / "ace_mcp.py").exists()
+            assert not (cfg5 / "scripts" / "ace_admin.py").exists()
             assert not (cfg5 / "scripts" / "vendor_py312").exists()
+            assert not (cfg5 / "scripts" / "ui").exists()
+            assert not (cfg5 / "ui" / "admin_panel.html").exists()
             assert not (cfg5 / "skills" / "ace-context-engine").exists()
+            assert not (cfg5 / "skills" / "admin").exists()
+            assert not (cfg5 / "plugins" / "antilimity").exists()
             mcp = assert_zero_bom_json(cfg5 / "mcp_config.json")
             assert list(mcp["mcpServers"].keys()) == ["custom-db"]
             hooks = assert_zero_bom_json(cfg5 / "hooks.json")
@@ -672,6 +690,166 @@ def main() -> int:
         run_scenario(
             f"Scenario 8: v0.1.1 -> v{EXPECTED_VER} Hardening (ReadOnly, Cleanup, Auto-Rollback, Sibling Keys)",
             s8_v011_upgrade_cleanup_readonly_rollback_siblings,
+        )
+
+        # ------------------------------------------------------------------
+        # Scenario 9: v0.1.2 -> v0.1.3 Upgrade + Admin Mode Activation, Stop Hook,
+        #             Plugin/UI Zero-Duplication, Invalid-Root Rollback & Clean Uninstall
+        # ------------------------------------------------------------------
+        home9 = sandbox / "Юзер 9 Админ Режим"
+        cfg9 = home9 / ".gemini" / "config"
+        scripts9 = cfg9 / "scripts"
+        ace_cache9 = scripts9 / "ace_cache"
+        ace_cache9.mkdir(parents=True, exist_ok=True)
+
+        # Seed realistic v0.1.2 installation (no autonomy block yet, custom MCP + hook + live ace_state.db)
+        (cfg9 / "quota_guard_config.json").write_text(
+            json.dumps(
+                {
+                    "product": "AntiLimity",
+                    "release": "0.1.2",
+                    "version": "0.1.2",
+                    "enabled": True,
+                    "read_batch_threshold": 13,
+                    "custom_v012_flag": "keep_me_v013",
+                    "test_overrides": {},
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        (cfg9 / "mcp_config.json").write_text(
+            json.dumps(
+                {
+                    "customTopKey": "keep_top_v013",
+                    "mcpServers": {
+                        "custom-tools": {"command": "node", "args": ["t.js"]},
+                        "ace": {"command": "python", "args": ["-u", "-B", "ace_mcp.py"]},
+                    },
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        (cfg9 / "hooks.json").write_text(
+            json.dumps(
+                {
+                    "my-team-hook": {"enabled": True, "PreInvocation": []},
+                    "quota-guard": {"enabled": True, "PreInvocation": []},
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        (scripts9 / "ace_mcp.py").write_text("# v0.1.2 prior stub\n", encoding="utf-8")
+        db9 = ace_cache9 / "ace_state.db"
+        con9 = sqlite3.connect(str(db9))
+        try:
+            con9.execute("CREATE TABLE IF NOT EXISTS repo_knowledge(repo_id TEXT, key TEXT, kind TEXT, value TEXT)")
+            con9.execute("INSERT INTO repo_knowledge VALUES ('repo_v012', 'k1', 'invariant', 'SURVIVES_V013_UPGRADE')")
+            con9.commit()
+        finally:
+            con9.close()
+
+        # Real locked workspace candidate (depth >= 2, real dir, non-protected)
+        proj9 = sandbox / "Воркспейс Админ" / "app_repo"
+        proj9.mkdir(parents=True, exist_ok=True)
+        (proj9 / "main.py").write_text("print('hello admin')\n", encoding="utf-8")
+
+        def s9_v012_to_v013_admin_mode_upgrade() -> str:
+            # 9a. Upgrade v0.1.2 -> v0.1.3 with -AutonomyMode admin -AdminRoot <proj9>
+            r9a = run_ps(
+                install_ps1,
+                [
+                    "-TargetHome", str(home9),
+                    "-Profile", "clean",
+                    "-AutonomyMode", "admin",
+                    "-AdminRoot", str(proj9),
+                    "-NonInteractive",
+                    "-NoRestart",
+                ],
+            )
+            assert r9a.returncode == 0, f"9a upgrade failed rc={r9a.returncode}\nSTDOUT:\n{r9a.stdout}\nSTDERR:\n{r9a.stderr}"
+
+            qg9 = assert_zero_bom_json(cfg9 / "quota_guard_config.json")
+            assert qg9["version"] == EXPECTED_VER and qg9.get("release") == EXPECTED_VER, qg9
+            assert qg9["read_batch_threshold"] == 13 and qg9["custom_v012_flag"] == "keep_me_v013", qg9
+            auto9 = qg9.get("autonomy") or {}
+            assert auto9.get("mode") == "admin", auto9
+            assert auto9.get("forbid_os_elevation") is True, auto9
+            assert auto9.get("activated_by") == "installer", auto9
+            assert any(Path(r).resolve() == proj9.resolve() for r in auto9.get("authorized_roots", [])), auto9
+
+            hooks9 = assert_zero_bom_json(cfg9 / "hooks.json")
+            assert "my-team-hook" in hooks9 and "quota-guard" in hooks9, hooks9
+            assert isinstance(hooks9["quota-guard"].get("Stop"), list) and "stop" in hooks9["quota-guard"]["Stop"][0]["command"].lower(), hooks9
+            pre_m9 = "|".join(e.get("matcher", "") for e in hooks9["quota-guard"].get("PreToolUse", []))
+            assert "mcp_ace_admin" in pre_m9, pre_m9
+
+            mcp9 = assert_zero_bom_json(cfg9 / "mcp_config.json")
+            assert mcp9.get("customTopKey") == "keep_top_v013" and "custom-tools" in mcp9["mcpServers"], mcp9
+            assert mcp9["mcpServers"]["ace"]["tools"]["admin"]["eager"] is False, mcp9
+
+            assert (cfg9 / "ui" / "admin_panel.html").is_file()
+            assert (cfg9 / "scripts" / "ui" / "admin_panel.html").is_file()
+            assert (cfg9 / "skills" / "admin" / "SKILL.md").is_file()
+            plg9 = cfg9 / "plugins" / "antilimity"
+            assert (plg9 / "plugin.json").is_file()
+            assert (plg9 / "skills" / "admin" / "SKILL.md").is_file()
+            assert not (plg9 / "mcp_config.json").exists(), "Duplicate mcp_config.json in installed plugin!"
+            assert not (plg9 / "hooks.json").exists(), "Duplicate hooks.json in installed plugin!"
+
+            c9 = sqlite3.connect(str(db9))
+            try:
+                assert c9.execute("SELECT value FROM repo_knowledge WHERE key='k1'").fetchone()[0] == "SURVIVES_V013_UPGRADE"
+                row_m = c9.execute("SELECT mode, forbid_os_elevation FROM admin_mode_state WHERE id=1").fetchone()
+                assert row_m == ("admin", 1), f"admin_mode_state mismatch: {row_m}"
+            finally:
+                c9.close()
+
+            # 9b. Invalid protected -AdminRoot (C:\Windows) MUST fail closed & roll back cleanly
+            snap_qg_before = (cfg9 / "quota_guard_config.json").read_bytes()
+            r9b = run_ps(
+                install_ps1,
+                [
+                    "-TargetHome", str(home9),
+                    "-Profile", "clean",
+                    "-AutonomyMode", "admin",
+                    "-AdminRoot", r"C:\Windows",
+                    "-NonInteractive",
+                    "-NoRestart",
+                ],
+            )
+            assert r9b.returncode != 0, f"Invalid protected AdminRoot unexpectedly succeeded!\n{r9b.stdout}"
+            assert (cfg9 / "quota_guard_config.json").read_bytes() == snap_qg_before, "Failed invalid-root install mutated quota_guard_config.json!"
+
+            # 9c. Clean uninstall removes Stop hook, UI panel, skills/admin, plugins/antilimity while preserving custom MCP/hooks
+            for p_rm in list((home9 / ".gemini").glob("_antilimity_*")) + list((home9 / ".gemini").glob("_config_backup_*")):
+                if p_rm.is_dir():
+                    shutil.rmtree(p_rm)
+                else:
+                    p_rm.unlink(missing_ok=True)
+            r9c = run_ps(uninstall_ps1, ["-TargetHome", str(home9), "-KeepMemory", "-NonInteractive", "-NoRestart"])
+            assert r9c.returncode == 0, f"9c uninstall failed rc={r9c.returncode}\n{r9c.stdout}\n{r9c.stderr}"
+            assert not (cfg9 / "ui" / "admin_panel.html").exists()
+            assert not (cfg9 / "scripts" / "ui").exists()
+            assert not (cfg9 / "skills" / "admin").exists()
+            assert not (cfg9 / "plugins" / "antilimity").exists()
+            assert not (cfg9 / "scripts" / "ace_admin.py").exists()
+            assert db9.is_file(), "-KeepMemory deleted ace_state.db!"
+            hooks9_after = assert_zero_bom_json(cfg9 / "hooks.json")
+            assert list(hooks9_after.keys()) == ["my-team-hook"], hooks9_after
+            mcp9_after = assert_zero_bom_json(cfg9 / "mcp_config.json")
+            assert mcp9_after.get("customTopKey") == "keep_top_v013" and list(mcp9_after["mcpServers"].keys()) == ["custom-tools"], mcp9_after
+
+            return "v0.1.2->v0.1.3 Admin Mode + Stop hook + UI/plugin (0 dup) + invalid-root rollback + clean uninstall OK"
+
+        run_scenario(
+            f"Scenario 9: v0.1.2 -> v{EXPECTED_VER} Admin Mode Upgrade, Stop Hook, Plugin/UI & Clean Uninstall",
+            s9_v012_to_v013_admin_mode_upgrade,
         )
 
     finally:

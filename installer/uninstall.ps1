@@ -10,7 +10,7 @@
 $ErrorActionPreference = "Stop"
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $OutputEncoding = [System.Text.Encoding]::UTF8
-$AntiLimityVersion = "0.1.2"
+$AntiLimityVersion = "0.1.3"
 $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 
 if ([string]::IsNullOrWhiteSpace($TargetHome)) {
@@ -26,6 +26,8 @@ $ScriptsDir   = Join-Path $ConfigDir  "scripts"
 $RulesDir     = Join-Path $ConfigDir  "rules"
 $SkillsDir    = Join-Path $ConfigDir  "skills"
 $WorkflowsDir = Join-Path $ConfigDir  "workflows"
+$UiDir        = Join-Path $ConfigDir  "ui"
+$PluginsDir   = Join-Path $ConfigDir  "plugins"
 
 function Show-Popup([string]$title, [string]$body, [string]$icon = "Information") {
     if ($NonInteractive) { return }
@@ -222,11 +224,12 @@ Remove-FileBestEffort (Join-Path $ConfigDir "quota_guard_config.json")
 Remove-FileBestEffort (Join-Path $ConfigDir ".antilimity_profile_files.json")
 
 $installedScripts = @(
-    "ace_branch.py", "ace_branch_runner.py", "ace_common.py", "ace_contracts.py",
-    "ace_ext_oracle.py", "ace_fts.py", "ace_graph.py", "ace_mcp.py",
-    "ace_outliner.py", "ace_pcsc.py", "ace_ps_rewrite.py", "ace_verify.py",
-    "ace_vm.py", "agy_quota_audit.py", "quota_guard.py", "quota_guard_runner.py",
-    "quota_media_sheets.py", "quota_guard_fast.exe", "quota_guard_events.jsonl"
+    "ace_admin.py", "ace_branch.py", "ace_branch_runner.py", "ace_common.py",
+    "ace_contracts.py", "ace_ext_oracle.py", "ace_fts.py", "ace_graph.py",
+    "ace_mcp.py", "ace_outliner.py", "ace_pcsc.py", "ace_ps_rewrite.py",
+    "ace_verify.py", "ace_vm.py", "agy_quota_audit.py", "quota_guard.py",
+    "quota_guard_runner.py", "quota_media_sheets.py", "quota_guard_fast.exe",
+    "quota_guard_events.jsonl"
 )
 foreach ($sf in $installedScripts) {
     $p = Join-Path $ScriptsDir $sf
@@ -254,7 +257,7 @@ if ($KeepMemory) {
         Remove-Item -LiteralPath $aceCacheDir -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
-foreach ($sub in @("src", ".venv_ace", "vendor_py312", "__pycache__")) {
+foreach ($sub in @("src", "ui", ".venv_ace", "vendor_py312", "__pycache__")) {
     $sp = Join-Path $ScriptsDir $sub
     if (Test-Path -LiteralPath $sp) {
         Clear-ReadOnlyTree $sp
@@ -265,7 +268,7 @@ foreach ($rf in @("game-re-checklists.md", "multi-agent-orchestration.md", "glsl
     $p = Join-Path $RulesDir $rf
     Remove-FileBestEffort $p
 }
-foreach ($sk in @("ace-context-engine", "deep-review", "root-cause-debug")) {
+foreach ($sk in @("ace-context-engine", "admin", "deep-review", "root-cause-debug")) {
     $p = Join-Path $SkillsDir $sk
     if (Test-Path -LiteralPath $p) {
         Clear-ReadOnlyTree $p
@@ -276,6 +279,19 @@ $wfAce = Join-Path $WorkflowsDir "ace_branch"
 if (Test-Path -LiteralPath $wfAce) {
     Clear-ReadOnlyTree $wfAce
     Remove-Item -LiteralPath $wfAce -Recurse -Force -ErrorAction SilentlyContinue
+}
+# Remove Admin Mode UI panel and Official Antigravity Plugin cleanly
+Remove-FileBestEffort (Join-Path $UiDir "admin_panel.html")
+if ((Test-Path -LiteralPath $UiDir -PathType Container) -and (@(Get-ChildItem -LiteralPath $UiDir -Force -ErrorAction SilentlyContinue).Count -eq 0)) {
+    Remove-Item -LiteralPath $UiDir -Force -ErrorAction SilentlyContinue
+}
+$plgAnti = Join-Path $PluginsDir "antilimity"
+if (Test-Path -LiteralPath $plgAnti) {
+    Clear-ReadOnlyTree $plgAnti
+    Remove-Item -LiteralPath $plgAnti -Recurse -Force -ErrorAction SilentlyContinue
+}
+if ((Test-Path -LiteralPath $PluginsDir -PathType Container) -and (@(Get-ChildItem -LiteralPath $PluginsDir -Force -ErrorAction SilentlyContinue).Count -eq 0)) {
+    Remove-Item -LiteralPath $PluginsDir -Force -ErrorAction SilentlyContinue
 }
 
 # Remove installed AGENTS.md before restoring backup (restores cleanly to pre-install state)

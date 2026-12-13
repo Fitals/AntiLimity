@@ -362,7 +362,10 @@ def main() -> int:
         d.mkdir(parents=True, exist_ok=True)
 
     prev_ace_cache_env = os.environ.get("ACE_CACHE_DIR")
+    prev_qg_events_env = os.environ.get("QUOTA_GUARD_EVENTS_LOG")
+    iso_events_log = iso_qg_dir / "quota_guard_events.jsonl"
     os.environ["ACE_CACHE_DIR"] = str(iso_cache_dir)
+    os.environ["QUOTA_GUARD_EVENTS_LOG"] = str(iso_events_log)
 
     import ace_common
     import build_release
@@ -372,6 +375,7 @@ def main() -> int:
     orig_cache_dir = ace_common.ACE_CACHE_DIR
     orig_qg_dir = quota_guard.STATE_DIR
     orig_qg_db = quota_guard.STATE_DB
+    orig_qg_events = getattr(quota_guard, "EVENTS_LOG", None)
     orig_br_dir = ace_common.ACE_BRANCHES_DIR
 
     if hasattr(ace_common, "refresh_cache_paths"):
@@ -388,6 +392,7 @@ def main() -> int:
     ace_common.ACE_BRANCHES_DIR = iso_branches_dir
     quota_guard.STATE_DIR = iso_qg_dir
     quota_guard.STATE_DB = iso_qg_dir / "state.db"
+    quota_guard.EVENTS_LOG = iso_events_log
 
     def _get_ace_branch():
         import ace_branch as _ab
@@ -601,7 +606,7 @@ def main() -> int:
             try:
                 assert con.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
                 uv = con.execute("PRAGMA user_version").fetchone()[0]
-                assert uv == 10, f"Expected WAL user_version == 10, got {uv}"
+                assert uv >= 10, f"Expected WAL user_version >= 10, got {uv}"
                 idx_names = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()}
                 assert "idx_ped_ns" in idx_names, f"Missing covering index idx_ped_ns: {idx_names}"
                 plan = str(
@@ -744,17 +749,17 @@ def main() -> int:
                 assert not m_errs, f"v{src_uv}->v10 concurrent migration errors: {m_errs[:4]}"
                 c_chk = sqlite3.connect(str(mdb))
                 try:
-                    assert c_chk.execute("PRAGMA user_version").fetchone()[0] == 10
+                    assert c_chk.execute("PRAGMA user_version").fetchone()[0] >= 10
                     cols = {r[1] for r in c_chk.execute("PRAGMA table_info(conv_state)").fetchall()}
                     assert {"last_transcript_offset", "est_turns_to_200k", "last_velocity"}.issubset(cols)
                     tabs = {r[0] for r in c_chk.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
                     assert {"semantic_events", "tool_waste_stats"}.issubset(tabs)
                     kept = c_chk.execute(f"SELECT last_pt FROM conv_state WHERE cid='keep-row-{src_uv}'").fetchone()
-                    assert kept == (40000 + src_uv * 1000,), f"Row lost in v{src_uv}->v10: {kept}"
+                    assert kept == (40000 + src_uv * 1000,), f"Row lost in v{src_uv}->v10+: {kept}"
                 finally:
                     c_chk.close()
 
-            # 4. Corrupt triplet self-heal -> fresh v10 WAL DB
+            # 4. Corrupt triplet self-heal -> fresh WAL DB (>= v10)
             corrupt_db = e2_dir / "corrupt_v10.db"
             corrupt_db.write_bytes(b"CORRUPTED_HEADER_BYTES" * 128)
             Path(str(corrupt_db) + "-wal").write_bytes(b"\x37\x7f\x06\x82" + b"\xDE\xAD" * 512)
@@ -768,7 +773,7 @@ def main() -> int:
             ch = sqlite3.connect(str(corrupt_db))
             try:
                 assert ch.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
-                assert ch.execute("PRAGMA user_version").fetchone()[0] == 10
+                assert ch.execute("PRAGMA user_version").fetchone()[0] >= 10
             finally:
                 ch.close()
 
@@ -850,7 +855,8 @@ def main() -> int:
 
                 tl_msg = rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
                 tools = tl_msg["result"]["tools"]
-                eager = [t for t in tools if t["name"] not in ("branch", "media")]
+                eager = [t for t in tools if t["name"] not in ("branch", "media", "admin", "admin_ui_action")]
+                assert len(eager) == 6, [t["name"] for t in eager]
                 eager_bytes = len(json.dumps(eager, separators=(",", ":")).encode("utf-8"))
                 assert eager_bytes <= 3316, f"Eager wire schema {eager_bytes} B > 3,316 B"
                 graph_tool = next(t for t in tools if t["name"] == "graph")
@@ -1653,7 +1659,7 @@ def main() -> int:
                                 "tools": {
                                     "read": {"eager": True}, "grep": {"eager": True}, "exec": {"eager": True},
                                     "memory": {"eager": True}, "graph": {"eager": True}, "vm": {"eager": True},
-                                    "media": {"eager": False}, "branch": {"eager": False},
+                                    "media": {"eager": False}, "branch": {"eager": False}, "admin": {"eager": False},
                                 },
                             }
                         }
@@ -1671,7 +1677,8 @@ def main() -> int:
                             "enabled": True,
                             "PreInvocation": [{"type": "command", "command": f"{hook_cmd} pre_invocation"}],
                             "PostInvocation": [{"type": "command", "command": f"{hook_cmd} post_invocation"}],
-                            "PreToolUse": [{"matcher": "edit_file", "hooks": [{"type": "command", "command": f"{hook_cmd} pre_tool"}]}],
+                            "Stop": [{"type": "command", "command": f"{hook_cmd} stop"}],
+                            "PreToolUse": [{"matcher": "edit_file|mcp_ace_admin", "hooks": [{"type": "command", "command": f"{hook_cmd} pre_tool"}]}],
                             "PostToolUse": [{"matcher": "edit_file|write_file", "hooks": [{"type": "command", "command": f"{hook_cmd} post_tool"}]}],
                         }
                     },
@@ -1708,6 +1715,7 @@ def main() -> int:
             aud_env["TMP"] = str(sim_tmp)
             aud_env["ACE_CACHE_DIR"] = str(sim_cache)
             aud_env["QUOTA_GUARD_STATE_DB"] = str(sim_state_db)
+            aud_env["QUOTA_GUARD_EVENTS_LOG"] = str(sim_tmp / "agy_quota_guard" / "quota_guard_events.jsonl")
             aud_env["PYTHONUTF8"] = "1"
             aud_env["PYTHONDONTWRITEBYTECODE"] = "1"
 
@@ -1923,6 +1931,8 @@ def main() -> int:
                 pe_note = f"PE32+=3-DLL+0-PDB+v{EXPECTED_VER}"
 
             assert vectors_passed >= 80, f"Expected >=80 SEC-1..10 vectors verified, got {vectors_passed}"
+            assert quota_guard.EVENTS_LOG == iso_events_log, f"QUOTA_GUARD_EVENTS_LOG escaped temp isolation: {quota_guard.EVENTS_LOG}"
+            assert not (SCRIPTS_DIR / "quota_guard_events.jsonl").exists(), "Gate E9 leaked payload/scripts/quota_guard_events.jsonl into repo!"
             shutil.rmtree(sec_repo, ignore_errors=False)
             return f"{vectors_passed} SEC-1..10 vectors verified (4-way parity), {pe_note}"
 
@@ -1945,6 +1955,7 @@ def main() -> int:
 
             # 2. PKG-1 dynamic prior-patch detection unit verification
             assert check_repo_hygiene._prior_patch_versions("0.1.2") == ["0.1.0", "0.1.1"]
+            assert check_repo_hygiene._prior_patch_versions("0.1.3") == ["0.1.0", "0.1.1", "0.1.2"]
 
             # 3. PKG-2 build_release stale/impure exe refusal verification
             fake_exe = work_root / "e10_fake_exe.exe"
@@ -1992,6 +2003,10 @@ def main() -> int:
             os.environ.pop("ACE_CACHE_DIR", None)
         else:
             os.environ["ACE_CACHE_DIR"] = prev_ace_cache_env
+        if prev_qg_events_env is None:
+            os.environ.pop("QUOTA_GUARD_EVENTS_LOG", None)
+        else:
+            os.environ["QUOTA_GUARD_EVENTS_LOG"] = prev_qg_events_env
 
         if hasattr(ace_common, "refresh_cache_paths"):
             ace_common.refresh_cache_paths(orig_cache_dir)
@@ -2003,6 +2018,8 @@ def main() -> int:
             _ab_mod.ACE_BRANCHES_DIR = orig_br_dir
         quota_guard.STATE_DIR = orig_qg_dir
         quota_guard.STATE_DB = orig_qg_db
+        if orig_qg_events is not None:
+            quota_guard.EVENTS_LOG = orig_qg_events
 
         for _ in range(10):
             if not work_root.exists():

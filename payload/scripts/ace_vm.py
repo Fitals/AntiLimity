@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ACE-VM (AntiLimity v0.1.2) — Neuro-Symbolic Code-World Execution Engine.
+"""ACE-VM (AntiLimity v0.1.3) — Neuro-Symbolic Code-World Execution Engine.
 
 Architecture:
   1. Bounded 4-worker warm persistent CPython pool (`sys.executable -I -B -X utf8 ace_vm.py --worker`)
@@ -3867,7 +3867,7 @@ def _extract_error_sites(output_text: str) -> list[tuple[str, int, str]]:
 
 
 # ============================================================================
-# AntiLimity v0.1.2 HARDENED PATH-JAIL, ATOMIC PATCH+VERIFY & SAFE READ-ONLY GUEST `G`
+# AntiLimity v0.1.3 HARDENED PATH-JAIL, ATOMIC PATCH+VERIFY & SAFE READ-ONLY GUEST `G`
 # ============================================================================
 
 _FILE_ATTRIBUTE_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
@@ -4854,7 +4854,7 @@ def _is_build_manifest_path(rel_or_path: str) -> bool:
 
 
 class AtomicPatchAndVerify:
-    """Zero-echo declarative multi-file transactional editor + fused compiler/test verifier (AntiLimity v0.1.2)."""
+    """Zero-echo declarative multi-file transactional editor + fused compiler/test verifier (AntiLimity v0.1.3)."""
 
     _DIAG_RE = re.compile(
         r"(?i)(?:SyntaxError|IndentationError|TabError|AssertionError|FAILED|FAIL:|ERROR:|"
@@ -5247,6 +5247,8 @@ class AtomicPatchAndVerify:
         timeout: float = 30.0,
         is_ro_subagent: bool = False,
         branch_id: str = "",
+        cid: str = "",
+        skip_admin_checkpoint: bool = False,
     ) -> dict[str, Any]:
         t0 = time.perf_counter()
         eff_branch_id = str(branch_id or self.branch_id or "").strip()
@@ -5382,6 +5384,24 @@ class AtomicPatchAndVerify:
                 "elapsed_ms": total_ms,
             }
 
+        admin_checkpoint_id = ""
+        if not skip_admin_checkpoint and not self._has_cow:
+            try:
+                if ace_common.get_autonomy_mode() == "admin":
+                    import ace_admin
+                    rel_paths = [rel for _ap, rel, _ob, _nb, _hk, _ot, _nt in planned]
+                    admin_checkpoint_id = str(
+                        ace_admin.maybe_auto_checkpoint_for_edits(
+                            str(self.repo_root),
+                            str(cid or ""),
+                            rel_paths,
+                            trigger_reason="patch_verify",
+                        )
+                        or ""
+                    )
+            except Exception:
+                admin_checkpoint_id = ""
+
         written_files: list[tuple[Path, bytes | None, list[Path]]] = []
         diff_summary: list[dict[str, Any]] = []
         try:
@@ -5399,7 +5419,7 @@ class AtomicPatchAndVerify:
                 diff_summary.append({"path": rel, "abs_path": str(abs_p), "added": added, "removed": removed, "hunks": hunks})
         except Exception as exc:
             rb_errs = self._rollback_files(written_files)
-            return {
+            write_err_res: dict[str, Any] = {
                 "ok": False,
                 "phase": "write",
                 "rolled_back": len(rb_errs) == 0,
@@ -5408,6 +5428,9 @@ class AtomicPatchAndVerify:
                 "rollback_errors": rb_errs,
                 "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3),
             }
+            if admin_checkpoint_id:
+                write_err_res["admin_checkpoint_id"] = admin_checkpoint_id
+            return write_err_res
 
         apply_ms = round((time.perf_counter() - t0) * 1000.0, 3)
 
@@ -5509,7 +5532,7 @@ class AtomicPatchAndVerify:
             diagnostics.extend(rb_errors)
 
         total_ms = round((time.perf_counter() - t0) * 1000.0, 3)
-        return {
+        result_meta: dict[str, Any] = {
             "ok": all_ok,
             "phase": "complete" if all_ok else fail_phase,
             "rolled_back": rolled_back,
@@ -5524,6 +5547,9 @@ class AtomicPatchAndVerify:
             "verify_ms": verify_ms,
             "elapsed_ms": total_ms,
         }
+        if admin_checkpoint_id:
+            result_meta["admin_checkpoint_id"] = admin_checkpoint_id
+        return result_meta
 
 
 _REGEX_COUNT_WORKER_CODE = (
@@ -5571,7 +5597,7 @@ _REGEX_COUNT_WORKER_CODE = (
 
 
 class SafeReadOnlyGuestG:
-    """Hardened, read-only, CoW-overlay, jail-enforced AntiLimity v0.1.2 `G` helpers backed by AST-exact ace_contracts."""
+    """Hardened, read-only, CoW-overlay, jail-enforced AntiLimity v0.1.3 `G` helpers backed by AST-exact ace_contracts."""
 
     _ALWAYS_SKIP_DIRS = frozenset({
         ".git", ".hg", ".svn", ".gradle", "node_modules", "__pycache__",

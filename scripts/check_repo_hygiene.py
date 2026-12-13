@@ -1,22 +1,22 @@
 #!/usr/bin/env python3
 """
-AntiLimity v0.1.2 — Repository, Binary & Release ZIP Hygiene Auditor.
+AntiLimity v0.1.3 — Repository, Binary & Release ZIP Hygiene Auditor.
 
 Validates:
   1. Zero private/personal strings, OAuth tokens, or conversation UUIDs across text & UTF-16LE binaries.
   2. Zero committed binaries (.exe, .pyd, .dll, .obj, .pdb), databases (.db*), or caches (__pycache__, ace_cache/, *.pyc, pyvenv.cfg).
-  3. Zero legacy internal labels (v4-v8 / codename leaks) in public code, docs, SVGs, and profiles.
-  4. Unified release version consistency across VERSION, configs, core scripts, native source, installers, profiles, docs, and SVGs.
+  3. Zero legacy internal labels (v4-v8 / codename leaks) in public code, docs, HTML/CSS/JS, SVGs, and profiles.
+  4. Unified release version consistency across VERSION, configs, core scripts, native source, installers, UI/plugin, profiles, docs, and SVGs.
   5. Strict BOM & EOL rules:
      - UTF-8 BOM + CRLF strictly ONLY on *.ps1 files.
      - Zero BOM + CRLF on *.bat / *.cmd files.
-     - Zero BOM on all other text files (LF on .py, .cpp, .h, .json, .yml, .yaml, .md, .svg).
+     - Zero BOM on all other text files (LF on .py, .cpp, .h, .json, .yml, .yaml, .md, .svg, .html, .css, .js).
   6. Python AST compilation (including top-level await in ace_branch_runner.py) across 100% of .py files.
-  7. Strict JSON parsing across 100% of .json files.
+  7. Strict JSON parsing across 100% of .json files + official Antigravity plugin.json schema checks.
   8. Windows PowerShell 5.1 Parser::ParseFile zero-error syntax check across 100% of .ps1 files.
   9. Optional PE32+ import & PDB audit (--check-exe / --check-zip): exact 3 OS DLLs
      ['winsqlite3.dll', 'bcrypt.dll', 'KERNEL32.dll'] + GetSystemTimePreciseAsFileTime + zero .pdb path leaks,
-     plus deterministic vendor_py312/MANIFEST.sha256 verification inside release ZIPs.
+     plus deterministic vendor_py312/MANIFEST.sha256 & v0.1.3 Admin Mode asset verification inside release ZIPs.
 """
 from __future__ import annotations
 
@@ -92,17 +92,39 @@ _REPO_SKIP_DIRS = {".git", "dist", "build"}
 _FORBIDDEN_REPO_DIRS = {"__pycache__", "vendor_py312", "ace_cache", ".pytest_cache"}
 _FORBIDDEN_REPO_EXTS = {
     ".exe", ".pyd", ".dll", ".obj", ".pdb", ".lib", ".exp",
-    ".db", ".db-wal", ".db-shm", ".pyc", ".pyo",
+    ".db", ".db-wal", ".db-shm", ".pyc", ".pyo", ".jsonl",
 }
-_FORBIDDEN_ZIP_EXTS = {".pyc", ".pyo", ".db", ".db-wal", ".db-shm", ".obj", ".pdb"}
+_FORBIDDEN_ZIP_EXTS = {".pyc", ".pyo", ".db", ".db-wal", ".db-shm", ".obj", ".pdb", ".jsonl"}
 
 _TEXT_EXTS = {
     ".py", ".cpp", ".h", ".hpp", ".c", ".bat", ".cmd", ".ps1",
-    ".json", ".yml", ".yaml", ".md", ".svg", ".txt", ".gitignore", ".gitattributes",
+    ".json", ".yml", ".yaml", ".md", ".svg", ".html", ".css", ".js",
+    ".txt", ".gitignore", ".gitattributes",
 }
 _TEXT_NAMES = {"LICENSE", "VERSION", ".gitignore", ".gitattributes"}
-_LF_STRICT_EXTS = {".py", ".cpp", ".h", ".hpp", ".json", ".yml", ".yaml", ".md", ".svg"}
+_LF_STRICT_EXTS = {".py", ".cpp", ".h", ".hpp", ".json", ".yml", ".yaml", ".md", ".svg", ".html", ".css", ".js"}
 _CRLF_STRICT_EXTS = {".bat", ".cmd", ".ps1"}
+
+_PLUGIN_SCHEMA_URL = "https://antigravity.google/schemas/v1/plugin.json"
+_PLUGIN_ALLOWED_KEYS = frozenset({
+    "$schema", "name", "displayName", "version", "description", "logo",
+    "suggestedPrompts", "author", "license", "keywords", "homepage",
+    "repository", "disabled",
+})
+_PLUGIN_FORBIDDEN_PREFIXES = ("antigravity", "gemini", "claude", "cursor")
+_PLUGIN_LOGO_EXTS = (".svg", ".png", ".jpg", ".jpeg", ".webp")
+_VALID_AUTONOMY_MODES = frozenset({"request_review", "default", "auto", "turbo", "admin"})
+_REQUIRED_ZIP_ENTRIES = (
+    "install.bat",
+    "uninstall.bat",
+    "check_quota_audit.bat",
+    "doctor.bat",
+    "admin.bat",
+    "payload/scripts/ace_admin.py",
+    "payload/ui/admin_panel.html",
+    "payload/plugin/plugin.json",
+    "payload/skills/admin/SKILL.md",
+)
 
 _EXPECTED_EXE_DLLS = ["winsqlite3.dll", "bcrypt.dll", "KERNEL32.dll"]
 _EXPECTED_VENDOR_PKGS = {
@@ -320,7 +342,7 @@ def audit_exe_runtime_version(exe_path: Path, expected_ver: str) -> list[str]:
 
 
 def _prior_patch_versions(ver: str) -> list[str]:
-    """Return all prior X.Y.<p> versions for 0 <= p < patch (e.g. ['0.1.0', '0.1.1'] for '0.1.2')."""
+    """Return all prior X.Y.<p> versions for 0 <= p < patch (e.g. ['0.1.0', '0.1.1', '0.1.2'] for '0.1.3')."""
     parts = ver.split(".")
     if len(parts) != 3 or not all(p.isdigit() for p in parts):
         return []
@@ -328,8 +350,59 @@ def _prior_patch_versions(ver: str) -> list[str]:
     return [f"{maj}.{minor}.{p}" for p in range(patch)]
 
 
+def audit_plugin_manifest(label: str, raw: bytes, expected_ver: str = "") -> list[str]:
+    """Validate official Antigravity plugin.json against schemas/v1/plugin.json (additionalProperties: false)."""
+    errs: list[str] = []
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except Exception as exc:
+        return [f"PLUGIN_JSON_PARSE_FAIL[{label}]: {exc}"]
+    if not isinstance(data, dict):
+        return [f"PLUGIN_JSON_NOT_OBJECT[{label}]"]
+
+    unknown = sorted(set(data.keys()) - _PLUGIN_ALLOWED_KEYS)
+    if unknown:
+        errs.append(f"PLUGIN_SCHEMA_UNKNOWN_KEYS[{label}]: {unknown}")
+
+    schema_url = data.get("$schema")
+    if schema_url is not None and schema_url != _PLUGIN_SCHEMA_URL:
+        errs.append(f"PLUGIN_SCHEMA_URL_MISMATCH[{label}]: got {schema_url!r}, expected {_PLUGIN_SCHEMA_URL!r}")
+
+    name = str(data.get("name") or "")
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", name):
+        errs.append(f"PLUGIN_NAME_INVALID[{label}]: {name!r}")
+    for pref in _PLUGIN_FORBIDDEN_PREFIXES:
+        if name.startswith(pref):
+            errs.append(f"PLUGIN_NAME_FORBIDDEN_PREFIX[{label}]: {name!r}")
+    disp = str(data.get("displayName") or "").lower()
+    for pref in _PLUGIN_FORBIDDEN_PREFIXES:
+        if disp.startswith(pref):
+            errs.append(f"PLUGIN_DISPLAY_FORBIDDEN_PREFIX[{label}]: {data.get('displayName')!r}")
+
+    if expected_ver and data.get("version") != expected_ver:
+        errs.append(f"PLUGIN_VERSION_MISMATCH[{label}]: version={data.get('version')!r}, expected {expected_ver!r}")
+
+    logo = data.get("logo")
+    if logo is not None:
+        if (
+            not isinstance(logo, str)
+            or logo.startswith(("http://", "https://", "/", "\\"))
+            or re.match(r"^[A-Za-z]:", logo)
+            or ".." in logo.replace("\\", "/").split("/")
+            or not logo.lower().endswith(_PLUGIN_LOGO_EXTS)
+        ):
+            errs.append(f"PLUGIN_LOGO_INVALID[{label}]: {logo!r}")
+
+    sp = data.get("suggestedPrompts")
+    if sp is not None:
+        if not isinstance(sp, list) or len(sp) > 3 or any(not isinstance(x, str) or not x.strip() for x in sp):
+            errs.append(f"PLUGIN_PROMPTS_INVALID[{label}]: expected list of <=3 non-empty strings")
+
+    return errs
+
+
 def audit_version_consistency(repo: Path, skip_release_docs: bool = False) -> list[str]:
-    """Verify unified release version across VERSION, configs, engine, native source, installers, profiles, and docs."""
+    """Verify unified release version across VERSION, configs, engine, native source, installers, UI/plugin, profiles, and docs."""
     errs: list[str] = []
     ver_file = repo / "VERSION"
     if not ver_file.is_file():
@@ -340,7 +413,7 @@ def audit_version_consistency(repo: Path, skip_release_docs: bool = False) -> li
 
     stale_prevs = _prior_patch_versions(ver)
 
-    # 1. quota_guard_config.json
+    # 1. quota_guard_config.json (+ autonomy contract check)
     qg_cfg_p = repo / "payload" / "config" / "quota_guard_config.json"
     if qg_cfg_p.is_file():
         try:
@@ -349,10 +422,18 @@ def audit_version_consistency(repo: Path, skip_release_docs: bool = False) -> li
                 errs.append(f"VERSION_MISMATCH[payload/config/quota_guard_config.json]: version={qg_cfg.get('version')!r}, expected {ver!r}")
             if "release" in qg_cfg and qg_cfg.get("release") != ver:
                 errs.append(f"VERSION_MISMATCH[payload/config/quota_guard_config.json]: release={qg_cfg.get('release')!r}, expected {ver!r}")
+            auto = qg_cfg.get("autonomy")
+            if not isinstance(auto, dict):
+                errs.append("CONFIG_AUTONOMY_MISSING[payload/config/quota_guard_config.json]: missing 'autonomy' object")
+            else:
+                if auto.get("mode") not in _VALID_AUTONOMY_MODES:
+                    errs.append(f"CONFIG_AUTONOMY_MODE_INVALID[payload/config/quota_guard_config.json]: {auto.get('mode')!r}")
+                if auto.get("forbid_os_elevation") is not True:
+                    errs.append("CONFIG_AUTONOMY_ELEVATION_INVARIANT[payload/config/quota_guard_config.json]: forbid_os_elevation must be true")
         except Exception as exc:
             errs.append(f"VERSION_PARSE_FAIL[payload/config/quota_guard_config.json]: {exc}")
 
-    # 2. ace_common.py ACE_VERSION
+    # 2. ace_common.py ACE_VERSION & ace_admin.py
     ace_common_p = repo / "payload" / "scripts" / "ace_common.py"
     if ace_common_p.is_file():
         txt = ace_common_p.read_text(encoding="utf-8", errors="replace")
@@ -385,7 +466,7 @@ def audit_version_consistency(repo: Path, skip_release_docs: bool = False) -> li
             if re.search(rf'["\'](?:v)?{re.escape(sp)}["\']', txt) or re.search(rf'\bAntiLimity\s+v?{re.escape(sp)}\b', txt):
                 errs.append(f"VERSION_STALE[payload/scripts/src/quota_guard_fast.cpp]: contains {sp!r}")
 
-    # 4. Installers, profiles, and skill (must contain current version and zero stale prior patches)
+    # 4. Installers, UI panel, admin engine, profiles, and skill (must contain current version and zero stale prior patches)
     strict_ver_files = [
         "installer/install.ps1",
         "installer/uninstall.ps1",
@@ -393,6 +474,9 @@ def audit_version_consistency(repo: Path, skip_release_docs: bool = False) -> li
         "installer/uninstall.bat",
         "installer/check_quota_audit.bat",
         "installer/doctor.bat",
+        "installer/admin.bat",
+        "payload/scripts/ace_admin.py",
+        "payload/ui/admin_panel.html",
         "payload/profiles/AGENTS_clean.md",
         "payload/profiles/AGENTS_engineer.md",
         "payload/skills/ace-context-engine/SKILL.md",
@@ -408,6 +492,40 @@ def audit_version_consistency(repo: Path, skip_release_docs: bool = False) -> li
         for sp in stale_prevs:
             if sp in txt:
                 errs.append(f"VERSION_STALE[{rel}]: still contains {sp!r}")
+
+    # 4b. Official Antigravity plugin manifest, /admin skill & plugin docs
+    plugin_json_p = repo / "payload" / "plugin" / "plugin.json"
+    if not plugin_json_p.is_file():
+        errs.append("PLUGIN_MANIFEST_MISSING: payload/plugin/plugin.json")
+    else:
+        errs.extend(audit_plugin_manifest("payload/plugin/plugin.json", plugin_json_p.read_bytes(), expected_ver=ver))
+        try:
+            pj = json.loads(plugin_json_p.read_text(encoding="utf-8"))
+            logo_rel = pj.get("logo")
+            if isinstance(logo_rel, str) and logo_rel and not (plugin_json_p.parent / logo_rel).is_file():
+                errs.append(f"PLUGIN_LOGO_MISSING: payload/plugin/{logo_rel}")
+        except Exception:
+            pass
+
+    for skill_rel in ("payload/skills/admin/SKILL.md", "payload/plugin/skills/admin/SKILL.md"):
+        sfp = repo / skill_rel
+        if not sfp.is_file():
+            errs.append(f"ADMIN_SKILL_MISSING: {skill_rel}")
+        else:
+            stxt = sfp.read_text(encoding="utf-8", errors="replace")
+            if not re.search(r"(?m)^name:\s*admin\s*$", stxt):
+                errs.append(f"ADMIN_SKILL_FRONTMATTER[{skill_rel}]: missing 'name: admin'")
+            for sp in stale_prevs:
+                if sp in stxt:
+                    errs.append(f"VERSION_STALE[{skill_rel}]: still contains {sp!r}")
+
+    for aux_rel in ("payload/plugin/README.md", "payload/plugin/rules/admin_mode.md"):
+        afp = repo / aux_rel
+        if afp.is_file():
+            atxt = afp.read_text(encoding="utf-8", errors="replace")
+            for sp in stale_prevs:
+                if sp in atxt:
+                    errs.append(f"VERSION_STALE[{aux_rel}]: still contains {sp!r}")
 
     # 5. Core technical docs & notices (must contain current version; no stale active release header/zip)
     core_docs = [
@@ -549,6 +667,8 @@ def audit_zip(zip_path: Path, expected_ver: str = "") -> tuple[dict[str, Any], l
     vendor_manifest_text: str | None = None
     zip_exe_bytes: bytes | None = None
     zip_ver_text: str = ""
+    zip_rel_entries: set[str] = set()
+    zip_plugin_json_raw: bytes | None = None
 
     with zipfile.ZipFile(zip_path, "r") as zf:
         for info in zf.infolist():
@@ -562,6 +682,11 @@ def audit_zip(zip_path: Path, expected_ver: str = "") -> tuple[dict[str, Any], l
             parts = name.split("/")
             fname = parts[-1]
             ext = Path(fname).suffix.lower()
+            if len(parts) >= 2:
+                rel_in_zip = "/".join(parts[1:])
+                zip_rel_entries.add(rel_in_zip)
+            else:
+                rel_in_zip = name
 
             if (
                 "__pycache__" in parts
@@ -576,6 +701,8 @@ def audit_zip(zip_path: Path, expected_ver: str = "") -> tuple[dict[str, Any], l
             raw = zf.read(info)
             if fname == "VERSION" and len(parts) == 2:
                 zip_ver_text = raw.decode("utf-8", errors="replace").strip()
+            if rel_in_zip == "payload/plugin/plugin.json":
+                zip_plugin_json_raw = raw
             is_vendor = "vendor_py312" in parts
             if is_vendor:
                 vidx = parts.index("vendor_py312")
@@ -614,6 +741,11 @@ def audit_zip(zip_path: Path, expected_ver: str = "") -> tuple[dict[str, Any], l
     ver_to_check = expected_ver or zip_ver_text
     if expected_ver and zip_ver_text and zip_ver_text != expected_ver:
         errs.append(f"ZIP_VERSION_MISMATCH: ZIP VERSION={zip_ver_text!r}, expected {expected_ver!r}")
+    for req_entry in _REQUIRED_ZIP_ENTRIES:
+        if req_entry not in zip_rel_entries:
+            errs.append(f"ZIP_MISSING_REQUIRED_ENTRY: {req_entry}")
+    if zip_plugin_json_raw is not None:
+        errs.extend(audit_plugin_manifest("zip:payload/plugin/plugin.json", zip_plugin_json_raw, expected_ver=ver_to_check))
     if zip_exe_bytes is not None and ver_to_check and os.name == "nt":
         with tempfile.TemporaryDirectory(prefix="antilimity_zip_exe_") as td:
             tmp_exe = Path(td) / "quota_guard_fast.exe"

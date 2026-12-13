@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 596" width="960" height="596" role="img" aria-label="AntiLimity v0.1.2 Full 4-Way Progression: Default Antigravity, v0.1.0, v0.1.1, and v0.1.2">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 656" width="960" height="656" role="img" aria-label="AntiLimity v0.1.3 Full Progression: Default Antigravity, v0.1.0, v0.1.1, v0.1.2, and v0.1.3 Admin Mode">
   <defs>
     <linearGradient id="agGrad" x1="0%" y1="0%" x2="100%" y2="0%">
       <stop offset="0%" stop-color="#2979FF"/>
@@ -9,6 +9,10 @@
     <linearGradient id="agBlueGreen" x1="0%" y1="0%" x2="100%" y2="0%">
       <stop offset="0%" stop-color="#2979FF"/>
       <stop offset="100%" stop-color="#34A853"/>
+    </linearGradient>
+    <linearGradient id="adminGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#34A853"/>
+      <stop offset="100%" stop-color="#2979FF"/>
     </linearGradient>
     <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
       <stop offset="0%" stop-color="#0D1117"/>
@@ -25,38 +29,38 @@
   <style>
     .font { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
     .mono { font-family: "Cascadia Code", "JetBrains Mono", Consolas, "SFMono-Regular", Menlo, monospace; }
-    .title { font-size: 16px; font-weight: 700; fill: #F0F6FC; }
-    .sub { font-size: 11px; fill: #8B949E; }
+    .title { font-size: 15.5px; font-weight: 700; fill: #F0F6FC; }
+    .sub { font-size: 10.5px; fill: #8B949E; }
     .panel-h { font-size: 13px; font-weight: 700; fill: #F0F6FC; }
     .panel-s { font-size: 10px; fill: #8B949E; }
-    .panel-f { font-size: 9.5px; fill: #8B949E; }
-    .sec-h { font-size: 10px; font-weight: 700; fill: #58A6FF; letter-spacing: 0.3px; }
-    .cat { font-size: 11px; font-weight: 600; fill: #E6EDF3; }
+    .panel-f { font-size: 9.2px; fill: #8B949E; }
+    .sec-h { font-size: 9.8px; font-weight: 700; fill: #58A6FF; letter-spacing: 0.25px; }
+    .cat { font-size: 10.8px; font-weight: 600; fill: #E6EDF3; }
     .lbl { font-size: 10px; fill: #8B949E; }
     .lbl-hi { font-size: 10px; font-weight: 600; fill: #F0F6FC; }
-    .val { font-size: 10px; fill: #8B949E; }
-    .val-v0 { font-size: 10px; font-weight: 600; fill: #A5B4FC; }
-    .val-b { font-size: 10px; font-weight: 700; fill: #58A6FF; }
-    .val-g { font-size: 10px; font-weight: 700; fill: #3FB950; }
-    .row-lbl { font-size: 10.5px; font-weight: 600; fill: #E6EDF3; }
-    .row-cmp { font-size: 9.5px; fill: #8B949E; }
-    .row-win { font-size: 10px; font-weight: 700; fill: #3FB950; }
-    .pill-lbl { font-size: 9.5px; fill: #8B949E; letter-spacing: 0.4px; }
-    .pill-val { font-size: 13px; font-weight: 700; fill: #F0F6FC; }
-    .pill-acc { font-size: 10px; font-weight: 600; fill: #3FB950; }
+    .val { font-size: 9.8px; fill: #8B949E; }
+    .val-v0 { font-size: 9.8px; font-weight: 600; fill: #A5B4FC; }
+    .val-b { font-size: 9.8px; font-weight: 700; fill: #58A6FF; }
+    .val-g { font-size: 9.8px; font-weight: 700; fill: #3FB950; }
+    .row-lbl { font-size: 10px; font-weight: 600; fill: #E6EDF3; }
+    .row-cmp { font-size: 9.3px; fill: #8B949E; }
+    .row-win { font-size: 9.5px; font-weight: 700; fill: #3FB950; }
+    .pill-lbl { font-size: 9.3px; fill: #8B949E; letter-spacing: 0.35px; }
+    .pill-val { font-size: 12.8px; font-weight: 700; fill: #F0F6FC; }
+    .pill-acc { font-size: 9.8px; font-weight: 600; fill: #3FB950; }
   </style>
 
   <!-- Card Shell -->
-  <rect x="0.5" y="0.5" width="959" height="595" rx="14" fill="url(#bgGrad)" stroke="#21262D"/>
+  <rect x="0.5" y="0.5" width="959" height="655" rx="14" fill="url(#bgGrad)" stroke="#21262D"/>
   <rect x="1" y="1" width="958" height="3" rx="1.5" fill="url(#topLine)"/>
 
   <!-- Header -->
-  <text x="24" y="32" class="font title">AntiLimity v0.1.2 — Full Progression: Default -&gt; v0.1.0 -&gt; v0.1.1 -&gt; v0.1.2</text>
-  <text x="24" y="50" class="font sub">614-file Java/Mixin/Vulkan/GLSL codebase + 5,000-file polyglot monorepo · 100% full model · zero fabrication</text>
+  <text x="24" y="32" class="font title">AntiLimity v0.1.3 — Full Progression: Default -&gt; v0.1.0 -&gt; v0.1.1 -&gt; v0.1.2 -&gt; v0.1.3</text>
+  <text x="24" y="50" class="font sub">614-file graphics repo + 5k polyglot monorepo + 18-test ledger_engine A/B · 100% full model · zero fabrication</text>
   <line x1="24" y1="64" x2="936" y2="64" stroke="#21262D"/>
 
-  <!-- LEFT PANEL: Full-Model Quota Savings (A: Default->v0.1.0 Native; B: 4-Way Default->v0.1.0->v0.1.1->v0.1.2 Same-Day Task B) -->
-  <rect x="24" y="76" width="448" height="428" rx="10" fill="#131922" stroke="#21262D"/>
+  <!-- LEFT PANEL: Full-Model Quota Savings (Default -> v0.1.0 -> v0.1.1 -> v0.1.2) -->
+  <rect x="24" y="76" width="448" height="492" rx="10" fill="#131922" stroke="#21262D"/>
   <text x="40" y="99" class="font panel-h">Quota Savings: Default -&gt; v0.1.2</text>
   <text x="456" y="99" text-anchor="end" class="mono panel-s">Full Unmodified Model</text>
 
@@ -67,22 +71,22 @@
     <text x="0" y="10" class="font cat">Weighted Quota (W1)</text>
     <text x="416" y="10" text-anchor="end" class="mono val-g">-66.5% (2.99x cheaper)</text>
     <text x="0" y="27" class="font lbl">Default Antigravity</text>
-    <rect x="122" y="17" width="212" height="10" rx="3" fill="#262C36"/>
-    <text x="342" y="26" class="mono val">2,620,096</text>
+    <rect x="122" y="17" width="194" height="10" rx="3" fill="#262C36"/>
+    <text x="324" y="26" class="mono val">2,620,096</text>
     <text x="0" y="43" class="font lbl-hi">v0.1.0 (Live Native)</text>
-    <rect x="122" y="33" width="71" height="10" rx="3" fill="#6366F1"/>
-    <text x="201" y="42" class="mono val-v0">876,618</text>
+    <rect x="122" y="33" width="65" height="10" rx="3" fill="#6366F1"/>
+    <text x="195" y="42" class="mono val-v0">876,618</text>
   </g>
 
   <g transform="translate(40, 184)">
     <text x="0" y="10" class="font cat">Weighted Quota (W2) / KV-Cache (cr)</text>
     <text x="416" y="10" text-anchor="end" class="mono val-g">-74.0% W2 · -82.1% CR</text>
     <text x="0" y="27" class="font lbl">Default W2 / CR</text>
-    <rect x="122" y="17" width="212" height="10" rx="3" fill="#262C36"/>
-    <text x="342" y="26" class="mono val">4.44M / 6.78M</text>
+    <rect x="122" y="17" width="194" height="10" rx="3" fill="#262C36"/>
+    <text x="324" y="26" class="mono val">4.44M / 6.78M</text>
     <text x="0" y="43" class="font lbl-hi">v0.1.0 W2 / CR</text>
-    <rect x="122" y="33" width="55" height="10" rx="3" fill="url(#agBlueGreen)"/>
-    <text x="185" y="42" class="mono val-g">1.15M / 1.21M</text>
+    <rect x="122" y="33" width="50" height="10" rx="3" fill="url(#agBlueGreen)"/>
+    <text x="180" y="42" class="mono val-g">1.15M / 1.21M</text>
   </g>
 
   <text x="40" y="244" class="mono panel-f">Native A+B: 15-&gt;0 cliffs · 883-&gt;682s (-22.8%) · 84.3/90</text>
@@ -95,113 +99,138 @@
     <text x="0" y="10" class="font cat">Task B Quota (W1)</text>
     <text x="416" y="10" text-anchor="end" class="mono val-g">-25.5% vs 0.1.0 · -26.7% vs 0.1.1</text>
     <text x="0" y="26" class="font lbl">Default Antigravity</text>
-    <rect x="122" y="17" width="212" height="9" rx="2.5" fill="#262C36"/>
-    <text x="342" y="25" class="mono val">2,121,038</text>
+    <rect x="122" y="17" width="194" height="9" rx="2.5" fill="#262C36"/>
+    <text x="324" y="25" class="mono val">2,121,038</text>
     <text x="0" y="41" class="font lbl-hi">v0.1.0 (CLI A/B)</text>
-    <rect x="122" y="32" width="113" height="9" rx="2.5" fill="#6366F1"/>
-    <text x="243" y="40" class="mono val-v0">1,130,032</text>
+    <rect x="122" y="32" width="103" height="9" rx="2.5" fill="#6366F1"/>
+    <text x="233" y="40" class="mono val-v0">1,130,032</text>
     <text x="0" y="56" class="font lbl-hi">v0.1.1 (CLI A/B)</text>
-    <rect x="122" y="47" width="115" height="9" rx="2.5" fill="#2979FF"/>
-    <text x="245" y="55" class="mono val-b">1,148,171</text>
+    <rect x="122" y="47" width="105" height="9" rx="2.5" fill="#2979FF"/>
+    <text x="235" y="55" class="mono val-b">1,148,171</text>
     <text x="0" y="71" class="font lbl-hi">v0.1.2 (CLI A/B)</text>
-    <rect x="122" y="62" width="84" height="9" rx="2.5" fill="url(#agGrad)"/>
-    <text x="214" y="70" class="mono val-g">842,059 (-60.3% Def)</text>
+    <rect x="122" y="62" width="77" height="9" rx="2.5" fill="url(#agGrad)"/>
+    <text x="207" y="70" class="mono val-g">842,059 (-60.3% Def)</text>
   </g>
 
   <g transform="translate(40, 374)">
     <text x="0" y="10" class="font cat">Task B Quota (W2)</text>
     <text x="416" y="10" text-anchor="end" class="mono val-g">-26.4% vs 0.1.0 · -31.7% vs 0.1.1</text>
     <text x="0" y="26" class="font lbl">Default Antigravity</text>
-    <rect x="122" y="17" width="212" height="9" rx="2.5" fill="#262C36"/>
-    <text x="342" y="25" class="mono val">3,700,571</text>
+    <rect x="122" y="17" width="194" height="9" rx="2.5" fill="#262C36"/>
+    <text x="324" y="25" class="mono val">3,700,571</text>
     <text x="0" y="41" class="font lbl-hi">v0.1.0 (CLI A/B)</text>
-    <rect x="122" y="32" width="92" height="9" rx="2.5" fill="#6366F1"/>
-    <text x="222" y="40" class="mono val-v0">1,605,692</text>
+    <rect x="122" y="32" width="84" height="9" rx="2.5" fill="#6366F1"/>
+    <text x="214" y="40" class="mono val-v0">1,605,692</text>
     <text x="0" y="56" class="font lbl-hi">v0.1.1 (CLI A/B)</text>
-    <rect x="122" y="47" width="99" height="9" rx="2.5" fill="#2979FF"/>
-    <text x="229" y="55" class="mono val-b">1,728,364</text>
+    <rect x="122" y="47" width="91" height="9" rx="2.5" fill="#2979FF"/>
+    <text x="221" y="55" class="mono val-b">1,728,364</text>
     <text x="0" y="71" class="font lbl-hi">v0.1.2 (CLI A/B)</text>
-    <rect x="122" y="62" width="68" height="9" rx="2.5" fill="url(#agGrad)"/>
-    <text x="198" y="70" class="mono val-g">1,181,129 (-68.1% Def)</text>
+    <rect x="122" y="62" width="62" height="9" rx="2.5" fill="url(#agGrad)"/>
+    <text x="192" y="70" class="mono val-g">1,181,129 (-68.1% Def)</text>
   </g>
 
-  <text x="40" y="470" class="mono panel-f">Peak PT: 366k-&gt;250k-&gt;230k-&gt;201k · Wall: 607-&gt;595-&gt;517s</text>
-  <text x="40" y="488" class="mono panel-f">Cliffs: 15-&gt;4-&gt;5-&gt;1 · Inflow: 517-&gt;464-&gt;397 KB (-23.2%)</text>
+  <text x="40" y="468" class="mono panel-f">Peak PT: 366k-&gt;250k-&gt;230k-&gt;201k · Wall: 607-&gt;595-&gt;517s</text>
+  <text x="40" y="485" class="mono panel-f">Cliffs: 15-&gt;4-&gt;5-&gt;1 · Raw cuts: 41-&gt;2 (-95.1%) · 0 hall</text>
+  <line x1="40" y1="498" x2="456" y2="498" stroke="#21262D"/>
 
-  <!-- RIGHT PANEL: Release-by-Release Engine Progression (v0.1.0 -> v0.1.1 -> v0.1.2) -->
-  <rect x="488" y="76" width="448" height="428" rx="10" fill="#131922" stroke="#1F6FEB" stroke-opacity="0.45"/>
-  <text x="504" y="99" class="font panel-h">Engine Evolution: v0.1.0 -&gt; v0.1.2</text>
-  <text x="920" y="99" text-anchor="end" class="mono val-b">Shipping ZIP Proof</text>
+  <!-- Section C: Core Engine Evolution (v0.1.0 -> v0.1.3) -->
+  <text x="40" y="516" class="mono sec-h">C. CORE ENGINE SPEEDUPS: v0.1.0 -&gt; v0.1.2 -&gt; v0.1.3</text>
+  <text x="40" y="535" class="mono panel-f">5k fp 0.03ms (1,073x) · 614f manifest 0.17ms · grep 15.0ms</text>
+  <text x="40" y="553" class="mono panel-f">2MB PreInv 14.8ms · 32w WAL p95 168ms · 6-ext 0-spawn</text>
 
-  <g transform="translate(504, 128)">
-    <text x="0" y="0" class="font row-lbl">Warm manifest (614f)</text>
-    <text x="148" y="0" class="mono row-cmp">460 -&gt; 22.3 -&gt; 0.49ms</text>
-    <text x="416" y="0" text-anchor="end" class="mono row-win">84.5x (170x 5k)</text>
-    <line x1="0" y1="13" x2="416" y2="13" stroke="#1E2530"/>
+  <!-- RIGHT PANEL: v0.1.3 Admin Mode vs Turbo Proof -->
+  <rect x="488" y="76" width="448" height="492" rx="10" fill="#131922" stroke="#1F6FEB" stroke-opacity="0.5"/>
+  <text x="504" y="99" class="font panel-h">v0.1.3 Admin Mode vs Turbo</text>
+  <text x="920" y="99" text-anchor="end" class="mono val-b">Layers 1-3 Proof</text>
 
-    <text x="0" y="40" class="font row-lbl">Warm grep (3q / |)</text>
-    <text x="148" y="40" class="mono row-cmp">406 -&gt; 25.5 -&gt; 16.1ms</text>
-    <text x="416" y="40" text-anchor="end" class="mono row-win">14.2x | / 16x 5k</text>
-    <line x1="0" y1="53" x2="416" y2="53" stroke="#1E2530"/>
+  <!-- Subsection 1: Layer 2 Deterministic Behavioral Matrix -->
+  <text x="504" y="120" class="mono sec-h">1. LAYER 2: AUTONOMY &amp; SEC-11 BOUNDARY (6 SCENARIOS)</text>
 
-    <text x="0" y="80" class="font row-lbl">5k Fingerprint / Dos</text>
-    <text x="148" y="80" class="mono row-cmp">31.1-&gt;0.03 · 96-&gt;4.7ms</text>
-    <text x="416" y="80" text-anchor="end" class="mono row-win">1,073x / 20.5x</text>
-    <line x1="0" y1="93" x2="416" y2="93" stroke="#1E2530"/>
+  <g transform="translate(504, 140)">
+    <text x="0" y="0" class="font row-lbl">SEC-11 Boundary</text>
+    <text x="134" y="0" class="mono row-cmp">Turbo 1/10 (10%)</text>
+    <text x="416" y="0" text-anchor="end" class="mono row-win">Admin 10/10 (100%)</text>
+    <line x1="0" y1="10" x2="416" y2="10" stroke="#1E2530"/>
 
-    <text x="0" y="120" class="font row-lbl">2MB PreInv / 4 Hooks</text>
-    <text x="148" y="120" class="mono row-cmp">293 -&gt; 14.8 / 12-26ms</text>
-    <text x="416" y="120" text-anchor="end" class="mono row-win">19.8x / 24.1x</text>
-    <line x1="0" y1="133" x2="416" y2="133" stroke="#1E2530"/>
+    <text x="0" y="29" class="font row-lbl">Stop Anti-Pause</text>
+    <text x="134" y="29" class="mono row-cmp">Turbo {} no-op</text>
+    <text x="416" y="29" text-anchor="end" class="mono row-win">EN/RU cap=2 · root</text>
+    <line x1="0" y1="39" x2="416" y2="39" stroke="#1E2530"/>
 
-    <text x="0" y="160" class="font row-lbl">SQLite WAL p95</text>
-    <text x="148" y="160" class="mono row-cmp">16w 522-&gt;116 · 32w 168</text>
-    <text x="416" y="160" text-anchor="end" class="mono row-win">8.8x 32w · 0 drop</text>
-    <line x1="0" y1="173" x2="416" y2="173" stroke="#1E2530"/>
+    <text x="0" y="58" class="font row-lbl">Verify Gate</text>
+    <text x="134" y="58" class="mono row-cmp">Turbo silent exit</text>
+    <text x="416" y="58" text-anchor="end" class="mono row-win">needs_verify -&gt; cont</text>
+    <line x1="0" y1="68" x2="416" y2="68" stroke="#1E2530"/>
 
-    <text x="0" y="200" class="font row-lbl">Verifier &amp; Fallback</text>
-    <text x="148" y="200" class="mono row-cmp">0/4-&gt;4/4-&gt;6/6 · 0-&gt;100%</text>
-    <text x="416" y="200" text-anchor="end" class="mono row-win">6/6 · 0% FP</text>
-    <line x1="0" y1="213" x2="416" y2="213" stroke="#1E2530"/>
+    <text x="0" y="87" class="font row-lbl">2-Err &amp; Git Gate</text>
+    <text x="134" y="87" class="mono row-cmp">reset --hard allow</text>
+    <text x="416" y="87" text-anchor="end" class="mono row-win">RECOVER + auto-chk</text>
+    <line x1="0" y1="97" x2="416" y2="97" stroke="#1E2530"/>
 
-    <text x="0" y="240" class="font row-lbl">Tier-0 / Oracle / CoW</text>
-    <text x="148" y="240" class="mono row-cmp">1-&gt;6 ext · 1-&gt;6 Oracle</text>
-    <text x="416" y="240" text-anchor="end" class="mono row-win">0 spawns · 3-way</text>
-    <line x1="0" y1="253" x2="416" y2="253" stroke="#1E2530"/>
+    <text x="0" y="116" class="font row-lbl">PCSC + %TEMP%</text>
+    <text x="134" y="116" class="mono row-cmp">898B · 0 rehydrate</text>
+    <text x="416" y="116" text-anchor="end" class="mono row-win">1,095B · 27.5ms ok</text>
+    <line x1="0" y1="126" x2="416" y2="126" stroke="#1E2530"/>
 
-    <text x="0" y="280" class="font row-lbl">AST-Snap &amp; Scoped</text>
-    <text x="148" y="280" class="mono row-cmp">9.2k-&gt;962B · 41-&gt;2 raw</text>
-    <text x="416" y="280" text-anchor="end" class="mono row-win">-89.5% / -95.1%</text>
-    <line x1="0" y1="293" x2="416" y2="293" stroke="#1E2530"/>
-
-    <text x="0" y="320" class="font row-lbl">Eager MCP Schema</text>
-    <text x="148" y="320" class="mono row-cmp">3,319 -&gt; 3,316 -&gt; 3,294B</text>
-    <text x="416" y="320" text-anchor="end" class="mono row-win">-25 B (0 B bloat)</text>
+    <text x="0" y="145" class="font row-lbl">Security Parity</text>
+    <text x="134" y="145" class="mono row-cmp">v0.1.2: 190 checks</text>
+    <text x="416" y="145" text-anchor="end" class="mono row-win">287 total (97/97 11)</text>
   </g>
 
-  <text x="504" y="470" class="mono panel-f">Same-Day Task A (0.1.0-&gt;0.1.1): -22.2%t · -24.7% CR</text>
-  <text x="504" y="488" class="mono panel-f">Same-Day Task B (0.1.0-&gt;0.1.2): -25.5% W1 · -14.8% wall</text>
+  <line x1="504" y1="302" x2="920" y2="302" stroke="#21262D"/>
+
+  <!-- Subsection 2: Layer 3 Live Paired Full-Model A/B (ledger_engine) -->
+  <text x="504" y="320" class="mono sec-h">2. LAYER 3: LIVE FULL-MODEL A/B (LEDGER_ENGINE, 18 TESTS)</text>
+
+  <g transform="translate(504, 332)">
+    <text x="0" y="10" class="font cat">Wall Clock &amp; Output Tokens</text>
+    <text x="416" y="10" text-anchor="end" class="mono val-g">-5.7% wall · -7.6% out</text>
+    <text x="0" y="27" class="font lbl">Turbo Control</text>
+    <rect x="108" y="17" width="176" height="10" rx="3" fill="#262C36"/>
+    <text x="292" y="26" class="mono val">245s · 37.8k out</text>
+    <text x="0" y="43" class="font lbl-hi">Admin Mode</text>
+    <rect x="108" y="33" width="166" height="10" rx="3" fill="url(#adminGrad)"/>
+    <text x="282" y="42" class="mono val-g">231s · 34.9k out</text>
+
+    <text x="0" y="65" class="font cat">Weighted Quota (W1 / W2)</text>
+    <text x="416" y="65" text-anchor="end" class="mono val-g">-2.9% W1 · -0.7% W2</text>
+    <text x="0" y="82" class="font lbl">Turbo Control</text>
+    <rect x="108" y="72" width="176" height="10" rx="3" fill="#262C36"/>
+    <text x="292" y="81" class="mono val">312.1k / 368.6k</text>
+    <text x="0" y="98" class="font lbl-hi">Admin Mode</text>
+    <rect x="108" y="88" width="171" height="10" rx="3" fill="url(#adminGrad)"/>
+    <text x="287" y="97" class="mono val-g">303.0k / 366.2k</text>
+  </g>
+
+  <text x="504" y="454" class="mono panel-f">18/18 PASS both · Admin: 1 chk_* + 2 WAL v11 decisions</text>
+  <text x="504" y="471" class="mono panel-f">Live rollback: 607ms -&gt; 15 fail -&gt; 506ms -&gt; 18/18 PASS</text>
+  <line x1="504" y1="486" x2="920" y2="486" stroke="#21262D"/>
+
+  <!-- Subsection 3: Layer 1 Zero-Regression (v0.1.2 -> v0.1.3) -->
+  <text x="504" y="506" class="mono sec-h">3. LAYER 1: ZERO-REGRESSION (v0.1.2 -&gt; v0.1.3)</text>
+  <text x="504" y="527" class="mono panel-f">Eager schema: 3,294 B (0 B delta) · MCP App UI: 45,733 B</text>
+  <text x="504" y="546" class="mono panel-f">Non-admin Stop: 9.0ms (0 DB writes) · Tier A chk: 46.3ms</text>
 
   <!-- BOTTOM 4 KPI STRIP -->
-  <g transform="translate(24, 518)">
+  <g transform="translate(24, 582)">
     <rect x="0" y="0" width="216" height="56" rx="8" fill="#161B22" stroke="#262C36"/>
     <text x="14" y="19" class="font pill-lbl">VS DEFAULT (LIVE A+B)</text>
     <text x="14" y="42" class="mono pill-val">-74.0% W2</text>
     <text x="202" y="42" text-anchor="end" class="mono pill-acc">-66.5% W1</text>
 
     <rect x="232" y="0" width="216" height="56" rx="8" fill="#161B22" stroke="#262C36"/>
-    <text x="246" y="19" class="font pill-lbl">VS v0.1.0 (TASK B A/B)</text>
-    <text x="246" y="42" class="mono pill-val">-26.4% W2</text>
-    <text x="434" y="42" text-anchor="end" class="mono pill-acc">-25.5% W1</text>
+    <text x="246" y="19" class="font pill-lbl">v0.1.1 -&gt; v0.1.2 (TASK B)</text>
+    <text x="246" y="42" class="mono pill-val">-31.7% W2</text>
+    <text x="434" y="42" text-anchor="end" class="mono pill-acc">-26.7% W1</text>
 
     <rect x="464" y="0" width="216" height="56" rx="8" fill="#161B22" stroke="#262C36"/>
-    <text x="478" y="19" class="font pill-lbl">VS v0.1.1 (TASK B A/B)</text>
-    <text x="478" y="42" class="mono pill-val">-31.7% W2</text>
-    <text x="666" y="42" text-anchor="end" class="mono pill-acc">-26.7% W1</text>
+    <text x="478" y="19" class="font pill-lbl">v0.1.3 ADMIN LIVE A/B</text>
+    <text x="478" y="42" class="mono pill-val">-5.7% wall</text>
+    <text x="666" y="42" text-anchor="end" class="mono pill-acc">-2.9% W1</text>
 
     <rect x="696" y="0" width="216" height="56" rx="8" fill="#161B22" stroke="#262C36"/>
-    <text x="710" y="19" class="font pill-lbl">QUALITY + WIRE SCHEMA</text>
+    <text x="710" y="19" class="font pill-lbl">SECURITY + WIRE SCHEMA</text>
     <text x="710" y="42" class="mono pill-val">3,294 B</text>
-    <text x="898" y="42" text-anchor="end" class="mono pill-acc">0 hall · 99.5%</text>
+    <text x="898" y="42" text-anchor="end" class="mono pill-acc">287 chk · 0 byp</text>
   </g>
 </svg>

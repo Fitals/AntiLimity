@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Shared AntiLimity v0.1.2 (ACE) utilities: unified repo identity, source-aware
-directory filtering, fail-closed SEC-6..10 path security helpers, Win32
+"""Shared AntiLimity v0.1.3 (ACE) utilities: unified repo identity, source-aware
+directory filtering, fail-closed SEC-6..11 path security helpers, Win32
 ReadDirectoryChangesW directory watcher, fast file-level repo fingerprinting,
 ref-counted handle-safe HotRepoCacheRegistry, hardened SQLite WAL + incremental
 vacuum, cache LRU pruning, portable vendor_py312/venv Tree-sitter loading,
 per-conn locked BufferedAceStatePool, SHA-256/SHA-1 symbol-body hashing,
-Repo World Model 2.0, Virtual Context Handles (@h:xx), and strict UTF-8 byte clamping.
+Repo World Model 2.0, Admin Mode WAL v11 schema & autonomy config helpers,
+Virtual Context Handles (@h:xx), and strict UTF-8 byte clamping.
 """
 
 from __future__ import annotations
@@ -41,7 +42,119 @@ if os.name == "nt":
 else:
     wintypes = None  # type: ignore[assignment]
 
-ACE_VERSION: str = "0.1.2"
+ACE_VERSION: str = "0.1.3"
+VALID_AUTONOMY_MODES: tuple[str, ...] = ("request_review", "default", "auto", "turbo", "admin")
+
+ADMIN_SCHEMA_SQL: str = """
+CREATE TABLE IF NOT EXISTS admin_mode_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    mode TEXT NOT NULL DEFAULT 'default'
+        CHECK (mode IN ('request_review','default','auto','turbo','admin')),
+    contract_epoch INTEGER NOT NULL DEFAULT 1,
+    authorized_roots_json TEXT NOT NULL DEFAULT '[]',
+    protected_paths_json TEXT NOT NULL DEFAULT '[]',
+    allow_local_git INTEGER NOT NULL DEFAULT 1,
+    require_consent_for_external_push INTEGER NOT NULL DEFAULT 1,
+    forbid_os_elevation INTEGER NOT NULL DEFAULT 1 CHECK (forbid_os_elevation = 1),
+    auto_checkpoint_enabled INTEGER NOT NULL DEFAULT 1,
+    max_auto_recovery_attempts INTEGER NOT NULL DEFAULT 3,
+    auto_verify_toolchain INTEGER NOT NULL DEFAULT 1,
+    max_auto_nudges_per_turn INTEGER NOT NULL DEFAULT 2,
+    updated_at INTEGER NOT NULL DEFAULT 0,
+    updated_by TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS admin_sessions (
+    cid TEXT PRIMARY KEY,
+    root_cid TEXT NOT NULL DEFAULT '',
+    repo_id TEXT NOT NULL DEFAULT '',
+    repo_root TEXT NOT NULL DEFAULT '',
+    contract_epoch INTEGER NOT NULL DEFAULT 1,
+    phase TEXT NOT NULL DEFAULT 'PLAN'
+        CHECK (phase IN ('PLAN','EXECUTE','VERIFY','RECOVER','COMPLETE','BLOCKED')),
+    goal_summary TEXT NOT NULL DEFAULT '',
+    active_checkpoint_id TEXT NOT NULL DEFAULT '',
+    last_good_checkpoint_id TEXT NOT NULL DEFAULT '',
+    detected_verify_cmd TEXT NOT NULL DEFAULT '',
+    needs_verify INTEGER NOT NULL DEFAULT 0,
+    last_verify_rc INTEGER NOT NULL DEFAULT 0,
+    last_verify_at INTEGER NOT NULL DEFAULT 0,
+    consecutive_errors INTEGER NOT NULL DEFAULT 0,
+    recovery_attempts INTEGER NOT NULL DEFAULT 0,
+    last_error_sig TEXT NOT NULL DEFAULT '',
+    last_error_summary TEXT NOT NULL DEFAULT '',
+    pivot_required INTEGER NOT NULL DEFAULT 0,
+    auto_nudge_count INTEGER NOT NULL DEFAULT 0,
+    last_nudge_turn_step INTEGER NOT NULL DEFAULT -1,
+    last_injected_hash TEXT NOT NULL DEFAULT '',
+    last_user_input_hash TEXT NOT NULL DEFAULT '',
+    edited_files_count INTEGER NOT NULL DEFAULT 0,
+    blocked_ops_count INTEGER NOT NULL DEFAULT 0,
+    auto_approved_count INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_admin_sessions_repo ON admin_sessions(repo_id, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS admin_decisions (
+    decision_id TEXT PRIMARY KEY,
+    cid TEXT NOT NULL,
+    repo_id TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL,
+    choice TEXT NOT NULL,
+    alternatives_json TEXT NOT NULL DEFAULT '[]',
+    rationale TEXT NOT NULL DEFAULT '',
+    affected_files_json TEXT NOT NULL DEFAULT '[]',
+    checkpoint_id TEXT NOT NULL DEFAULT '',
+    reversible INTEGER NOT NULL DEFAULT 1,
+    status TEXT NOT NULL DEFAULT 'active'
+        CHECK (status IN ('active','reverted','superseded')),
+    created_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_admin_decisions_cid ON admin_decisions(cid, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_admin_decisions_repo ON admin_decisions(repo_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS admin_checkpoints (
+    checkpoint_id TEXT PRIMARY KEY,
+    cid TEXT NOT NULL,
+    repo_id TEXT NOT NULL DEFAULT '',
+    repo_root TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'sha256_snapshot'
+        CHECK (kind IN ('sha256_snapshot','cow_branch')),
+    branch_id TEXT NOT NULL DEFAULT '',
+    label TEXT NOT NULL DEFAULT '',
+    trigger_reason TEXT NOT NULL DEFAULT '',
+    git_head TEXT NOT NULL DEFAULT '',
+    manifest_json TEXT NOT NULL DEFAULT '{}',
+    storage_dir TEXT NOT NULL DEFAULT '',
+    file_count INTEGER NOT NULL DEFAULT 0,
+    total_bytes INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'clean'
+        CHECK (status IN ('clean','active','rolled_back','pruned')),
+    created_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_admin_checkpoints_repo ON admin_checkpoints(repo_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_admin_checkpoints_cid ON admin_checkpoints(cid, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS admin_recovery_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    cid TEXT NOT NULL,
+    repo_id TEXT NOT NULL DEFAULT '',
+    attempt_no INTEGER NOT NULL DEFAULT 1,
+    error_sig TEXT NOT NULL DEFAULT '',
+    error_kind TEXT NOT NULL DEFAULT '',
+    error_excerpt TEXT NOT NULL DEFAULT '',
+    action_taken TEXT NOT NULL DEFAULT '',
+    checkpoint_id TEXT NOT NULL DEFAULT '',
+    outcome TEXT NOT NULL DEFAULT 'pending'
+        CHECK (outcome IN ('pending','recovered','failed','escalated')),
+    created_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_admin_recovery_cid ON admin_recovery_log(cid, id DESC);
+"""
+_ADMIN_SCHEMA_STMTS: tuple[str, ...] = tuple(
+    stmt.strip() for stmt in ADMIN_SCHEMA_SQL.split(";") if stmt.strip()
+)
 
 # Canonical non-colliding HotRepoCacheRegistry slot keys (Fixes B2, B3)
 SLOT_REPO_WATCHER: str = "repo_watcher"           # Win32RepoWatcher instance
@@ -86,6 +199,169 @@ def refresh_cache_paths(cache_dir: str | Path | None = None) -> tuple[Path, Path
     ACE_STATE_DB = resolved / "ace_state.db"
     ACE_PIDS_DIR = resolved / "pids"
     return ACE_CACHE_DIR, ACE_STATE_DB, ACE_PIDS_DIR
+
+
+_AUTONOMY_CACHE_LOCK = threading.Lock()
+_AUTONOMY_CACHE: dict[str, tuple[int, int, dict[str, Any]]] = {}
+
+
+def resolve_admin_config_path(config_path: str | Path | None = None) -> Path:
+    """Resolve canonical quota_guard_config.json path honoring env overrides."""
+    if config_path is not None and str(config_path).strip():
+        return Path(os.path.abspath(os.path.expanduser(os.fspath(config_path))))
+    for env_key in ("ACE_ADMIN_CONFIG_PATH", "QUOTA_GUARD_CONFIG_PATH", "QUOTA_GUARD_CONFIG"):
+        raw = str(os.environ.get(env_key, "") or "").strip()
+        if raw:
+            return Path(os.path.abspath(os.path.expanduser(raw)))
+    installed = SCRIPTS_DIR.parent / "quota_guard_config.json"
+    if installed.is_file():
+        return installed
+    repo_cfg = SCRIPTS_DIR.parent / "config" / "quota_guard_config.json"
+    if repo_cfg.is_file():
+        return repo_cfg
+    return installed
+
+
+def resolve_quota_state_db_path(state_db: str | Path | None = None) -> Path:
+    """Resolve hot quota_guard state.db path honoring QUOTA_GUARD_STATE_DB env override."""
+    if state_db is not None and str(state_db).strip():
+        return Path(os.path.abspath(os.path.expanduser(os.fspath(state_db))))
+    raw = str(os.environ.get("QUOTA_GUARD_STATE_DB", "") or "").strip()
+    if raw:
+        return Path(os.path.abspath(os.path.expanduser(raw)))
+    return Path(tempfile.gettempdir()) / "agy_quota_guard" / "state.db"
+
+
+def default_autonomy_config() -> dict[str, Any]:
+    """Return canonical AntiLimity v0.1.3 autonomy defaults (forbid_os_elevation always True)."""
+    return {
+        "mode": "default",
+        "authorized_roots": [],
+        "protected_paths": [],
+        "allow_local_git": True,
+        "require_consent_for_external_push": True,
+        "forbid_os_elevation": True,
+        "auto_checkpoint_enabled": True,
+        "max_auto_recovery_attempts": 3,
+        "auto_verify_toolchain": True,
+        "max_auto_nudges_per_turn": 2,
+        "checkpoint_retention_max": 25,
+        "checkpoint_max_bytes_mb": 64,
+        "post_invocation_fallback": False,
+        "contract_epoch": 1,
+        "activated_at": 0,
+        "activated_by": "",
+    }
+
+
+def _clamp_int(val: Any, default: int, lo: int, hi: int) -> int:
+    try:
+        iv = int(val)
+    except (TypeError, ValueError):
+        return default
+    return max(lo, min(hi, iv))
+
+
+def _coerce_bool(val: Any, default: bool) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, int):
+        return bool(val)
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in ("1", "true", "yes", "on"):
+            return True
+        if low in ("0", "false", "no", "off"):
+            return False
+    return default
+
+
+def normalize_autonomy_config(raw: Any) -> dict[str, Any]:
+    """Normalize an autonomy config dict, clamping numeric bounds and enforcing forbid_os_elevation=True."""
+    cfg = default_autonomy_config()
+    if not isinstance(raw, dict):
+        return cfg
+    mode_raw = str(raw.get("mode", "default") or "default").strip().lower()
+    cfg["mode"] = mode_raw if mode_raw in VALID_AUTONOMY_MODES else "default"
+    for list_key in ("authorized_roots", "protected_paths"):
+        lv = raw.get(list_key)
+        if isinstance(lv, list):
+            seen: set[str] = set()
+            cleaned: list[str] = []
+            for item in lv:
+                s = str(item or "").strip()
+                if s:
+                    k = norm_path_key(s)
+                    if k not in seen:
+                        seen.add(k)
+                        cleaned.append(s)
+            cfg[list_key] = cleaned
+    cfg["allow_local_git"] = _coerce_bool(raw.get("allow_local_git"), True)
+    cfg["require_consent_for_external_push"] = _coerce_bool(
+        raw.get("require_consent_for_external_push"), True
+    )
+    cfg["forbid_os_elevation"] = True  # Immutable fail-closed invariant
+    cfg["auto_checkpoint_enabled"] = _coerce_bool(raw.get("auto_checkpoint_enabled"), True)
+    cfg["max_auto_recovery_attempts"] = _clamp_int(raw.get("max_auto_recovery_attempts"), 3, 1, 10)
+    cfg["auto_verify_toolchain"] = _coerce_bool(raw.get("auto_verify_toolchain"), True)
+    cfg["max_auto_nudges_per_turn"] = _clamp_int(raw.get("max_auto_nudges_per_turn"), 2, 0, 4)
+    cfg["checkpoint_retention_max"] = _clamp_int(raw.get("checkpoint_retention_max"), 25, 1, 200)
+    cfg["checkpoint_max_bytes_mb"] = _clamp_int(raw.get("checkpoint_max_bytes_mb"), 64, 8, 512)
+    cfg["post_invocation_fallback"] = _coerce_bool(raw.get("post_invocation_fallback"), False)
+    cfg["contract_epoch"] = max(1, _clamp_int(raw.get("contract_epoch"), 1, 1, 1_000_000_000))
+    cfg["activated_at"] = max(0, _clamp_int(raw.get("activated_at"), 0, 0, 9_999_999_999))
+    cfg["activated_by"] = str(raw.get("activated_by") or "").strip()[:64]
+    return cfg
+
+
+def load_autonomy_config(config_path: str | Path | None = None) -> dict[str, Any]:
+    """Fast mtime-cached loader for the canonical 'autonomy' block in quota_guard_config.json."""
+    cfg_p = resolve_admin_config_path(config_path)
+    key = norm_path_key(cfg_p)
+    try:
+        st = os.stat(cfg_p)
+        mtime_ns = int(st.st_mtime_ns)
+        size = int(st.st_size)
+    except OSError:
+        return default_autonomy_config()
+
+    with _AUTONOMY_CACHE_LOCK:
+        cached = _AUTONOMY_CACHE.get(key)
+        if cached is not None and cached[0] == mtime_ns and cached[1] == size:
+            c = dict(cached[2])
+            c["authorized_roots"] = list(c["authorized_roots"])
+            c["protected_paths"] = list(c["protected_paths"])
+            return c
+
+    try:
+        raw_obj = json.loads(cfg_p.read_text(encoding="utf-8-sig"))
+        autonomy_raw = raw_obj.get("autonomy") if isinstance(raw_obj, dict) else None
+        normed = normalize_autonomy_config(autonomy_raw)
+    except Exception:
+        return default_autonomy_config()
+
+    with _AUTONOMY_CACHE_LOCK:
+        if len(_AUTONOMY_CACHE) > 32:
+            _AUTONOMY_CACHE.clear()
+        snap = dict(normed)
+        snap["authorized_roots"] = list(normed["authorized_roots"])
+        snap["protected_paths"] = list(normed["protected_paths"])
+        _AUTONOMY_CACHE[key] = (mtime_ns, size, snap)
+    return normed
+
+
+def invalidate_autonomy_config_cache(config_path: str | Path | None = None) -> None:
+    """Invalidate cached autonomy config snapshot (for immediate visibility after writes)."""
+    with _AUTONOMY_CACHE_LOCK:
+        if config_path is None:
+            _AUTONOMY_CACHE.clear()
+        else:
+            _AUTONOMY_CACHE.pop(norm_path_key(resolve_admin_config_path(config_path)), None)
+
+
+def get_autonomy_mode(config_path: str | Path | None = None) -> str:
+    """Return active autonomy mode ('request_review'|'default'|'auto'|'turbo'|'admin')."""
+    return str(load_autonomy_config(config_path).get("mode") or "default")
 
 
 DEFAULT_MAX_REPO_CACHES = 12
@@ -2534,8 +2810,33 @@ def sha256_text_normalized(text: str, *, full: bool = False) -> str:
     return digest if full else digest[:16]
 
 
+def ensure_admin_tables(con: sqlite3.Connection) -> None:
+    """Idempotently create all 5 WAL v11 Admin Mode tables, 6 indexes, and singleton mode row."""
+    was_in_tx = bool(con.in_transaction)
+    for attempt in range(25):
+        try:
+            for stmt in _ADMIN_SCHEMA_STMTS:
+                con.execute(stmt)
+            con.execute(
+                "INSERT OR IGNORE INTO admin_mode_state(id, mode, updated_at) VALUES (1, 'default', 0)"
+            )
+            if not was_in_tx and con.in_transaction:
+                con.commit()
+            break
+        except sqlite3.OperationalError as exc:
+            if not was_in_tx and con.in_transaction:
+                try:
+                    con.rollback()
+                except Exception:
+                    pass
+            if _is_sqlite_busy_error(exc) and attempt < 24:
+                _sqlite_busy_sleep(attempt)
+                continue
+            raise
+
+
 def ensure_ace_state_schema(con: sqlite3.Connection) -> None:
-    """Idempotently create ACE state tables (repo_knowledge, repo_world_snapshots, ace_branches, ace_handles)."""
+    """Idempotently create ACE state tables (repo_knowledge, repo_world_snapshots, ace_branches, ace_handles, admin_*)."""
     schema_sql = """
         CREATE TABLE IF NOT EXISTS repo_knowledge (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -2676,6 +2977,7 @@ def ensure_ace_state_schema(con: sqlite3.Connection) -> None:
             if has_fm:
                 con.execute("CREATE INDEX IF NOT EXISTS idx_fm_ns ON file_mutations(mutated_at_ns DESC)")
             hcols = _migrate_handles_schema(con)
+            ensure_admin_tables(con)
             db_key = _sqlite_db_cache_key(con)
             if db_key:
                 with _HANDLES_SCHEMA_LOCK:
@@ -3684,7 +3986,7 @@ def get_repo_world_snapshot(
         return None
     if not validate:
         res["fresh"] = True
-    # Preserve legacy ace_graph field aliases alongside v0.1.2 canonical fields
+    # Preserve legacy ace_graph field aliases alongside v0.1.3 canonical fields
     res["current_git_head"] = res["git_head"]
     res["current_repo_fp"] = res["repo_fp"]
     return res

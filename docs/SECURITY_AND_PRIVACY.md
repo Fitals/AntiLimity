@@ -1,26 +1,28 @@
 # Security & Privacy Architecture
 
-AntiLimity (`v0.1.2`) is designed under a **100% local, zero-telemetry, defense-in-depth** security model. Every claim in this document is verifiable directly in the repository source code and enforced by automated adversarial regression suites (`tests/test_core_and_security.py`, `tests/test_v011_stress_and_gates.py`, and `tests/test_v012_endurance_and_gates.py`).
+AntiLimity (`v0.1.3`) is designed under a **100% local, zero-telemetry, defense-in-depth** security model. Every claim in this document is verifiable directly in the repository source code and enforced by automated adversarial regression suites (`tests/test_core_and_security.py`, `tests/test_v011_stress_and_gates.py`, `tests/test_v012_endurance_and_gates.py`, and `tests/test_v013_admin_mode.py`).
 
 ---
 
 ## 1. Local-Only & Official Extensibility Guarantees
 
-- **Zero IDE Binary Modification:** AntiLimity installs strictly inside Antigravity's official user configuration directory (`%USERPROFILE%\.gemini\config\`) via `hooks.json`, `mcp_config.json`, `quota_guard_config.json`, `AGENTS.md`, `skills/`, `rules/`, `workflows/`, and `scripts/`. It **never** patches, injects DLLs into, or alters `language_server_windows_x64.exe` or any Antigravity binary.
-- **Zero Network Telemetry & Zero External API Calls:** Neither `quota_guard_fast.exe` nor any Python module in `payload/scripts/` opens outbound sockets, collects analytics, checks for remote updates, or transmits code/prompts/metadata off-machine.
-- **Local-Only State Storage:** All caches and telemetry databases live strictly on local disk:
-  - `%USERPROFILE%\.gemini\config\scripts\ace_cache\ace_state.db` (handles, `seen_files`, `file_mutations`, `handoff_capsules`, branch metadata)
+- **Zero IDE Binary Modification & Honest Platform Boundary:** AntiLimity installs strictly inside Antigravity's official user configuration directory (`%USERPROFILE%\.gemini\config\`) via `hooks.json`, `mcp_config.json`, `quota_guard_config.json`, `AGENTS.md`, `ui/`, `plugins/antilimity/`, `skills/`, `rules/`, `workflows/`, and `scripts/`. It **never** patches, injects DLLs into, or alters `language_server_windows_x64.exe`, Electron/asar bundles, or any Antigravity binary, never clobbers `config.json` permission grants, and never bypasses Antigravity's native `Deny > Ask > Allow` authority.
+- **Zero Network Telemetry & Zero External API Calls:** Neither `quota_guard_fast.exe`, `payload/ui/admin_panel.html` (default-deny CSP `default-src 'none'`, zero external URLs, zero `localStorage`), nor any Python module in `payload/scripts/` opens outbound sockets, collects analytics, checks for remote updates, or transmits code/prompts/metadata off-machine.
+- **Zero-Duplication Plugin Deployment:** `install.ps1` deploys `payload/plugin/` to `%USERPROFILE%\.gemini\config\plugins\antilimity\` while omitting plugin `mcp_config.json` and `hooks.json` so global `ace` + global `hooks.json` remain the sole MCP server and hook registration.
+- **Local-Only State Storage:** All caches, checkpoints, and telemetry databases live strictly on local disk:
+  - `%USERPROFILE%\.gemini\config\scripts\ace_cache\ace_state.db` (handles, `seen_files`, `file_mutations`, `handoff_capsules`, branch metadata, and durable WAL v11 `admin_*` tables)
+  - `%USERPROFILE%\.gemini\config\scripts\ace_cache\admin_checkpoints\blobs\` (content-addressed Tier A SHA-256 rollback blobs, LRU-capped at `64 MiB` / `25` checkpoints)
   - `%USERPROFILE%\.gemini\config\scripts\ace_cache\{graph,fts,contracts,ext_oracle}_<repo_id>.db` (LRU-pruned per-repository caches, capped at `250 MiB` / `12` repos)
-  - `%TEMP%\agy_quota_guard\state.db` (hook loop history, rolling pre-cliff telemetry, pending async syntax diagnostics)
+  - `%TEMP%\agy_quota_guard\state.db` (WAL `user_version = 11` hook loop history, rolling pre-cliff telemetry, pending async syntax diagnostics, and hot `admin_*` mirror)
   - `%TEMP%\ace_branches\` (temporary CoW branch staging directories)
 - **Secret Redaction:** `ace_branch.py` and `ace_pcsc.py` scrub common credential patterns (`ya29.*`, `Bearer *`, `sk-*`, `gh[pousr]_*`, `AIza*`, `oauth_token`, `access_token`, `refresh_token`, `api_key`, `client_secret`, `password`, `cookie`) before persisting logs or handoff capsules.
-- **No Silent Write Blocking:** Report verification (`ace_verify.py`) is strictly on-demand via `mcp_ace_graph(action="verify")`. AntiLimity never registers a blocking `PreToolUse(write_file)` gate that suppresses or rewrites user/agent output files.
+- **No Silent Write Blocking (Non-Admin Modes):** Report verification (`ace_verify.py`) is strictly on-demand via `mcp_ace_graph(action="verify")`. Outside explicit Admin Mode (`autonomy.mode == "admin"`), AntiLimity never restricts normal `write_file`/`edit_file` workflows outside active branch jails.
 
 ---
 
 ## 2. Static-CRT Native Binary Transparency (`quota_guard_fast.exe`)
 
-The Git repository commits **100% pure, auditable source code** (zero `.exe`, `.pyd`, or `.dll` binaries in Git — see `payload/scripts/README_BINARIES.md`). The prebuilt native hook dispatcher `quota_guard_fast.exe` shipped inside GitHub Release archives (`AntiLimity-v0.1.2-win64.zip`, accompanied by `SHA256SUMS.txt` and `vendor_py312/MANIFEST.sha256`) is built transparently by GitHub Actions (`.github/workflows/ci.yml`) from `payload/scripts/src/quota_guard_fast.cpp` using `payload/scripts/src/build_fast.bat` with strict MSVC static-CRT and zero-PDB flags:
+The Git repository commits **100% pure, auditable source code** (zero `.exe`, `.pyd`, or `.dll` binaries in Git — see `payload/scripts/README_BINARIES.md`). The prebuilt native hook dispatcher `quota_guard_fast.exe` shipped inside GitHub Release archives (`AntiLimity-v0.1.3-win64.zip`, accompanied by `SHA256SUMS.txt` and `vendor_py312/MANIFEST.sha256`) is built transparently by GitHub Actions (`.github/workflows/ci.yml`) from `payload/scripts/src/quota_guard_fast.cpp` using `payload/scripts/src/build_fast.bat` with strict MSVC static-CRT and zero-PDB flags:
 
 ```bat
 cl /nologo /O2 /std:c++20 /MT /utf-8 /EHsc /W4 /Fo"%OBJ%" "%SRC%" /link /DEBUG:NONE /OPT:REF /OPT:ICF /OUT:"%OUT%" winsqlite3.lib bcrypt.lib
@@ -126,8 +128,18 @@ Both `quota_guard.py` (dedicated `action == "patch_verify"` branch inside `PreTo
      - Missing/incomplete Turn-0 `transcript_full.jsonl` line 0 (`jail_line0_checked` stays `0` until a complete `\n`-terminated JSON line 0 confirms no `[ACE_BRANCH_JAIL:]` tag; `send_message` delegates fail-closed on missing line 0)
      - Jailed sessions (`has_branch_jail != 0`) on `mcp_ace_exec`, `edit_file`, `write_file`, `run_command`, or `mcp_ace_vm` with omitted/mismatched `branch_id`, and unknown/read-only caller privileges (`caller_is_ro != 0`)
 3. **Atomic Corrupt-DB Triplet Self-Heal (SEC-5) & Double Stale-Worker CAS Guard:**
-   - On `SQLITE_CORRUPT` or `SQLITE_NOTADB` (whether caused by corrupted `state.db` header OR corrupted `-wal` frames), `quota_guard_fast.exe` closes handles, atomically quarantines/removes the full triplet (`state.db` -> `state.db.corrupt.<ts>`, `state.db-wal` -> `state.db-wal.corrupt.<ts>`, `state.db-shm` -> unlink, keeping max 3 `.corrupt.*` files), rebuilds fresh WAL `user_version = 10` schema, and retries cleanly in 1 call.
+   - On `SQLITE_CORRUPT` or `SQLITE_NOTADB` (whether caused by corrupted `state.db` header OR corrupted `-wal` frames), `quota_guard_fast.exe` closes handles, atomically quarantines/removes the full triplet (`state.db` -> `state.db.corrupt.<ts>`, `state.db-wal` -> `state.db-wal.corrupt.<ts>`, `state.db-shm` -> unlink, keeping max 3 `.corrupt.*` files), rebuilds fresh WAL `user_version = 11` schema, and retries cleanly in 1 call (with automatic session rehydration from durable `ace_state.db` in Admin Mode).
    - Async post-edit diagnostics check `mutated_at_ns` before spawning any subprocess AND enforce `WHERE cid = ? AND norm_path = ? AND mutated_at_ns = ?` on final `UPDATE`, preventing stale workers from overwriting newer edits.
+
+### 3.4 Admin Mode Workspace Ownership Contract & `SEC-11A..11E` (100% C++20 <-> Python Parity)
+
+When `autonomy.mode == "admin"` (and completely inert with `0` overhead in `request_review`, `default`, `auto`, and `turbo`), both `quota_guard_fast.cpp` and `ace_admin.py` / `quota_guard.py` enforce five fail-closed workspace boundary rules:
+
+1. **`SEC-11A` — Immutable OS Elevation Block (`forbid_os_elevation = true`):** Hardcoded non-overridable across C++20, Python, and SQLite (`CHECK (forbid_os_elevation = 1)`). Config tampering (`"forbid_os_elevation": false`) is coerced back to `true` and rejected by `set_scope()`. Denies `runas`, `sudo`, `gsudo`, `doas`, `pkexec`, `-Verb RunAs`, `ShellExecute.*runas`, `schtasks /rl highest`, `net localgroup administrators`, `takeown`, `bcdedit`, `reg add/delete HKLM`, `Set-ExecutionPolicy LocalMachine`, UAC auto-elevate binaries (`fodhelper`, `eventvwr`, `sdclt`, `computerdefaults`), and COM elevation monikers after quote/caret/backtick normalization.
+2. **`SEC-11B` — Fail-Closed Workspace Containment:** Denies all mutations when `authorized_roots` is empty, rejects `..`/tilde/UNC/`\\?\`/ADS/reserved Win32 names, rejects NTFS junctions/reparse points on target or ancestor segments (delegating ambiguous/relative paths to Python `realpath` + `is_reparse_or_link`), fails closed to `force_ask` on obfuscated PowerShell (`-EncodedCommand`/`-enc`/`iex`/`Invoke-Expression`), allows safe non-executable artifacts (`.md`/`.txt`/`.json`/`.csv`/`.svg`) strictly inside the active conversation's own `artifactDirectoryPath`, and emits official `auto_approve` strictly for verified in-workspace operations (always yielding to host `Deny`/`Ask` rules).
+3. **`SEC-11C` — Immutable Protected Host Paths & Host Tampering:** Unconditionally denies writes/edits/deletes targeting `%USERPROFILE%\.gemini\config\{AGENTS.md,hooks.json,mcp_config.json,quota_guard_config.json,config.json,.antilimity_profile_files.json}`, `%USERPROFILE%\.gemini\config\{scripts,rules,skills,workflows,plugins}\**`, `%WINDIR%`, `Program Files*`, `ProgramData`, `~/.ssh`/`~/.aws`/`~/.gnupg`/`~/.kube`, `~/.gitconfig`, Windows Startup, `hosts`, custom `protected_paths`, and host network/DNS/service/proxy commands (`netsh`, `Set-DnsClientServerAddress`, `sc config/delete/stop`, `Stop-Service`, `Internet Settings`).
+4. **`SEC-11D` — Git Push Consent & Pre-Destructive Checkpoint Gate:** Auto-approves local in-workspace git (`status`/`diff`/`add`/`commit`/`branch`/`checkout`/`stash`/`log`/`revert`) when `allow_local_git = true`, forces `force_ask` on any `git push` (incl. `--force`/`-f`/`--force-with-lease`/`--mirror`/`--delete`) when `require_consent_for_external_push = true`, and denies `git reset --hard` / `git clean -fd*` unless a fresh checkpoint (`age <= 120s`) exists in `admin_checkpoints`.
+5. **`SEC-11E` — Anti-Self-Elevation Gate:** Routes `mcp_ace_admin` through `PreToolUse` and forces `force_ask` whenever the model attempts `action="set_mode"` (targeting `"admin"`) or `action="set_scope"`, preventing silent self-elevation or root widening. Direct user clicks inside `ui://antilimity/admin-panel.html` call the hidden app-only `admin_ui_action` bridge (`_meta.ui.visibility: ["app"]`).
 
 ---
 
@@ -136,6 +148,8 @@ Both `quota_guard.py` (dedicated `action == "patch_verify"` branch inside `PreTo
 | Threat Vector | Primary Controls | Verification |
 | :--- | :--- | :--- |
 | Arbitrary command execution & build-manifest smuggling via `patch_verify` | Positive bare-exe & unclustered flag allowlist, `PATH`-outside-root resolution, `javac -proc:none`, `@argfile` block, SEC-9 manifest tamper block | `85` core + `105` endurance `SEC-1..10` vectors (`test_core_and_security.py`, `test_v012_endurance_and_gates.py` E9) |
+| Admin Mode OS elevation, out-of-workspace escape, host tampering, unconsented push & LLM self-elevation | `SEC-11A..11E`: immutable `forbid_os_elevation=true`, fail-closed root lock, immutable protected paths, `git push` `force_ask`, pre-destructive checkpoint gate, `mcp_ace_admin` `force_ask` | `40+` `SEC-11A..11E` C++20 <-> Python parity vectors (`test_v013_admin_mode.py` A2/A3) |
+| Runaway anti-stall `Stop` hook loops or subagent interference | Hard `max_auto_nudges_per_turn = 2`, step CAS guard, strict `{}` on `USER_CANCELED`, `MAX_*`, `[ADMIN_BLOCKED:]`, `COMPLETE`, `BLOCKED`, subagents & swarm (`cid != root_cid`) | `Stop` hook EN+RU & exemption suite (`test_v013_admin_mode.py` A5) |
 | Path traversal / tilde / NTFS junction / ADS escape | `validate_safe_rel_or_abs_path`, `_is_reparse_or_link`, `realpath` on all ancestors & discovery subtrees, tilde/ADS/device rejection across 4 layers | Automated junction/tilde/ADS/device parity probes |
 | Branch CoW tombstone leakage on Windows NTFS | `_norm_tombstone_key` case-fold + trailing-dot/space stripping across both `G.*` and `S.*` | Automated 15-variant tombstone leak suite |
 | Zip-bomb / archive traversal / malformed `.class` in Oracle 2.0 | `MAX_ARCHIVE_ENTRIES`, `MAX_ENTRY_BYTES`, `MAX_COMPRESSION_RATIO`, traversal block, bounded JVMS §4 parser, `ast.parse`-only Python oracle | Automated zip-bomb, traversal & fuzz probes (`E5`) |
@@ -143,7 +157,7 @@ Both `quota_guard.py` (dedicated `action == "patch_verify"` branch inside `PreTo
 | Guest VM sandbox breakout | Win32 Job Object (`256 MiB`, `ActiveProcessLimit=1`), stripped `SAFE_IMPORTS`, PEP 578 audit hook, worker kill on violation | Automated sandbox breakout probes |
 | C++20 fast-path policy bypass | Fail-closed `DELEGATE_PY:*` on floats, surrogates, duplicate keys, tilde/device/ADS, unknown `caller_is_ro`, omitted `branch_id` | Live C++20 binary parity matrix |
 | Stale async edit diagnostics race | `GetSystemTimePreciseAsFileTime` + SQLite monotonic `mutated_at_ns` + exact `WHERE` guard | Parallel collision & stale-worker probes |
-| Supply-chain / hidden network exfiltration | Zero network DLLs in 3-DLL PE IAT, open C++20 source + 2s local rebuild script, `self_check` version gate, zero IDE binary patching | PE32+ IAT check & hygiene script |
+| Supply-chain / hidden network exfiltration / UI CSP escape | Zero network DLLs in 3-DLL PE IAT, default-deny CSP (`default-src 'none'`) single-file HTML panel, strict `plugin.json` schema, 2s local MSVC rebuild, `self_check` version gate | PE32+ IAT check, hygiene script & `test_v013_admin_mode.py` A6 |
 
 ---
 

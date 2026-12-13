@@ -1,17 +1,17 @@
 ---
 name: ace-context-engine
 description: >-
-  AntiLimity v0.1.2 (ACE + QuotaGuard) playbook for AST-boundary-snapped 15-language batch reads
+  AntiLimity v0.1.3 (ACE + QuotaGuard + Admin Mode) playbook for AST-boundary-snapped 15-language batch reads
   (mcp_ace_read), watcher-driven O(k) structural FTS5 grep with def:/call:/comment:/code:/path:/ext:
   & a|b OR pushdown (mcp_ace_grep), semantic AST graph with path/field_access/dossier(depth=1..3)/
   manifest/polyglot ext_type/verify/bundle (mcp_ace_graph), polyglot atomic patch_verify & diagnose
   (mcp_ace_exec), bounded 4-worker warm sandboxed Python VM (mcp_ace_vm), Repo World Model 2.0
   task-scoped brief & PCSC v2.2 SHA-256 handoffs (mcp_ace_memory), pure-Python 3-way CoW merge with
-  Gate 1.5 AST syntax checks (mcp_ace_branch + ace_branch_runner.py), and universal write_file +
-  send_message co-batching with 100% full reasoning intelligence preserved.
+  Gate 1.5 AST syntax checks (mcp_ace_branch + ace_branch_runner.py), and Admin Mode autonomous
+  workspace governance (/admin, mcp_ace_admin, MCP App UI panel) with 100% full reasoning intelligence preserved.
 ---
 
-# AntiLimity v0.1.2 — ACE & QuotaGuard Playbook
+# AntiLimity v0.1.3 — ACE, QuotaGuard & Admin Mode Playbook
 
 ## 0. Four Core Operating Laws (100% Full Intelligence, Zero Quality Compromise)
 - **Law 1 — Batch & Declarative First, VM Escape Hatch Second**: Use `mcp_ace_read(root=..., items=[...], mode="contract"|"symbol"|"lines")`, `mcp_ace_grep(root=..., queries=[...])`, and `mcp_ace_graph(action="bundle"|"manifest"|"ext_type"|"dossier"|"impact"|"path"|"verify")` for 90%+ of exploration in 1–2 turns instead of dozens of single-file calls. Escalate to `mcp_ace_vm` ONLY for stateful multi-hop AST filtering, cross-file invariants, or complex multi-hunk branch patches.
@@ -46,7 +46,7 @@ description: >-
 ## 2. Polyglot Atomic `patch_verify`, Dry-Run & Context-Window `diagnose` (`mcp_ace_exec`)
 - **Atomic Multi-Hunk `action="patch_verify"`**:
   - Pass `cmd="dry_run"` for a zero-write unified diff preview + instant Tier-1 syntax/AST validation before touching disk.
-  - Real `patch_verify(edits=[...], cmd=...)` applies multi-file edits atomically (inside incremental CoW shadow overlays when `branch_id` is active), runs offline Tier-1 syntax/Tree-sitter `auto_check` when `cmd` is omitted, enforces strict positive verifier allowlists & build-manifest tamper protection inside branch jails, strips host secrets from subprocess env, and guarantees atomic rollback on failure.
+  - Real `patch_verify(edits=[...], cmd=...)` applies multi-file edits atomically (inside incremental CoW shadow overlays when `branch_id` is active), runs offline Tier-1 syntax/Tree-sitter `auto_check` when `cmd` is omitted, creates automatic SHA-256 pre-destructive checkpoints when Admin Mode is active on multi-file or manifest edits, enforces strict positive verifier allowlists & build-manifest tamper protection inside branch jails, strips host secrets from subprocess env, and guarantees atomic rollback on failure.
 - **Context-Window `action="diagnose"`**: Runs build/test verification and attaches multi-language structured error diagnostics with exact enclosing AST symbol bodies inside `<=9,200 B`.
 - **Disjoint Log Slicing (`action="run"` / `action="slice"` / `action="grep"`)**: Full stdout+stderr saved under `run_id`; `slice` prefixes lines with `stdout#<n> | <text>` (disjoint from source `L<n>`).
 - Read-only subagents (`EnableWriteTools=false`, `research`, `browser`) and `readonly` branches are denied `mcp_ace_exec` (enforced by QuotaGuard).
@@ -57,17 +57,28 @@ description: >-
 
 ## 4. Pure-Python 3-Way CoW Branch-and-Merge Isolation (`mcp_ace_branch` + `ace_branch_runner.py`)
 - Stay inline in Root for 1–3 file edits when Root `<90k`. Launch an isolated branch via `run_workflow(ScriptPath="<USERPROFILE>\\.gemini\\config\\scripts\\ace_branch_runner.py", Args={"mode": "implement|investigate|compete", "repo_root": "...", "goal": "...", "verify_cmd": "...", "target_files": [...]})` for heavy compile/debug loops, Root `>=140k`, or parallel tracks.
-- **Pure-Python 3-Way Merge + Gate 1.5 AST Validation**: `mcp_ace_branch(action="verify", branch_id="br_...", verify_cmd="...", auto_merge=True)` or `action="merge"` (`dry_run=True`, `conflict_mode="fail"|"markers"`) executes pure-Python line-level 3-way merge (`<1 ms/file`, auto-merging non-overlapping parallel edits and reporting structured conflict hunks on overlap), runs Gate 1.5 pre-merge AST syntax checks across supported languages, and performs atomic write/rollback with immediate watcher & cache invalidation.
+- **Pure-Python 3-Way Merge + Gate 1.5 AST Validation**: `mcp_ace_branch(action="verify", branch_id="br_...", verify_cmd="...", auto_merge=True)` or `action="merge"` (`dry_run=True`, `conflict_mode="fail"|"markers"`) executes pure-Python line-level 3-way merge (`<1 ms/file`, auto-merging non-overlapping parallel edits and reporting structured conflict hunks on overlap), runs Gate 1.5 pre-merge AST syntax checks across supported languages, auto-checkpoints before merge when Admin Mode is active, and performs atomic write/rollback with immediate watcher & cache invalidation.
 
-## 5. Repo World Model 2.0, PCSC v2.2 SHA-256 & Adaptive QuotaGuard WAL v10
+## 5. Repo World Model 2.0, PCSC v2.2 SHA-256 & Adaptive QuotaGuard WAL v11
 - **Task-Scoped Repo World Model 2.0 (`mcp_ace_memory`)**:
   - `memory(action="brief", scope="repo[:<path>]", query="...")` validates `(git_head, repo_fp)` via watcher in `<5 ms` (`0` false `[WORLD_DRIFT]`), ranks hubs/modules/tests/recipes/invariants for the active task query, re-verifies every returned invariant's per-symbol **SHA-256** hash, and returns a crisp inline brief strictly `<=2,500 B` (`0` `@h:xx` spills).
   - Persist verified architectural invariants via `action="put", scope="repo", files=["rel/path.py::SymbolName"]`; they store per-symbol `body_sha256` and surface passively inline during future `mcp_ace_read` calls.
 - **Universal Co-Batching (`write_file` + `send_message`)**: When delivering a final report artifact as a subagent, emit `write_file` and `send_message` in the SAME final turn to avoid a wasted closing turn at peak context.
 - **Zero-Spill PCSC v2.2 SHA-256 Handoffs (`action="pack_handoff"` / `action="brief"`)**:
-  - `pack_handoff` promotes seen files to guard-enriched, prefix-factored symbol cards with per-symbol `body_sha256` anchors (backward-compatible with v2.1 capsules), writes the full capsule atomically to `<artifacts_dir>/ACE_HANDOFF_<id>.md`, and returns a strict `<=8,400 B` inline capsule (`0` spills).
+  - `pack_handoff` promotes seen files to guard-enriched, prefix-factored symbol cards with per-symbol `body_sha256` anchors (backward-compatible with v2.1 capsules), appends a `<=450 B` `## Admin Mode State` continuity anchor when Admin Mode is active, writes the full capsule atomically to `<artifacts_dir>/ACE_HANDOFF_<id>.md`, and returns a strict `<=8,400 B` inline capsule (`0` spills).
   - `memory(action="brief", scope="HO2-...")` enforces strict `<=9,200 B` with `allow_spill=False` (`0` `@h:xx` spills).
-- **Adaptive QuotaGuard WAL v10 & Native Tier-0 Diagnostics**:
-  - Native C++20 `quota_guard_fast.exe` (strictly 3 OS DLLs, `0` PDB leaks) delivers 3-tier `O(delta)` transcript reading, 1-in-16 PID WAL checkpoint election, Tier-0 zero-spawn inline syntax validators (`.json`, `.toml`, `.xml`/`.svg`, `.yaml`/`.yml`), semantic anti-thrash advisories (A<->B ping-pong, edit flip-flop, failing command streaks), `est_turns_to_200k` predictive telemetry, and offline Tree-sitter AST checks across 14+ languages (`0` tokens when clean, `512k` unlocked).
-  - Run `antilimity doctor` (`agy_quota_audit.py --doctor [--deep] [--json]`, `--gc-cache [--dry-run]`, `--tools`, `--compare`) for 15-point health, cache GC, and session telemetry, or `python <USERPROFILE>\.gemini\config\scripts\ace_pcsc.py extract <cid> --repo <path>` for zero-token out-of-band handoff recovery.
+- **Adaptive QuotaGuard WAL v11 & Native Tier-0 Diagnostics**:
+  - Native C++20 `quota_guard_fast.exe` (strictly 3 OS DLLs, `0` PDB leaks) delivers 3-tier `O(delta)` transcript reading, 1-in-16 PID WAL checkpoint election, Tier-0 zero-spawn inline syntax validators (`.json`, `.toml`, `.xml`/`.svg`, `.yaml`/`.yml`), semantic anti-thrash advisories (A<->B ping-pong, edit flip-flop, failing command streaks), `est_turns_to_200k` predictive telemetry, offline Tree-sitter AST checks across 14+ languages, and zero-overhead non-admin fast-exit (`0` tokens when clean, `512k` unlocked).
+  - Run `antilimity doctor` (`agy_quota_audit.py --doctor [--deep] [--json]`, `--mode`, `--gc-cache [--dry-run]`, `--tools`, `--compare`) or `admin.bat` for mode switching, 15-point health, WAL v11 diagnostics, and cache GC, or `python <USERPROFILE>\.gemini\config\scripts\ace_pcsc.py extract <cid> --repo <path>` for zero-token out-of-band handoff recovery.
 - **Lazy Multimodal Sheets (`mcp_ace_media`)**: Use `video_sheet` (`>8 MB` videos), `folder_sheet` (screenshot folders), and `crop` (fine detail) on demand.
+
+## 6. Admin Mode Autonomous Workspace Governance (`/admin`, `mcp_ace_admin`, MCP App UI Panel)
+- **Zero Eager Bloat & Native MCP App UI (`ui://antilimity/admin-panel.html`)**:
+  - `ace_mcp.py` keeps the 6 eager tools byte-identical (`3,294 B <= 3,316 B`) and adds lazy `mcp_ace_admin` (`aux_pane` + `global` sidebar entrypoints; `{}` opens the panel and returns plain-text + `structuredContent`) plus hidden app-only `admin_ui_action` (`_meta.ui.visibility: ["app"]`) for direct user clicks in the native dark/light MCP App UI panel.
+  - Supports standalone `--admin-only` mode (via the official `antilimity` Antigravity plugin bundle) exposing `0` eager tools.
+- **5-Tier Overlay & Fail-Closed `SEC-11A..11E` Boundaries**:
+  - Modes: `request_review`, `default`, `auto`, `turbo`, and `admin` (all 4 non-admin modes short-circuit with `0` extra queries/spawns/context).
+  - In `admin` mode, `quota_guard_fast.exe` and `ace_admin.py` enforce immutable `forbid_os_elevation=true` (`SEC-11A`), locked `authorized_roots` containment (`SEC-11B`), immutable protected host paths (`SEC-11C`), external `git push` consent and pre-destructive checkpoint gating (`SEC-11D`), and model anti-self-elevation `force_ask` (`SEC-11E`), while auto-approving clean in-workspace engineering steps (`auto_approve`, always honoring host `Deny > Ask > Allow`).
+- **Checkpoints, Decision Ledger & Bounded `Stop` Gate**:
+  - Use `/admin` or `mcp_ace_admin(action="status"|"checkpoint"|"rollback"|"decide"|"recover"|"audit"|"ui")` to manage SHA-256 / CoW checkpoints, log reversible architectural decisions, and roll back atomically.
+  - `PreInvocation` injects `<=600 B` delta-only Admin state (`0 B` when unchanged), and the bounded `Stop` hook prevents routine confirmation pauses or unverified edits while strictly honoring `USER_CANCELED`, `[ADMIN_BLOCKED: ...]`, subagents/swarm workers, and `max_auto_nudges_per_turn`.

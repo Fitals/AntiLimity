@@ -1,6 +1,6 @@
 @echo off
 chcp 65001 >nul
-title AntiLimity v0.1.2 - Health Doctor
+title AntiLimity v0.1.3 - Health Doctor
 set "PYTHONUTF8=1"
 set "PYTHONIOENCODING=utf-8"
 set "AUDIT=%USERPROFILE%\.gemini\config\scripts\agy_quota_audit.py"
@@ -16,6 +16,14 @@ if "%PYEXE%"=="" set "PYEXE=python"
 if /i "%~1"=="--gc-cache" (
     "%PYEXE%" -B "%AUDIT%" %*
 ) else if /i "%~1"=="--doctor" (
+    "%PYEXE%" -B "%AUDIT%" %*
+) else if /i "%~1"=="--mode" (
+    "%PYEXE%" -B "%AUDIT%" %*
+) else if /i "%~1"=="--admin-status" (
+    "%PYEXE%" -B "%AUDIT%" %*
+) else if /i "%~1"=="--admin-audit" (
+    "%PYEXE%" -B "%AUDIT%" %*
+) else if /i "%~1"=="--admin-rollback" (
     "%PYEXE%" -B "%AUDIT%" %*
 ) else (
     "%PYEXE%" -B "%AUDIT%" --doctor %*

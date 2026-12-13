@@ -1,6 +1,6 @@
 @echo off
 chcp 65001 >nul
-title AntiLimity v0.1.2 - Quota Audit & Telemetry
+title AntiLimity v0.1.3 - Quota Audit & Telemetry
 set "PYTHONUTF8=1"
 set "PYTHONIOENCODING=utf-8"
 set "AUDIT=%USERPROFILE%\.gemini\config\scripts\agy_quota_audit.py"

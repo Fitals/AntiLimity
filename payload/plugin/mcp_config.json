@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "admin": {
+      "command": "python",
+      "args": [
+        "-u",
+        "-B",
+        "${PLUGIN_ROOT}/scripts/admin_mcp_shim.py"
+      ]
+    }
+  }
+}

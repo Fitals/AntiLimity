@@ -1,0 +1,24 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "antilimity",
+  "displayName": "AntiLimity Admin Mode",
+  "version": "0.1.3",
+  "description": "Autonomous workspace ownership overlay with native-themed Admin Mode panel, workspace scope lock, checkpoints, and decision telemetry.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "/admin Open the Admin Mode panel and show workspace scope lock status",
+    "/admin Enable Admin Mode for this workspace and complete the task end-to-end",
+    "/admin Show recent checkpoints, recovery log, and decision ledger"
+  ],
+  "author": {
+    "name": "AntiLimity Contributors"
+  },
+  "license": "MIT",
+  "keywords": [
+    "autonomy",
+    "admin-mode",
+    "workspace-governance",
+    "checkpoints",
+    "mcp-app"
+  ]
+}

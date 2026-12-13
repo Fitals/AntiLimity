@@ -4,6 +4,39 @@ All notable changes to **AntiLimity** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.3] - 2026-12-13
+
+**Admin Mode** — Autonomous Workspace Governance Overlay built exclusively on Antigravity's five official extension surfaces (MCP App UI panel + Official Antigravity Plugin + `Stop`/`PreToolUse`/`PostToolUse`/`PreInvocation` hooks + native C++20 WAL v11 engine + Python Workspace Ownership Engine + CLI/installer) with zero IDE binary patching, exact `3,294 B <= 3,316 B` eager MCP wire budget (`0 B` Turn-0 bloat), exact 3 OS DLLs (`winsqlite3.dll`, `bcrypt.dll`, `KERNEL32.dll`), `0` `.pdb` leaks, and `0` non-admin DB writes (`9.0 ms` p50 `Stop`).
+
+### Added
+
+- **Interactive MCP App UI Panel & Official Antigravity Plugin (`payload/ui/admin_panel.html`, `payload/plugin/*`, `payload/skills/admin/SKILL.md`, `ace_mcp.py`):**
+  - Self-contained offline SEP-1865 (`2026-01-26`) MCP App UI panel served at `ui://antilimity/admin-panel.html` (`45,733 B`, `mimeType: "text/html;profile=mcp-app"`, per-process 128-bit `_UI_NONCE` auth, zero DOM XSS, zero external URLs, zero Node/npm runtime, zero `localStorage`, default-deny CSP compliant, native Antigravity dark/light host CSS variables) presenting the 5-tier Local Permissions & Autonomy selector (`Request Review`, `Default`, `Auto`, `Turbo`, `Admin`), Authorized Workspace Scope Lock, live lifecycle telemetry, 1-click Checkpoints & Rollback, and Decision Ledger.
+  - Added MCP `resources` capability (`resources/list`, `resources/templates/list`, `resources/read`), `--admin-only` server mode (`0` eager tools), lazy `admin` tool (`aux_pane` + `global` entrypoints, `0` required params), and hidden app-only `admin_ui_action` bridge (`_meta.ui.visibility: ["app"]`) while keeping the 6 eager tools byte-identical at **`3,294 B <= 3,316 B`** (`0 B` bloat).
+  - Official Antigravity Plugin bundle (`payload/plugin/plugin.json` strictly conforming to `https://antigravity.google/schemas/v1/plugin.json` with `additionalProperties: false`, `assets/logo.svg`, `/admin` skill, `model_decision` governance rule, standalone shim) deployed by `install.ps1` with zero-duplication guarantees (omitting plugin `mcp_config.json` and `hooks.json` when global `ace` + `hooks.json` are active).
+- **Autonomous Workspace Ownership Engine & Two-Tier Checkpoints (`payload/scripts/ace_admin.py`, `ace_common.py`, `ace_vm.py`, `ace_branch.py`, `ace_pcsc.py`):**
+  - Dual-store atomic persistence (`quota_guard_config.json` + durable `ace_state.db` + hot `state.db`) with monotonic `contract_epoch` propagation and automatic `%TEMP%`-wipe session rehydration (`27.5 ms` verified).
+  - Two-tier checkpoints: Tier A SHA-256 content-addressed snapshots (`46.3 ms` p50 on 12-file repo, Git and non-Git repos, mandatory `"pre_rollback"` safety snapshot, byte-exact atomic restore in `129.7 ms` p50, live cache/watcher & `file_mutations` invalidation) and Tier B `ace_branch` CoW branches, with pre-destructive auto-checkpoint integration in `ace_vm.py:AtomicPatchAndVerify.apply()` and `ace_branch.py:merge_branch()`.
+  - Pure-filesystem + World Model 2.0 10-ecosystem `detect_verify_toolchain()` (`3.7 ms` avg / `4.0 ms` p50 across 300 calls, `10/10` ecosystems), bounded self-recovery (`>= 2` consecutive failures -> mandatory `[RECOVERY PIVOT REQUIRED]` + rollback guidance; exceeding `max_auto_recovery_attempts` -> clean `BLOCKED` escalation), auditable `admin_decisions` ledger, and `<= 450 B` PCSC v2.2 `## Admin Mode State` continuity anchor (`1,095 B <= 8,400 B`, `0` spills).
+- **Native C++20 WAL v11, Official `Stop` Hook & 15 Native `PreToolUse` Matchers (`quota_guard_fast.cpp`, `quota_guard.py`, `quota_guard_runner.py`, `quota_guard_config.json`):**
+  - SQLite `user_version = 11` schema adding 5 `admin_*` tables (`admin_mode_state` with `CHECK (forbid_os_elevation = 1)`, `admin_sessions`, `admin_decisions`, `admin_checkpoints`, `admin_recovery_log`) with concurrent zero-loss `v8/v9/v10 -> v11` migration and `0` changes to `conv_state`.
+  - Official `Stop` hook subcommand (`quota_guard_fast.exe stop`, `9.0 ms` p50 non-admin `{}` with `0` SQLite DB writes) enforcing bounded anti-premature-stop EN+RU confirmation-pause detection and unverified-edit Verify Gate (`max_auto_nudges_per_turn = 2`) with strict non-interference on `USER_CANCELED`, `MAX_*`, `[ADMIN_BLOCKED:]`, `COMPLETE`, `BLOCKED`, subagents, and swarm workers (`conversationId != rootConversationId`).
+  - Delta-only hash-gated `PreInvocation` Admin context injection (`28.1 ms` p50 / `460 B <= 600 B` init, `13.5 ms` p50 / `0 B` steady unchanged) and zero-extra-spawn `PostToolUse` `needs_verify` + error-streak piggyback.
+- **CLI, Installer, Hygiene & 7-Gate Admin Mode Verification Suite (`installer/admin.bat`, `installer/install.ps1`, `installer/uninstall.ps1`, `installer/doctor.bat`, `agy_quota_audit.py`, `scripts/*`, `tests/test_v013_admin_mode.py`):**
+  - New `installer/admin.bat` (and release ZIP root `admin.bat`) plus `agy_quota_audit.py` / `doctor.bat` `--mode`, `--admin-status`, `--admin-audit`, `--admin-rollback`, and WAL v11 + Admin Mode `--doctor --deep` checks.
+  - Upgraded `install.ps1` (`-AutonomyMode`, `-AdminRoot`, `Stop` hook + `mcp_ace_admin` matcher, UI panel + `/admin` skill + zero-duplication plugin deployment, isolated MCP App resource self-test) and `uninstall.ps1` clean teardown.
+  - Extended `check_repo_hygiene.py` to audit `.html`/`.css`/`.js` (0-BOM, strict LF, leaks, legacy labels), `plugin.json` schema strictness, and required v0.1.3 ZIP deliverables; added 9-scenario `test_installer_e2e.py` and 7-gate `tests/test_v013_admin_mode.py` (`A1–A7`).
+  - Empirically verified across Layer 1 (`v0.1.2 -> v0.1.3` zero regression), Layer 2 (`6/6` autonomy safeguards & `10/10` boundary blocks vs. `0/6` & `1/10` in `Turbo`), and Layer 3 live paired full-model `ledger_engine` A/B (`18/18` tests, `-2.92%` W1, `-0.65%` W2, `-7.56%` output, `-5.71%` wall, `1` SHA-256 checkpoint + `2` SQLite decisions + verified round-trip rollback).
+
+### Security
+
+- **SEC-11A..11E Fail-Closed Workspace Ownership Boundary (`97/97` `100%` C++20 <-> Python Parity; `182` Core+Admin / `287` Total Security Checks, `0` Bypasses):**
+  - **SEC-11A (Immutable OS Elevation Block):** Hardcoded non-overridable `forbid_os_elevation = true` across C++20, Python, and SQLite `CHECK` constraint; denies `runas`, `sudo`, `gsudo`, `doas`, `pkexec`, `-Verb RunAs`, `ShellExecute.*runas`, `schtasks /rl highest`, `net localgroup administrators`, `takeown`, `bcdedit`, `reg add/delete HKLM`, `Set-ExecutionPolicy LocalMachine`, UAC auto-elevate binaries, and COM elevation monikers even if `quota_guard_config.json` is tampered to `false`.
+  - **SEC-11B (Fail-Closed Workspace Containment):** Denies empty `authorized_roots`, writes/deletes outside locked roots, `..`/tilde/UNC/`\\?\`/ADS/reserved Win32 names, and NTFS junctions/reparse points; fails closed to `force_ask` on obfuscated PowerShell (`-EncodedCommand`/`iex`); emits `auto_approve` strictly for verified in-workspace operations (always honoring host `Deny`/`Ask` rules).
+  - **SEC-11C (Immutable Protected Host Paths & Host Tampering):** Denies edits/shell tampering targeting `~/.gemini/config/*`, `%WINDIR%`, `Program Files*`, `ProgramData`, `~/.ssh`/`~/.aws`/`~/.gnupg`/`~/.kube`, `~/.gitconfig`, Startup folder, `hosts`, `netsh`, DNS/service/proxy settings, and custom `protected_paths`.
+  - **SEC-11D (Git Push Consent & Pre-Destructive Checkpoint Gate):** Forces `force_ask` on any `git push` (incl. `--force`/`-f`/`--force-with-lease`/`--mirror`/`--delete`); blocks `git reset --hard` and `git clean -fd*` without a fresh checkpoint (`age <= 120s`).
+  - **SEC-11E (Anti-Self-Elevation Gate):** Routes `mcp_ace_admin` through `PreToolUse` and forces `force_ask` on model-initiated `set_mode("admin")` or `set_scope`, while allowing direct user clicks in the MCP App panel via hidden app-only `admin_ui_action`.
+
 ## [0.1.2] - 2026-12-13
 
 Extreme-scale performance, zero-drift World Model 2.0, zero-spawn multi-format Tier-0 native C++20 diagnostics, pure-Python 3-way CoW merge, and hardened transactional operations release preserving `100%` full flagship model intelligence (`3,294 B <= 3,316 B` eager MCP wire schema, `-22 B` net, `MAX_MCP_UTF8_BYTES = 9,600`, zero IDE binary patching, zero network calls).
@@ -149,6 +182,7 @@ Initial public release of **AntiLimity** (`ACE` + `QuotaGuard`): local semantic 
 - Verified full portability on Windows paths containing spaces and Unicode/Cyrillic characters, plus zero-crash stdlib fallback on Python 3.11 / 3.13 / 3.14 and dynamic Visual Studio discovery in `payload/scripts/src/build_fast.bat`.
 - Added per-path SQLite WAL initialization and `BEGIN IMMEDIATE` backoff wrappers (`connect_sqlite_wal`, `sqlite_write_immediate`) across `ace_common.py`, `ace_contracts.py`, and `ace_ext_oracle.py`, eliminating concurrent `SQLITE_BUSY` races under parallel MCP worker threads.
 
+[0.1.3]: https://github.com/Fitals/AntiLimity/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/Fitals/AntiLimity/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/Fitals/AntiLimity/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/Fitals/AntiLimity/releases/tag/v0.1.0

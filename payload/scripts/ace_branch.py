@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""AntiLimity v0.1.2 (ACE) Branch-and-Merge Isolation Engine.
+"""AntiLimity v0.1.3 (ACE) Branch-and-Merge Isolation Engine.
 
 Provides deterministic workspace isolation, persistent SQLite audit ledger,
 6-gate 0-token merge validation (including pure-Python 3-way line merge and
@@ -3882,6 +3882,7 @@ def verify_and_maybe_merge(
     force: bool = False,
     dry_run: bool = False,
     cleanup_workspace: bool = True,
+    cid: str = "",
 ) -> dict[str, Any]:
     """Frozen Section 4.6 one-shot CoW/worktree lifecycle: capture diff -> fail-closed verify -> optional atomic merge.
 
@@ -3955,8 +3956,9 @@ def verify_and_maybe_merge(
         dry_run=dry_run,
         cleanup_workspace=cleanup_workspace,
         timeout=float(timeout),
+        cid=cid,
     )
-    return {
+    out_vmm: dict[str, Any] = {
         "ok": bool(merge_res.get("ok")),
         "branch_id": branch_id,
         "verified": True,
@@ -3972,6 +3974,9 @@ def verify_and_maybe_merge(
         "error": merge_res.get("error", "") if not merge_res.get("ok") else "",
         "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
     }
+    if merge_res.get("admin_checkpoint_id"):
+        out_vmm["admin_checkpoint_id"] = merge_res["admin_checkpoint_id"]
+    return out_vmm
 
 
 def update_branch_audit(
@@ -4024,6 +4029,8 @@ def merge_branch(
     verify_cmd: str = "",
     timeout: float = 180.0,
     conflict_mode: str = "fail",
+    cid: str = "",
+    skip_admin_checkpoint: bool = False,
 ) -> dict[str, Any]:
     """Run the 6-Gate Deterministic 0-Token Merge Gate (with pure-Python 3-way merge & Gate 1.5 AST syntax gate).
 
@@ -4419,6 +4426,26 @@ def merge_branch(
         encoding="utf-8",
     )
 
+    admin_checkpoint_id = ""
+    if not skip_admin_checkpoint:
+        try:
+            if ace_common.get_autonomy_mode() == "admin":
+                import ace_admin
+                eff_cid = str(cid or row.get("root_cid") or row.get("parent_cid") or "").strip()
+                staged_paths = sorted(planned_ops.keys())
+                admin_checkpoint_id = str(
+                    ace_admin.maybe_auto_checkpoint_for_edits(
+                        repo_root,
+                        eff_cid,
+                        staged_paths,
+                        trigger_reason="pre_branch_merge",
+                        ace_db=str(_resolve_state_db()),
+                    )
+                    or ""
+                )
+        except Exception:
+            admin_checkpoint_id = ""
+
     applied_rels: list[str] = []
     mutated_abs_paths: list[str] = []
     try:
@@ -4449,13 +4476,16 @@ def merge_branch(
                     os.unlink(p_abs)
             except Exception:
                 pass
-        return {
+        err_payload: dict[str, Any] = {
             "ok": False,
             "gate": 4,
             "branch_id": branch_id,
             "rolled_back": True,
             "error": f"atomic apply failed and rolled back cleanly: {exc}",
         }
+        if admin_checkpoint_id:
+            err_payload["admin_checkpoint_id"] = admin_checkpoint_id
+        return err_payload
 
     # ---------- GATE 5: Persist `status='merged'` (or `'conflict'` with markers) + Mandatory `file_mutations` & Watcher Sync ----------
     final_branch_status = "conflict" if marker_conflicts else "merged"
@@ -4500,6 +4530,8 @@ def merge_branch(
     }
     if marker_conflicts:
         result_payload["conflicts"] = marker_conflicts
+    if admin_checkpoint_id:
+        result_payload["admin_checkpoint_id"] = admin_checkpoint_id
     return result_payload
 
 
@@ -5041,6 +5073,7 @@ def handle_branch_tool(args: dict[str, Any], meta: dict[str, Any] | None = None)
                     timeout=float(args.get("timeout") or 120.0),
                     force=bool(args.get("force", False)),
                     dry_run=bool(args.get("dry_run", False)),
+                    cid=str(meta.get("cid") or meta.get("root_cid") or ""),
                 )
                 if not res.get("ok"):
                     return _clamp_text("ERROR: " + json.dumps(res, ensure_ascii=False))
@@ -5063,6 +5096,7 @@ def handle_branch_tool(args: dict[str, Any], meta: dict[str, Any] | None = None)
                 verify_cmd=str(args.get("verify_cmd") or "").strip(),
                 timeout=float(args.get("timeout") or 180.0),
                 conflict_mode=str(args.get("conflict_mode") or "fail").strip().lower(),
+                cid=str(meta.get("cid") or meta.get("root_cid") or ""),
             )
             if not res.get("ok"):
                 return _clamp_text("ERROR: " + json.dumps(res, ensure_ascii=False))
@@ -5103,7 +5137,7 @@ def handle_branch_tool(args: dict[str, Any], meta: dict[str, Any] | None = None)
 # -------------------- CLI Entrypoint --------------------
 
 def _cli_main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="ace_branch.py", description="AntiLimity v0.1.2 ACE Branch-and-Merge Isolation Engine")
+    parser = argparse.ArgumentParser(prog="ace_branch.py", description="AntiLimity v0.1.3 ACE Branch-and-Merge Isolation Engine")
     sub = parser.add_subparsers(dest="action", required=True)
 
     p_list = sub.add_parser("list", help="List/search branches")

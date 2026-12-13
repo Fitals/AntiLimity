@@ -1,20 +1,23 @@
 #!/usr/bin/env python3
 """
-AntiLimity v0.1.1 Quota, Diagnostics & Telemetry Audit CLI (agy_quota_audit.py)
+AntiLimity v0.1.2 Quota, Diagnostics, Cache Lifecycle & Telemetry Audit CLI (agy_quota_audit.py)
 
 Usage:
   python agy_quota_audit.py [--days 7] [--cid <prefix>] [--events] [--radar] [--db-mtime]
-  python agy_quota_audit.py --doctor [--fix] [--json]
+  python agy_quota_audit.py --doctor [--deep] [--fix] [--json]
+  python agy_quota_audit.py --gc-cache [--dry-run] [--max-age-days 30] [--vacuum] [--purge-reverts] [--json]
   python agy_quota_audit.py --compare <cid_a> <cid_b> [--json]
-  python agy_quota_audit.py --tools <cid> [--json]
+  python agy_quota_audit.py --tools <cid|all> [--days 7] [--json]
 
-Features (v0.1.1):
+Features (v0.1.2):
   - Exact per-call timestamp (`call_ts`) filtering by default (pass --db-mtime for legacy DB mtime).
   - Exact `f9` (thinking) vs `f10` (visible output) split without double-counting.
   - Strict 511MB-blob immunity (`length(data) <= 16 MiB` streaming SQL).
-  - 10-point `--doctor [--fix] [--json]` health, PE32+ binary purity, latency & DB audit.
-  - `--compare <a> <b>` side-by-side A/B session comparator with `% Delta` & wall-clock timing.
-  - `--tools <cid>` per-tool call count & token-inflow ROI breakdown.
+  - 15-point `--doctor [--deep] [--fix] [--json]` health, PE32+ binary purity, Win32 watcher loopback,
+    deep SQLite WAL/freelist integrity, cache disk breakdown, N=10 native hook bench, and vendor SHA-256 check.
+  - Lock-safe `--gc-cache [--dry-run] [--max-age-days 30] [--vacuum] [--purge-reverts] [--json]` lifecycle GC.
+  - WAL v10 `--compare <a> <b>` side-by-side A/B session comparator with Per-Tool Delta Matrix & Waste Delta.
+  - WAL v10 `--tools <cid|all>` calibrated `bpt_ema` inflow heatmap, waste stats, ACE-vs-Raw ratio & hints.
   - Live QuotaGuard & ACE cache/telemetry breakdown + 50-min KV-cache expiry radar.
 """
 
@@ -22,9 +25,12 @@ from __future__ import annotations
 
 import argparse
 import bisect
+import concurrent.futures
 import datetime
+import hashlib
 import json
 import os
+import re
 import shutil
 import sqlite3
 import struct
@@ -54,7 +60,30 @@ from quota_guard import (
     run_state_db_maintenance,
 )
 
-TARGET_VERSION = "0.1.1"
+
+def _resolve_target_version() -> str:
+    scripts_dir = Path(__file__).resolve().parent
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    try:
+        import ace_common  # type: ignore[import-not-found]
+        ver = str(getattr(ace_common, "ACE_VERSION", "") or "").strip()
+        if ver:
+            return ver
+    except Exception:
+        pass
+    try:
+        ver_file = scripts_dir.parent.parent / "VERSION"
+        if ver_file.is_file():
+            ver = ver_file.read_text(encoding="utf-8", errors="replace").strip()
+            if ver:
+                return ver
+    except Exception:
+        pass
+    return "0.1.2"
+
+
+TARGET_VERSION = _resolve_target_version()
 CONV_DIR = next((d for d in CONV_DIRS if d.is_dir()), CONV_DIRS[0])
 MAX_GEN_BLOB_BYTES = 16 * 1024 * 1024
 _EXPECTED_EXE_DLLS = ["winsqlite3.dll", "bcrypt.dll", "KERNEL32.dll"]
@@ -440,8 +469,428 @@ def _percentile(vals: list[float], pct: float) -> float:
     return round(s[idx], 2)
 
 
-def run_doctor(fix: bool = False, as_json: bool = False) -> int:
-    """10-point AntiLimity v0.1.1 self-diagnostics (<1.5s) with optional --fix maintenance."""
+def _dir_size_and_count(root: Path) -> tuple[int, int]:
+    total_b = 0
+    count = 0
+    if not root.exists():
+        return 0, 0
+    if root.is_file():
+        try:
+            return root.stat().st_size, 1
+        except OSError:
+            return 0, 0
+    for dirpath, _dirnames, filenames in os.walk(root):
+        for fn in filenames:
+            try:
+                total_b += os.path.getsize(os.path.join(dirpath, fn))
+                count += 1
+            except OSError:
+                pass
+    return total_b, count
+
+
+def _load_active_branches_map(ace_cache_dir: Path) -> tuple[dict[str, dict[str, str]], list[str]]:
+    """Read ace_branches from ace_state.db (RO) -> ({branch_id: info}, known_repo_roots)."""
+    adb = ace_cache_dir / "ace_state.db"
+    branches: dict[str, dict[str, str]] = {}
+    repos: set[str] = set()
+    if not adb.is_file():
+        return branches, []
+    try:
+        con = sqlite3.connect(adb.resolve().as_uri() + "?mode=ro", uri=True, timeout=1.0)
+        try:
+            rows = con.execute(
+                "SELECT branch_id, repo_root, jail_root, base_dir, status FROM ace_branches"
+            ).fetchall()
+            for r in rows:
+                bid = str(r[0] or "")
+                rr = str(r[1] or "")
+                if bid:
+                    branches[bid] = {
+                        "repo_root": rr,
+                        "jail_root": str(r[2] or ""),
+                        "base_dir": str(r[3] or ""),
+                        "status": str(r[4] or "").lower(),
+                    }
+                if rr:
+                    repos.add(rr)
+        finally:
+            con.close()
+    except Exception:
+        pass
+    return branches, sorted(repos)
+
+
+def _find_vendor_dir(scripts_dir: Path) -> Path | None:
+    env_v = os.environ.get("ACE_VENDOR_DIR", "").strip()
+    cands: list[Path] = []
+    if env_v:
+        cands.append(Path(env_v))
+    py_tag = f"vendor_py{sys.version_info.major}{sys.version_info.minor}"
+    cands.extend([
+        scripts_dir / py_tag,
+        scripts_dir / "vendor_py312",
+        scripts_dir.parent.parent / "build" / "prebuilt" / py_tag,
+        scripts_dir.parent.parent / "build" / "prebuilt" / "vendor_py312",
+    ])
+    for d in cands:
+        if d.is_dir():
+            return d
+    return None
+
+
+def _run_doctor_deep_checks(
+    checks: list[dict[str, Any]],
+    add_check: Any,
+    scripts_dir: Path,
+    ace_cache_dir: Path,
+    exe_path: Path | None,
+    live_pids: list[dict[str, Any]],
+    cflags: int,
+) -> None:
+    """Checks (11)-(15) executed under `agy_quota_audit.py --doctor --deep`."""
+    # (11) Win32 ReadDirectoryChangesW Watcher Health & 150ms Loopback Probe
+    try:
+        if str(scripts_dir) not in sys.path:
+            sys.path.insert(0, str(scripts_dir))
+        import ace_common  # type: ignore[import-not-found]
+        watcher_cls = getattr(ace_common, "Win32RepoWatcher", None)
+        if os.name != "nt" or watcher_cls is None:
+            add_check(
+                11,
+                "win32_watcher_health",
+                "WARN",
+                f"Win32RepoWatcher unavailable (os={os.name}, live_mcp_pids={len(live_pids)})",
+                {"live_pids": len(live_pids), "supported": False},
+            )
+        else:
+            td = tempfile.mkdtemp(prefix="antilimity_watch_doc_")
+            w = None
+            event_ms = -1.0
+            close_ms = -1.0
+            got_event = False
+            rmtree_ok = False
+            err_msg = ""
+            try:
+                w = watcher_cls(td, allow_ephemeral=True)
+                started = bool(w.start(wait_ready_sec=0.5))
+                seq0, hseq0 = w.current_gen()
+                t0 = time.perf_counter()
+                (Path(td) / "probe.txt").write_text("ok\n", encoding="utf-8")
+                deadline = t0 + 0.25
+                while time.perf_counter() < deadline:
+                    delta = w.poll_since(seq0, hseq0)
+                    if not delta.clean and ("probe.txt" in delta.dirty_rels or delta.needs_full_rescan):
+                        event_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                        got_event = True
+                        break
+                    time.sleep(0.005)
+                tc0 = time.perf_counter()
+                w.close()
+                close_ms = round((time.perf_counter() - tc0) * 1000.0, 2)
+                w = None
+                shutil.rmtree(td)
+                rmtree_ok = not os.path.exists(td)
+            except Exception as exc:
+                err_msg = str(exc)
+            finally:
+                if w is not None:
+                    try:
+                        w.close()
+                    except Exception:
+                        pass
+                if os.path.exists(td):
+                    shutil.rmtree(td, ignore_errors=True)
+            ok_w = bool(got_event and rmtree_ok and not err_msg)
+            add_check(
+                11,
+                "win32_watcher_health",
+                "PASS" if ok_w else ("WARN" if (not err_msg and rmtree_ok) else "FAIL"),
+                f"live_mcp_pids={len(live_pids)} loopback_event={got_event} ({event_ms}ms) teardown={close_ms}ms rmtree_clean={rmtree_ok}"
+                + (f" err={err_msg[:80]}" if err_msg else ""),
+                {
+                    "live_pids": len(live_pids),
+                    "loopback_event": got_event,
+                    "event_ms": event_ms,
+                    "teardown_ms": close_ms,
+                    "rmtree_clean": rmtree_ok,
+                },
+            )
+    except Exception as exc:
+        add_check(11, "win32_watcher_health", "WARN", f"watcher check error: {exc}")
+
+    # (12) Deep SQLite WAL + PRAGMA integrity_check + Freelist Audit
+    deep_dbs: dict[str, Any] = {}
+    deep_fail = False
+    deep_warn = False
+    db_targets: list[tuple[str, Path]] = [("state.db", STATE_DB)]
+    if ace_cache_dir.is_dir():
+        for dbp in sorted(ace_cache_dir.glob("*.db")):
+            db_targets.append((f"ace_cache/{dbp.name}", dbp))
+    for lbl, dbp in db_targets:
+        if not dbp.is_file():
+            deep_dbs[lbl] = "absent"
+            continue
+        try:
+            con = sqlite3.connect(dbp.resolve().as_uri() + "?mode=ro", uri=True, timeout=1.5)
+            try:
+                ic_rows = [str(r[0]) for r in con.execute("PRAGMA integrity_check(5)").fetchall()]
+                ic = ic_rows[0] if len(ic_rows) == 1 else "; ".join(ic_rows)
+                pc = int(con.execute("PRAGMA page_count").fetchone()[0])
+                fc = int(con.execute("PRAGMA freelist_count").fetchone()[0])
+                av = int(con.execute("PRAGMA auto_vacuum").fetchone()[0])
+                uv = int(con.execute("PRAGMA user_version").fetchone()[0])
+            finally:
+                con.close()
+            fl_pct = round(100.0 * fc / max(1, pc), 1)
+            wal_p = Path(str(dbp) + "-wal")
+            wal_kb = round(wal_p.stat().st_size / 1024.0, 1) if wal_p.is_file() else 0.0
+            deep_dbs[lbl] = {
+                "integrity": ic,
+                "user_version": uv,
+                "pages": pc,
+                "freelist": fc,
+                "freelist_pct": fl_pct,
+                "auto_vacuum": av,
+                "wal_kb": wal_kb,
+            }
+            if ic != "ok":
+                deep_fail = True
+            if lbl == "state.db" and uv != 10:
+                deep_warn = True
+            if fl_pct > 20.0 or wal_kb > 4096.0:
+                deep_warn = True
+        except Exception as exc:
+            deep_dbs[lbl] = f"LOCKED_OR_ERR:{exc}"
+            deep_warn = True
+    add_check(
+        12,
+        "sqlite_wal_deep_integrity",
+        "FAIL" if deep_fail else ("WARN" if deep_warn else "PASS"),
+        f"checked={len([v for v in deep_dbs.values() if v != 'absent'])} dbs fail={deep_fail} warn={deep_warn}",
+        deep_dbs,
+    )
+
+    # (13) Cache Disk Footprint Breakdown (ace_cache, STATE_DIR, %TEMP%/ace_branches)
+    ace_by_kind: dict[str, int] = {
+        "graph": 0, "fts": 0, "contracts": 0, "ext_oracle": 0, "ace_state": 0, "memory": 0, "other": 0,
+    }
+    ace_total_b = 0
+    if ace_cache_dir.is_dir():
+        for p in ace_cache_dir.rglob("*"):
+            if not p.is_file():
+                continue
+            try:
+                sz = p.stat().st_size
+            except OSError:
+                continue
+            ace_total_b += sz
+            nm = p.name.lower()
+            if nm.startswith("graph_"):
+                ace_by_kind["graph"] += sz
+            elif nm.startswith("fts_"):
+                ace_by_kind["fts"] += sz
+            elif nm.startswith("contracts_"):
+                ace_by_kind["contracts"] += sz
+            elif nm.startswith("ext_oracle_"):
+                ace_by_kind["ext_oracle"] += sz
+            elif nm.startswith("ace_state.db"):
+                ace_by_kind["ace_state"] += sz
+            elif "memory" in nm:
+                ace_by_kind["memory"] += sz
+            else:
+                ace_by_kind["other"] += sz
+
+    state_total_b, state_files = _dir_size_and_count(STATE_DIR)
+    branches_root = Path(tempfile.gettempdir()) / "ace_branches"
+    active_bmap, _ = _load_active_branches_map(ace_cache_dir)
+    active_ids = {k for k, v in active_bmap.items() if v.get("status") in ("active", "open", "running", "staged", "")}
+    br_total_b = 0
+    br_active = 0
+    br_orphan = 0
+    br_revert = 0
+    if branches_root.is_dir():
+        for entry in branches_root.iterdir():
+            eb, _ = _dir_size_and_count(entry)
+            br_total_b += eb
+            enm = entry.name.lower()
+            if enm in ("revert", "reverts") or enm.startswith("revert"):
+                br_revert += 1
+            elif entry.name in active_ids:
+                br_active += 1
+            else:
+                br_orphan += 1
+    grand_mb = round((ace_total_b + state_total_b + br_total_b) / (1024.0 * 1024.0), 2)
+    disk_data = {
+        "total_mb": grand_mb,
+        "ace_cache_mb": round(ace_total_b / (1024.0 * 1024.0), 2),
+        "ace_cache_breakdown_kb": {k: round(v / 1024.0, 1) for k, v in ace_by_kind.items()},
+        "state_dir_mb": round(state_total_b / (1024.0 * 1024.0), 2),
+        "state_dir_files": state_files,
+        "ace_branches_mb": round(br_total_b / (1024.0 * 1024.0), 2),
+        "branches_active": br_active,
+        "branches_orphan": br_orphan,
+        "branches_revert": br_revert,
+    }
+    add_check(
+        13,
+        "cache_disk_breakdown",
+        "WARN" if (grand_mb > 512.0 or br_orphan >= 5) else "PASS",
+        f"total={grand_mb:.2f}MB (ace_cache={disk_data['ace_cache_mb']:.2f}MB state={disk_data['state_dir_mb']:.2f}MB branches={disk_data['ace_branches_mb']:.2f}MB orphan_branches={br_orphan})",
+        disk_data,
+    )
+
+    # (14) N=10 Native Hook Micro-Bench + 16-Way Contention Burst
+    if exe_path is None:
+        add_check(14, "hook_latency_deep_bench", "WARN", "skipped deep native bench (no .exe)")
+    else:
+        try:
+            with tempfile.TemporaryDirectory(prefix="antilimity_deepbench_") as btd:
+                bdp = Path(btd)
+                b_state = bdp / "state.db"
+                b_ace = bdp / "ace_state.db"
+                f_json = bdp / "s.json"
+                f_toml = bdp / "s.toml"
+                f_xml = bdp / "s.xml"
+                f_yaml = bdp / "s.yaml"
+                f_json.write_text('{"ok": true, "v": "0.1.2"}\n', encoding="utf-8")
+                f_toml.write_text('[pkg]\nname = "demo"\nver = 1\n', encoding="utf-8")
+                f_xml.write_text('<root><item id="1">ok</item></root>\n', encoding="utf-8")
+                f_yaml.write_text('name: ci\njobs:\n  test:\n    runs-on: windows-latest\n', encoding="utf-8")
+                b_tp = bdp / "transcript_full.jsonl"
+                b_tp.write_text(
+                    '{"step_index":0,"type":"USER_INPUT","content":"hello"}\n'
+                    '{"step_index":1,"type":"PLANNER_RESPONSE","input_tokens":6000,"cache_read_tokens":18000,"output_tokens":400,"tool_calls":[]}\n',
+                    encoding="utf-8",
+                )
+                c = sqlite3.connect(str(b_state))
+                from quota_guard import SCHEMA_SQL
+                c.executescript(SCHEMA_SQL)
+                c.execute("PRAGMA journal_mode=WAL")
+                c.execute("PRAGMA user_version=10")
+                c.execute(
+                    "INSERT INTO conv_state(cid, is_workflow_child, caller_is_ro, last_pr_step, last_pt, jail_line0_checked, updated_at) "
+                    "VALUES('bench-cid', 0, 0, 1, 24000, 1, ?)",
+                    (int(time.time()),),
+                )
+                c.commit()
+                c.close()
+
+                def _run_one(mode: str, raw_in: bytes) -> tuple[int, float]:
+                    t0 = time.perf_counter()
+                    cp = subprocess.run(
+                        [str(exe_path), mode, "--state-db", str(b_state), "--ace-db", str(b_ace)],
+                        input=raw_in,
+                        capture_output=True,
+                        timeout=5.0,
+                        creationflags=cflags,
+                    )
+                    return cp.returncode, (time.perf_counter() - t0) * 1000.0
+
+                def _bench_n(mode: str, obj: dict[str, Any], n: int = 10) -> dict[str, float]:
+                    raw = json.dumps(obj).encode("utf-8")
+                    # 1 warmup call
+                    _run_one(mode, raw)
+                    ts = [_run_one(mode, raw)[1] for _ in range(n)]
+                    return {"p50": _percentile(ts, 50), "p95": _percentile(ts, 95)}
+
+                b_res: dict[str, Any] = {}
+                b_res["pre_tool_edit"] = _bench_n("pre_tool", {"conversationId": "bench-cid", "transcriptPath": str(b_tp), "toolCall": {"name": "edit_file", "args": {"Path": str(f_json)}}})
+                b_res["pre_tool_cmd_and"] = _bench_n("pre_tool", {"conversationId": "bench-cid", "transcriptPath": str(b_tp), "toolCall": {"name": "run_command", "args": {"CommandLine": "echo a && echo b"}}})
+                b_res["pre_inv_steady"] = _bench_n("pre_invocation", {"conversationId": "bench-cid", "transcriptPath": str(b_tp)})
+                # Delta bench: append 1 step per call
+                delta_ts: list[float] = []
+                pi_raw = json.dumps({"conversationId": "bench-cid", "transcriptPath": str(b_tp)}).encode("utf-8")
+                for k in range(10):
+                    with open(b_tp, "a", encoding="utf-8") as tf:
+                        tf.write(
+                            f'{{"step_index":{2 + k},"type":"PLANNER_RESPONSE","input_tokens":{6100 + k * 50},"cache_read_tokens":18000,"output_tokens":200,"tool_calls":[]}}\n'
+                        )
+                    delta_ts.append(_run_one("pre_invocation", pi_raw)[1])
+                b_res["pre_inv_delta"] = {"p50": _percentile(delta_ts, 50), "p95": _percentile(delta_ts, 95)}
+                b_res["post_tool_json"] = _bench_n("post_tool", {"conversationId": "bench-cid", "error": "", "toolCall": {"name": "edit_file", "args": {"Path": str(f_json)}}})
+                b_res["post_tool_toml"] = _bench_n("post_tool", {"conversationId": "bench-cid", "error": "", "toolCall": {"name": "edit_file", "args": {"Path": str(f_toml)}}})
+                b_res["post_tool_xml"] = _bench_n("post_tool", {"conversationId": "bench-cid", "error": "", "toolCall": {"name": "edit_file", "args": {"Path": str(f_xml)}}})
+                b_res["post_tool_yaml"] = _bench_n("post_tool", {"conversationId": "bench-cid", "error": "", "toolCall": {"name": "edit_file", "args": {"Path": str(f_yaml)}}})
+                b_res["post_inv_prose"] = _bench_n("post_invocation", {"conversationId": "bench-cid", "transcriptPath": str(b_tp)})
+
+                # 16-way burst contention
+                burst_raw = json.dumps({"conversationId": "bench-cid", "transcriptPath": str(b_tp), "toolCall": {"name": "edit_file", "args": {"Path": str(f_json)}}}).encode("utf-8")
+                with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
+                    futs = [pool.submit(_run_one, "pre_tool", burst_raw) for _ in range(16)]
+                    outs = [f.result() for f in futs]
+                burst_errs = sum(1 for rc, _ in outs if rc != 0)
+                burst_ts = [ms for _, ms in outs]
+                b_res["burst_16way"] = {"p50": _percentile(burst_ts, 50), "p95": _percentile(burst_ts, 95), "errors": burst_errs}
+                st_14 = "FAIL" if burst_errs > 0 else ("WARN" if (b_res["pre_tool_edit"]["p50"] > 30.0 or b_res["burst_16way"]["p95"] > 150.0) else "PASS")
+                add_check(
+                    14,
+                    "hook_latency_deep_bench",
+                    st_14,
+                    f"pre_edit={b_res['pre_tool_edit']['p50']}ms steady={b_res['pre_inv_steady']['p50']}ms delta={b_res['pre_inv_delta']['p50']}ms "
+                    f"tier0(j/t/x/y)={b_res['post_tool_json']['p50']}/{b_res['post_tool_toml']['p50']}/{b_res['post_tool_xml']['p50']}/{b_res['post_tool_yaml']['p50']}ms "
+                    f"16way={b_res['burst_16way']['p50']}/{b_res['burst_16way']['p95']}ms(err={burst_errs})",
+                    b_res,
+                )
+        except Exception as exc:
+            add_check(14, "hook_latency_deep_bench", "WARN", f"deep bench error: {exc}")
+
+    # (15) vendor_py312/MANIFEST.sha256 Independent Verification
+    vdir = _find_vendor_dir(scripts_dir)
+    if vdir is None:
+        add_check(15, "vendor_manifest_sha256", "WARN", "vendor_py312 absent (stdlib fallback active)", {"present": False})
+    else:
+        manifest = vdir / "MANIFEST.sha256"
+        if not manifest.is_file():
+            add_check(
+                15,
+                "vendor_manifest_sha256",
+                "WARN",
+                f"vendor dir={vdir.name} present, MANIFEST.sha256 absent",
+                {"present": True, "manifest": False, "dir": str(vdir)},
+            )
+        else:
+            checked = 0
+            missing: list[str] = []
+            mismatched: list[str] = []
+            try:
+                for raw_ln in manifest.read_text(encoding="utf-8", errors="replace").splitlines():
+                    ln = raw_ln.strip()
+                    if not ln or ln.startswith("#"):
+                        continue
+                    m = re.match(r"^([0-9a-fA-F]{64})\s+\*?(.+)$", ln)
+                    if not m:
+                        continue
+                    exp_hex = m.group(1).lower()
+                    rel = m.group(2).strip().replace("\\", "/")
+                    fp = vdir / rel
+                    checked += 1
+                    if not fp.is_file():
+                        missing.append(rel)
+                        continue
+                    h = hashlib.sha256()
+                    with open(fp, "rb") as fh:
+                        while True:
+                            chunk = fh.read(65536)
+                            if not chunk:
+                                break
+                            h.update(chunk)
+                    if h.hexdigest().lower() != exp_hex:
+                        mismatched.append(rel)
+                ok_v = (checked > 0 and not missing and not mismatched)
+                add_check(
+                    15,
+                    "vendor_manifest_sha256",
+                    "PASS" if ok_v else ("FAIL" if mismatched or missing else "WARN"),
+                    f"verified={checked} missing={len(missing)} mismatched={len(mismatched)} ({vdir.name})",
+                    {"checked": checked, "missing": missing[:10], "mismatched": mismatched[:10]},
+                )
+            except Exception as exc:
+                add_check(15, "vendor_manifest_sha256", "FAIL", f"manifest error: {exc}")
+
+
+def run_doctor(fix: bool = False, as_json: bool = False, deep: bool = False) -> int:
+    """10-point (15-point with --deep) AntiLimity v0.1.2 self-diagnostics with optional --fix maintenance."""
     scripts_dir = Path(__file__).resolve().parent
     ace_cache_dir = _resolve_ace_cache_dir()
     exe_path = _find_native_exe()
@@ -481,12 +930,21 @@ def run_doctor(fix: bool = False, as_json: bool = False) -> int:
             item["data"] = extra
         checks.append(item)
 
-    # (1) Version parity across VERSION, quota_guard_config.json, quota_guard_fast.exe, ace_mcp.py
+    # (1) Version parity across VERSION, ace_common.py, quota_guard_config.json, quota_guard_fast.exe, ace_mcp.py
     vers: dict[str, str] = {}
     repo_root_cand = scripts_dir.parent.parent
     ver_file = repo_root_cand / "VERSION"
     if ver_file.is_file():
         vers["VERSION"] = ver_file.read_text(encoding="utf-8", errors="replace").strip()
+    ace_common_py = scripts_dir / "ace_common.py"
+    if ace_common_py.is_file():
+        try:
+            c_txt = ace_common_py.read_text(encoding="utf-8", errors="replace")[:4000]
+            mc = re.search(r'ACE_VERSION(?:\s*:\s*str)?\s*=\s*"([^"]+)"', c_txt)
+            if mc:
+                vers["ace_common.py"] = mc.group(1)
+        except Exception:
+            vers["ace_common.py"] = "unreadable"
     if CONFIG_PATH.is_file():
         try:
             cfg_d = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
@@ -495,7 +953,7 @@ def run_doctor(fix: bool = False, as_json: bool = False) -> int:
             vers["quota_guard_config"] = f"ERR:{exc}"
     if exe_path is not None:
         try:
-            cp = subprocess.run([str(exe_path), "self_check"], capture_output=True, text=True, timeout=3.0, creationflags=cflags)
+            cp = subprocess.run([str(exe_path), "self_check", "--fast"], capture_output=True, text=True, timeout=3.0, creationflags=cflags)
             if cp.returncode == 0:
                 sc = json.loads(cp.stdout)
                 vers["quota_guard_fast.exe"] = str(sc.get("version") or "?")
@@ -507,8 +965,7 @@ def run_doctor(fix: bool = False, as_json: bool = False) -> int:
     if ace_mcp_py.is_file():
         try:
             m_txt = ace_mcp_py.read_text(encoding="utf-8", errors="replace")[:8000]
-            import re as _re
-            m = _re.search(r'ACE_VERSION\s*=\s*"([^"]+)"|"version"\s*:\s*"(\d+\.\d+\.\d+)"', m_txt)
+            m = re.search(r'ACE_VERSION\s*=\s*"([^"]+)"|"version"\s*:\s*"(\d+\.\d+\.\d+)"', m_txt)
             vers["ace_mcp.py"] = (m.group(1) or m.group(2)) if m else "dynamic"
         except Exception:
             vers["ace_mcp.py"] = "unreadable"
@@ -563,7 +1020,7 @@ def run_doctor(fix: bool = False, as_json: bool = False) -> int:
                 from quota_guard import SCHEMA_SQL
                 c.executescript(SCHEMA_SQL)
                 c.execute("PRAGMA journal_mode=WAL")
-                c.execute("PRAGMA user_version=9")
+                c.execute("PRAGMA user_version=10")
                 c.execute(
                     "INSERT INTO conv_state(cid, is_workflow_child, caller_is_ro, last_pr_step, last_pt, jail_line0_checked, updated_at) "
                     "VALUES('doc-cid', 0, 0, 1, 25000, 1, ?)",
@@ -719,10 +1176,12 @@ def run_doctor(fix: bool = False, as_json: bool = False) -> int:
 
     # (8) Async edit-diagnostic toolchains matrix
     tc_matrix = {
+        "cpp20_tier0_inline": exe_path is not None,
         "cpp20_json_inline": exe_path is not None,
         "python_compile": True,
         "toml_stdlib": sys.version_info >= (3, 11),
-        "xml_stdlib": True,
+        "xml_svg_stdlib": True,
+        "yaml_structural": True,
         "treesitter_14": len(loaded_langs) > 0,
         "powershell": bool(shutil.which("pwsh") or shutil.which("powershell.exe") or shutil.which("powershell")),
         "node": bool(shutil.which("node")),
@@ -776,12 +1235,17 @@ def run_doctor(fix: bool = False, as_json: bool = False) -> int:
         {"recent_24h_errors": recent_errs},
     )
 
+    if deep:
+        _run_doctor_deep_checks(checks, add_check, scripts_dir, ace_cache_dir, exe_path, live_pids, cflags)
+
     fail_cnt = sum(1 for c in checks if c["status"] == "FAIL")
     warn_cnt = sum(1 for c in checks if c["status"] == "WARN")
     pass_cnt = sum(1 for c in checks if c["status"] == "PASS")
     summary = {
         "product": "AntiLimity",
         "version": TARGET_VERSION,
+        "deep": deep,
+        "total_checks": len(checks),
         "pass": pass_cnt,
         "warn": warn_cnt,
         "fail": fail_cnt,
@@ -791,14 +1255,485 @@ def run_doctor(fix: bool = False, as_json: bool = False) -> int:
     if as_json:
         print(json.dumps(summary, indent=2, ensure_ascii=False))
     else:
-        print(f"=== AntiLimity v{TARGET_VERSION} Doctor ({pass_cnt}/10 PASS, {warn_cnt} WARN, {fail_cnt} FAIL) ===")
+        mode_tag = " Deep Doctor" if deep else " Doctor"
+        print(f"=== AntiLimity v{TARGET_VERSION}{mode_tag} ({pass_cnt}/{len(checks)} PASS, {warn_cnt} WARN, {fail_cnt} FAIL) ===")
         for c in checks:
-            print(f"  [{c['status']:4s}] ({c['id']:2d}) {c['name']:22s} {c['detail']}")
+            print(f"  [{c['status']:4s}] ({c['id']:2d}) {c['name']:26s} {c['detail']}")
         if fixes_applied:
             print("Fixes applied:")
             for fx in fixes_applied:
                 print(f"  - {fx}")
     return 1 if fail_cnt > 0 else 0
+
+
+def run_gc_cache(
+    dry_run: bool = False,
+    max_age_days: int = 30,
+    vacuum: bool = False,
+    purge_reverts: bool = False,
+    as_json: bool = False,
+) -> int:
+    """Lock-safe cache & branch lifecycle garbage collector (never crashes on live ace_mcp locks)."""
+    now = time.time()
+    max_age_sec = max(1, int(max_age_days)) * 86400
+    cutoff_ts = now - max_age_sec
+    ace_cache_dir = _resolve_ace_cache_dir()
+    cflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+    report: dict[str, Any] = {
+        "product": "AntiLimity",
+        "version": TARGET_VERSION,
+        "dry_run": dry_run,
+        "max_age_days": max_age_days,
+        "vacuum": vacuum,
+        "purge_reverts": purge_reverts,
+        "reclaimable_bytes": 0,
+        "reclaimed_bytes": 0,
+        "locked_skipped": 0,
+        "stale_cache_dbs": 0,
+        "wal_vacuumed_dbs": 0,
+        "orphan_branches": 0,
+        "pruned_sheets": 0,
+        "pruned_corrupt_files": 0,
+        "pruned_dead_pids": 0,
+        "state_db_rows_deleted": 0,
+        "events_log_truncated": False,
+        "details": [],
+    }
+
+    def _account(sz: int, removed: bool) -> None:
+        report["reclaimable_bytes"] += max(0, sz)
+        if not dry_run and removed:
+            report["reclaimed_bytes"] += max(0, sz)
+
+    def _probe_db_repo_root(dbp: Path) -> str:
+        try:
+            con = sqlite3.connect(dbp.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.5)
+            try:
+                tbls = {str(r[0]).lower() for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+                for cand in ("meta", "kv", "repo_meta", "graph_meta"):
+                    if cand in tbls:
+                        cols = [str(c[1]).lower() for c in con.execute(f"PRAGMA table_info({cand})").fetchall()]
+                        if "key" in cols and "value" in cols:
+                            row = con.execute(f"SELECT value FROM {cand} WHERE key IN ('repo_root','root') LIMIT 1").fetchone()
+                            if row and row[0]:
+                                return str(row[0])
+                        elif "k" in cols and "v" in cols:
+                            row = con.execute(f"SELECT v FROM {cand} WHERE k IN ('repo_root','root') LIMIT 1").fetchone()
+                            if row and row[0]:
+                                return str(row[0])
+                        elif "repo_root" in cols:
+                            row = con.execute(f"SELECT repo_root FROM {cand} LIMIT 1").fetchone()
+                            if row and row[0]:
+                                return str(row[0])
+            finally:
+                con.close()
+        except Exception:
+            pass
+        return ""
+
+    # 1. Stale ACE cache DB triplets (graph_*, fts_*, contracts_*, ext_oracle_*)
+    stale_prefixes = ("graph_", "fts_", "contracts_", "ext_oracle_")
+    live_dbs_for_wal: list[Path] = []
+    if STATE_DB.is_file():
+        live_dbs_for_wal.append(STATE_DB)
+    if ace_cache_dir.is_dir():
+        for dbp in sorted(ace_cache_dir.glob("*.db")):
+            nm = dbp.name.lower()
+            if not nm.startswith(stale_prefixes):
+                live_dbs_for_wal.append(dbp)
+                continue
+            try:
+                mt = dbp.stat().st_mtime
+            except OSError:
+                continue
+            repo_r = _probe_db_repo_root(dbp)
+            repo_gone = bool(repo_r and not os.path.exists(repo_r))
+            is_stale = repo_gone or (mt < cutoff_ts)
+            if not is_stale:
+                live_dbs_for_wal.append(dbp)
+                continue
+            triplet = [dbp, Path(str(dbp) + "-wal"), Path(str(dbp) + "-shm")]
+            trip_b = sum(p.stat().st_size for p in triplet if p.is_file())
+            if dry_run:
+                report["stale_cache_dbs"] += 1
+                _account(trip_b, False)
+                report["details"].append(f"stale_db:{dbp.name} ({trip_b // 1024} KB, repo_gone={repo_gone})")
+            else:
+                removed_any = False
+                locked = False
+                for tp in triplet:
+                    if not tp.is_file():
+                        continue
+                    try:
+                        tp.unlink()
+                        removed_any = True
+                    except (PermissionError, OSError):
+                        locked = True
+                if locked and not removed_any:
+                    report["locked_skipped"] += 1
+                elif removed_any:
+                    report["stale_cache_dbs"] += 1
+                    _account(trip_b, True)
+                    report["details"].append(f"removed_stale_db:{dbp.name} ({trip_b // 1024} KB)")
+
+    # 2. WAL checkpoint + incremental_vacuum / optional full VACUUM on live DBs
+    for dbp in live_dbs_for_wal:
+        if not dbp.is_file():
+            continue
+        try:
+            wal_p = Path(str(dbp) + "-wal")
+            wal_b = wal_p.stat().st_size if wal_p.is_file() else 0
+            con_ro = sqlite3.connect(dbp.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.5)
+            try:
+                pc = int(con_ro.execute("PRAGMA page_count").fetchone()[0])
+                fc = int(con_ro.execute("PRAGMA freelist_count").fetchone()[0])
+                ps = int(con_ro.execute("PRAGMA page_size").fetchone()[0])
+            finally:
+                con_ro.close()
+            fl_pct = (100.0 * fc / max(1, pc))
+            est_free = wal_b + (fc * ps if (vacuum or fc > 0) else 0)
+            if dry_run:
+                if est_free > 0:
+                    report["wal_vacuumed_dbs"] += 1
+                    _account(est_free, False)
+                continue
+            before_b = dbp.stat().st_size + (wal_p.stat().st_size if wal_p.is_file() else 0)
+            con = sqlite3.connect(str(dbp), timeout=1.5, isolation_level=None)
+            try:
+                con.execute("PRAGMA busy_timeout=1500")
+                con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                con.execute("PRAGMA incremental_vacuum(500)")
+                if vacuum and fl_pct > 15.0:
+                    con.execute("VACUUM")
+            finally:
+                con.close()
+            after_b = dbp.stat().st_size + (wal_p.stat().st_size if wal_p.is_file() else 0)
+            saved = max(0, before_b - after_b)
+            report["wal_vacuumed_dbs"] += 1
+            _account(saved, True)
+        except (sqlite3.OperationalError, PermissionError, OSError):
+            report["locked_skipped"] += 1
+        except Exception:
+            report["locked_skipped"] += 1
+
+    # 3. Orphaned %TEMP%/ace_branches/* cross-checked against ace_state.db:ace_branches
+    branches_root = Path(tempfile.gettempdir()) / "ace_branches"
+    active_bmap, known_repos = _load_active_branches_map(ace_cache_dir)
+    active_ids = {k for k, v in active_bmap.items() if v.get("status") in ("active", "open", "running", "staged", "")}
+    pruned_any_branch = False
+    if branches_root.is_dir():
+        for entry in list(branches_root.iterdir()):
+            try:
+                mt = entry.stat().st_mtime
+            except OSError:
+                continue
+            enm_low = entry.name.lower()
+            is_revert = (enm_low in ("revert", "reverts") or enm_low.startswith("revert"))
+            if is_revert:
+                if not purge_reverts and (now - mt) < 7 * 86400:
+                    continue
+            else:
+                if entry.name in active_ids or (now - mt) < 3600:
+                    continue
+            eb, _ = _dir_size_and_count(entry)
+            if dry_run:
+                report["orphan_branches"] += 1
+                _account(eb, False)
+                report["details"].append(f"orphan_branch:{entry.name} ({eb // 1024} KB)")
+            else:
+                try:
+                    if entry.is_dir():
+                        shutil.rmtree(entry)
+                    else:
+                        entry.unlink(missing_ok=True)
+                    report["orphan_branches"] += 1
+                    pruned_any_branch = True
+                    _account(eb, True)
+                except (PermissionError, OSError):
+                    report["locked_skipped"] += 1
+        if pruned_any_branch and not dry_run and shutil.which("git"):
+            for rr in known_repos[:12]:
+                if os.path.isdir(os.path.join(rr, ".git")):
+                    try:
+                        subprocess.run(
+                            ["git", "-C", rr, "worktree", "prune"],
+                            capture_output=True, timeout=3.0, creationflags=cflags,
+                        )
+                    except Exception:
+                        pass
+
+    # 4. Media sheets (*.tmp.* > 10min + enforce 80-sheet cap on *.jpg)
+    sheets_dir = STATE_DIR / "sheets"
+    if sheets_dir.is_dir():
+        for tmpf in sheets_dir.glob("*.tmp.*"):
+            try:
+                st_f = tmpf.stat()
+                if (now - st_f.st_mtime) > 600:
+                    if dry_run:
+                        report["pruned_sheets"] += 1
+                        _account(st_f.st_size, False)
+                    else:
+                        tmpf.unlink(missing_ok=True)
+                        report["pruned_sheets"] += 1
+                        _account(st_f.st_size, True)
+            except OSError:
+                pass
+        jpgs: list[tuple[float, int, Path]] = []
+        for jp in sheets_dir.glob("*.jpg"):
+            if ".tmp." in jp.name:
+                continue
+            try:
+                st_j = jp.stat()
+                jpgs.append((st_j.st_mtime, st_j.st_size, jp))
+            except OSError:
+                pass
+        jpgs.sort(key=lambda x: x[0], reverse=True)
+        for _mt, sz, jp in jpgs[80:]:
+            if dry_run:
+                report["pruned_sheets"] += 1
+                _account(sz, False)
+            else:
+                try:
+                    jp.unlink(missing_ok=True)
+                    report["pruned_sheets"] += 1
+                    _account(sz, True)
+                except OSError:
+                    report["locked_skipped"] += 1
+
+    # 5. Corrupt quarantine files (cap to newest 3)
+    if STATE_DIR.is_dir():
+        cfiles: list[tuple[float, int, Path]] = []
+        for cf in STATE_DIR.glob("*.corrupt.*"):
+            try:
+                st_c = cf.stat()
+                cfiles.append((st_c.st_mtime, st_c.st_size, cf))
+            except OSError:
+                pass
+        cfiles.sort(key=lambda x: x[0], reverse=True)
+        for _mt, sz, cf in cfiles[3:]:
+            if dry_run:
+                report["pruned_corrupt_files"] += 1
+                _account(sz, False)
+            else:
+                try:
+                    cf.unlink(missing_ok=True)
+                    report["pruned_corrupt_files"] += 1
+                    _account(sz, True)
+                except OSError:
+                    report["locked_skipped"] += 1
+
+    # 6. Dead PID files in ace_cache/pids
+    pids_dir = ace_cache_dir / "pids"
+    if pids_dir.is_dir():
+        live_set = {int(x["pid"]) for x in list_live_ace_mcp_pids()}
+        for pf in pids_dir.glob("ace_mcp.*.pid"):
+            is_dead = False
+            try:
+                pdata = json.loads(pf.read_text(encoding="utf-8", errors="replace"))
+                if int(pdata.get("pid", -1)) not in live_set:
+                    is_dead = True
+            except Exception:
+                is_dead = True
+            if is_dead:
+                sz = pf.stat().st_size if pf.is_file() else 0
+                if dry_run:
+                    report["pruned_dead_pids"] += 1
+                    _account(sz, False)
+                else:
+                    try:
+                        pf.unlink(missing_ok=True)
+                        report["pruned_dead_pids"] += 1
+                        _account(sz, True)
+                    except OSError:
+                        report["locked_skipped"] += 1
+
+    # 7. state.db row retention maintenance
+    if STATE_DB.is_file():
+        if dry_run:
+            try:
+                con_ro = sqlite3.connect(STATE_DB.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.5)
+                try:
+                    c_sec = int(cutoff_ts)
+                    est_rows = 0
+                    for q in (
+                        "SELECT COUNT(*) FROM conv_state WHERE updated_at < ?",
+                        "SELECT COUNT(*) FROM warned_events WHERE ts < ?",
+                        "SELECT COUNT(*) FROM tool_history WHERE ts < ?",
+                        "SELECT COUNT(*) FROM text_reads WHERE updated_at < ?",
+                    ):
+                        try:
+                            est_rows += int(con_ro.execute(q, (c_sec,)).fetchone()[0])
+                        except sqlite3.OperationalError:
+                            pass
+                    report["state_db_rows_deleted"] = est_rows
+                finally:
+                    con_ro.close()
+            except Exception:
+                pass
+        else:
+            try:
+                ms = run_state_db_maintenance(STATE_DB, retention_days=max_age_days)
+                report["state_db_rows_deleted"] = int(ms.get("deleted_rows", 0))
+            except Exception:
+                report["locked_skipped"] += 1
+
+    # 8. Ring-truncate quota_guard_events.jsonl if > 10 MiB (keep newest 20,000 lines)
+    if EVENTS_LOG.is_file():
+        try:
+            ev_sz = EVENTS_LOG.stat().st_size
+            if ev_sz > 10 * 1024 * 1024:
+                lines = EVENTS_LOG.read_bytes().splitlines(keepends=True)
+                keep = b"".join(lines[-20000:])
+                saved_ev = max(0, ev_sz - len(keep))
+                if dry_run:
+                    report["events_log_truncated"] = True
+                    _account(saved_ev, False)
+                else:
+                    tmp_ev = EVENTS_LOG.with_suffix(".jsonl.gc_tmp")
+                    tmp_ev.write_bytes(keep)
+                    os.replace(tmp_ev, EVENTS_LOG)
+                    report["events_log_truncated"] = True
+                    _account(saved_ev, True)
+        except OSError:
+            report["locked_skipped"] += 1
+
+    report["reclaimable_mb"] = round(report["reclaimable_bytes"] / (1024.0 * 1024.0), 2)
+    report["reclaimed_mb"] = round(report["reclaimed_bytes"] / (1024.0 * 1024.0), 2)
+    if as_json:
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+    else:
+        tag = "DRY-RUN" if dry_run else "EXECUTED"
+        print(f"=== AntiLimity v{TARGET_VERSION} Cache GC ({tag}, max_age={max_age_days}d) ===")
+        print(
+            f"  Reclaimable: {report['reclaimable_mb']:.2f} MB | Reclaimed: {report['reclaimed_mb']:.2f} MB | "
+            f"Locked skipped: {report['locked_skipped']}"
+        )
+        print(
+            f"  Stale DBs={report['stale_cache_dbs']} WAL/Vac DBs={report['wal_vacuumed_dbs']} "
+            f"Orphan branches={report['orphan_branches']} Sheets={report['pruned_sheets']} "
+            f"Corrupt={report['pruned_corrupt_files']} Dead PIDs={report['pruned_dead_pids']} "
+            f"State rows={report['state_db_rows_deleted']} Events truncated={report['events_log_truncated']}"
+        )
+    return 0
+
+
+def _load_state_db_session_telemetry(cid: str) -> tuple[dict[str, Any], dict[str, dict[str, int]]]:
+    """Read WAL v10 conv_state + tool_waste_stats for `cid` (or all if cid=='') from STATE_DB (RO)."""
+    conv_meta: dict[str, Any] = {"bpt_ema": 3.1, "est_turns_to_200k": -1, "last_velocity": 0}
+    waste_map: dict[str, dict[str, int]] = {}
+    if not STATE_DB.is_file():
+        return conv_meta, waste_map
+    try:
+        con = sqlite3.connect(STATE_DB.resolve().as_uri() + "?mode=ro", uri=True, timeout=1.0)
+        try:
+            if cid:
+                try:
+                    row = con.execute(
+                        "SELECT bpt_ema, est_turns_to_200k, last_velocity FROM conv_state WHERE cid = ? OR cid LIKE ? LIMIT 1",
+                        (cid, f"{cid}%"),
+                    ).fetchone()
+                    if row is not None:
+                        bpt = float(row[0]) if row[0] is not None else 3.1
+                        conv_meta["bpt_ema"] = max(2.4, min(4.2, bpt if bpt > 0.1 else 3.1))
+                        conv_meta["est_turns_to_200k"] = int(row[1]) if row[1] is not None else -1
+                        conv_meta["last_velocity"] = int(row[2]) if row[2] is not None else 0
+                except sqlite3.OperationalError:
+                    pass
+                try:
+                    rows = con.execute(
+                        "SELECT tool_name, SUM(calls), SUM(total_bytes), SUM(bloat_events), "
+                        "SUM(reread_blocks), SUM(loop_blocks), SUM(thrash_warnings) "
+                        "FROM tool_waste_stats WHERE cid = ? OR cid LIKE ? GROUP BY tool_name",
+                        (cid, f"{cid}%"),
+                    ).fetchall()
+                    for r in rows:
+                        waste_map[str(r[0])] = {
+                            "calls": int(r[1] or 0),
+                            "total_bytes": int(r[2] or 0),
+                            "bloat_events": int(r[3] or 0),
+                            "reread_blocks": int(r[4] or 0),
+                            "loop_blocks": int(r[5] or 0),
+                            "thrash_warnings": int(r[6] or 0),
+                        }
+                except sqlite3.OperationalError:
+                    pass
+            else:
+                try:
+                    row = con.execute("SELECT AVG(bpt_ema) FROM conv_state WHERE bpt_ema BETWEEN 2.4 AND 4.2").fetchone()
+                    if row and row[0]:
+                        conv_meta["bpt_ema"] = max(2.4, min(4.2, float(row[0])))
+                except sqlite3.OperationalError:
+                    pass
+                try:
+                    rows = con.execute(
+                        "SELECT tool_name, SUM(calls), SUM(total_bytes), SUM(bloat_events), "
+                        "SUM(reread_blocks), SUM(loop_blocks), SUM(thrash_warnings) "
+                        "FROM tool_waste_stats GROUP BY tool_name"
+                    ).fetchall()
+                    for r in rows:
+                        waste_map[str(r[0])] = {
+                            "calls": int(r[1] or 0),
+                            "total_bytes": int(r[2] or 0),
+                            "bloat_events": int(r[3] or 0),
+                            "reread_blocks": int(r[4] or 0),
+                            "loop_blocks": int(r[5] or 0),
+                            "thrash_warnings": int(r[6] or 0),
+                        }
+                except sqlite3.OperationalError:
+                    pass
+        finally:
+            con.close()
+    except Exception:
+        pass
+    return conv_meta, waste_map
+
+
+def _stream_transcript_tool_inflow(tp: Path) -> tuple[Counter[str], Counter[str], int]:
+    """Stream one transcript JSONL -> (calls_cnt, bytes_cnt, user_msg_cnt)."""
+    calls_cnt: Counter[str] = Counter()
+    bytes_cnt: Counter[str] = Counter()
+    user_msgs = 0
+    pending_tcs: list[str] = []
+    post_idx = 0
+    with open(tp, "r", encoding="utf-8", errors="replace") as fh:
+        for ln in fh:
+            if not ln.startswith("{"):
+                continue
+            try:
+                obj = json.loads(ln)
+            except Exception:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            stype = str(obj.get("type") or "")
+            if stype == "USER_INPUT":
+                user_msgs += 1
+            elif stype == "PLANNER_RESPONSE":
+                tcs = obj.get("tool_calls") or []
+                pending_tcs = [str(tc.get("name") or "unknown") for tc in tcs if isinstance(tc, dict)]
+                for nm in pending_tcs:
+                    calls_cnt[nm] += 1
+                post_idx = 0
+            elif stype not in ("CHECKPOINT", "EPHEMERAL_MESSAGE", "SYSTEM_MESSAGE"):
+                content = obj.get("content")
+                if isinstance(content, str):
+                    b = len(content.encode("utf-8", errors="replace"))
+                else:
+                    b = len(ln.encode("utf-8", errors="replace"))
+                tnm = str(obj.get("tool_name") or obj.get("name") or "").strip()
+                if not tnm:
+                    tnm = pending_tcs[post_idx] if post_idx < len(pending_tcs) else stype
+                post_idx += 1
+                bytes_cnt[tnm] += b
+                if calls_cnt[tnm] == 0:
+                    calls_cnt[tnm] += 1
+    return calls_cnt, bytes_cnt, user_msgs
+
+
+def _ascii_bar(pct: float, width: int = 10) -> str:
+    filled = max(0, min(width, int(round((pct / 100.0) * width))))
+    return "[" + ("#" * filled) + ("." * (width - filled)) + "]"
 
 
 def run_compare(cid_a: str, cid_b: str, as_json: bool = False) -> int:
@@ -816,10 +1751,37 @@ def run_compare(cid_a: str, cid_b: str, as_json: bool = False) -> int:
             return "n/a" if b == 0 else "+inf"
         return f"{((b - a) / a) * 100.0:+.1f}%"
 
+    tpa = _find_transcript_by_prefix(ra["cid"]) or _find_transcript_by_prefix(cid_a)
+    tpb = _find_transcript_by_prefix(rb["cid"]) or _find_transcript_by_prefix(cid_b)
+    ca_calls, ca_bytes, ua_msgs = _stream_transcript_tool_inflow(tpa) if tpa else (Counter(), Counter(), 0)
+    cb_calls, cb_bytes, ub_msgs = _stream_transcript_tool_inflow(tpb) if tpb else (Counter(), Counter(), 0)
+    _, waste_a = _load_state_db_session_telemetry(ra["cid"])
+    _, waste_b = _load_state_db_session_telemetry(rb["cid"])
+
+    def _sum_waste(wm: dict[str, dict[str, int]]) -> dict[str, int]:
+        out = {"bloat_events": 0, "reread_blocks": 0, "loop_blocks": 0, "thrash_warnings": 0}
+        for v in wm.values():
+            for k in out:
+                out[k] += int(v.get(k, 0))
+        return out
+
+    wa_tot = _sum_waste(waste_a)
+    wb_tot = _sum_waste(waste_b)
+    wa_sum = sum(wa_tot.values())
+    wb_sum = sum(wb_tot.values())
+
+    tier1x_a = round(100.0 * max(0, ra["calls"] - ra["over200k_calls"]) / max(1, ra["calls"]), 1)
+    tier1x_b = round(100.0 * max(0, rb["calls"] - rb["over200k_calls"]) / max(1, rb["calls"]), 1)
+    w1_per_msg_a = round(ra["w1"] / max(1, ua_msgs or ra["calls"]), 1)
+    w1_per_msg_b = round(rb["w1"] / max(1, ub_msgs or rb["calls"]), 1)
+    tok_per_turn_a = round((ra["in"] + ra["out"]) / max(1, ra["calls"]), 1)
+    tok_per_turn_b = round((rb["in"] + rb["out"]) / max(1, rb["calls"]), 1)
+
     metrics = [
         ("Calls", ra["calls"], rb["calls"]),
         ("Checkpoints", ra["checkpoints"], rb["checkpoints"]),
         (">200k Calls", ra["over200k_calls"], rb["over200k_calls"]),
+        ("1x Tier %", tier1x_a, tier1x_b),
         ("Peak Prompt Tok", ra["max_prompt"], rb["max_prompt"]),
         ("Input Tokens", ra["in"], rb["in"]),
         ("Cache-Read Tok", ra["cr"], rb["cr"]),
@@ -829,10 +1791,46 @@ def run_compare(cid_a: str, cid_b: str, as_json: bool = False) -> int:
         ("Visible Out Tok", ra["vis_out"], rb["vis_out"]),
         ("W1 Weighted", round(ra["w1"]), round(rb["w1"])),
         ("W2 Weighted", round(ra["w2"]), round(rb["w2"])),
+        ("W1 / Msg", w1_per_msg_a, w1_per_msg_b),
+        ("In+Out / Turn", tok_per_turn_a, tok_per_turn_b),
+        ("Waste Events", wa_sum, wb_sum),
         ("Wall-Clock (s)", ra["wall_sec"], rb["wall_sec"]),
     ]
+
+    all_tools = sorted(
+        set(ca_bytes.keys()) | set(cb_bytes.keys()),
+        key=lambda t: -(ca_bytes[t] + cb_bytes[t]),
+    )[:12]
+    tool_deltas = [
+        {
+            "tool": t,
+            "a_calls": ca_calls[t],
+            "b_calls": cb_calls[t],
+            "a_kb": round(ca_bytes[t] / 1024.0, 1),
+            "b_kb": round(cb_bytes[t] / 1024.0, 1),
+            "delta_kb_pct": _pct_delta(ca_bytes[t] / 1024.0, cb_bytes[t] / 1024.0),
+        }
+        for t in all_tools
+    ]
+
     if as_json:
-        print(json.dumps({"a": ra, "b": rb, "deltas": {k: _pct_delta(float(va), float(vb)) for k, va, vb in metrics}}, indent=2))
+        print(
+            json.dumps(
+                {
+                    "a": ra,
+                    "b": rb,
+                    "deltas": {k: _pct_delta(float(va), float(vb)) for k, va, vb in metrics},
+                    "efficiency": {
+                        "tier_1x_pct": [tier1x_a, tier1x_b],
+                        "w1_per_user_msg": [w1_per_msg_a, w1_per_msg_b],
+                        "tok_per_turn": [tok_per_turn_a, tok_per_turn_b],
+                    },
+                    "waste_delta": {"a": wa_tot, "b": wb_tot},
+                    "tool_inflow_delta": tool_deltas,
+                },
+                indent=2,
+            )
+        )
         return 0
     print(f"=== AntiLimity v{TARGET_VERSION} Session A/B Compare ===")
     print(f"  A: {ra['cid']}   vs   B: {rb['cid']}")
@@ -841,62 +1839,92 @@ def run_compare(cid_a: str, cid_b: str, as_json: bool = False) -> int:
         sa = f"{va:,.1f}" if isinstance(va, float) else f"{va:,d}"
         sb = f"{vb:,.1f}" if isinstance(vb, float) else f"{vb:,d}"
         print(f"{lbl:18s} {sa:>14s} {sb:>14s} {_pct_delta(float(va), float(vb)):>10s}")
+    if tool_deltas:
+        print("\nPer-Tool Inflow Delta Matrix:")
+        print(f"{'Tool':24s} {'A KB':>10s} {'B KB':>10s} {'Delta':>10s} {'Calls A->B':>12s}")
+        for td in tool_deltas:
+            print(
+                f"{td['tool']:24s} {td['a_kb']:10.1f} {td['b_kb']:10.1f} "
+                f"{td['delta_kb_pct']:>10s} {td['a_calls']:>5d}->{td['b_calls']:<5d}"
+            )
+    if wa_sum or wb_sum:
+        print("\nWaste Events Delta (WAL v10):")
+        for wk in ("bloat_events", "reread_blocks", "loop_blocks", "thrash_warnings"):
+            print(f"  {wk:18s} A={wa_tot[wk]:4d}  B={wb_tot[wk]:4d}  ({_pct_delta(wa_tot[wk], wb_tot[wk])})")
     return 0
 
 
-def run_tools_roi(cid_prefix: str, as_json: bool = False) -> int:
-    tp = _find_transcript_by_prefix(cid_prefix)
-    if tp is None:
-        print(f"Transcript not found for prefix: {cid_prefix}")
-        return 1
+def run_tools_roi(cid_prefix: str, as_json: bool = False, days: float = 7.0) -> int:
+    is_all = cid_prefix.strip().lower() == "all"
     calls_cnt: Counter[str] = Counter()
     bytes_cnt: Counter[str] = Counter()
-    pending_tcs: list[str] = []
-    post_idx = 0
-    try:
-        with open(tp, "r", encoding="utf-8", errors="replace") as fh:
-            for ln in fh:
-                if not ln.startswith("{"):
-                    continue
-                try:
-                    obj = json.loads(ln)
-                except Exception:
-                    continue
-                if not isinstance(obj, dict):
-                    continue
-                stype = str(obj.get("type") or "")
-                if stype == "PLANNER_RESPONSE":
-                    tcs = obj.get("tool_calls") or []
-                    pending_tcs = [str(tc.get("name") or "unknown") for tc in tcs if isinstance(tc, dict)]
-                    for nm in pending_tcs:
-                        calls_cnt[nm] += 1
-                    post_idx = 0
-                elif stype not in ("CHECKPOINT", "EPHEMERAL_MESSAGE", "SYSTEM_MESSAGE", "USER_INPUT"):
-                    content = obj.get("content")
-                    if isinstance(content, str):
-                        b = len(content.encode("utf-8", errors="replace"))
-                    else:
-                        b = len(ln.encode("utf-8", errors="replace"))
-                    tnm = str(obj.get("tool_name") or obj.get("name") or "").strip()
-                    if not tnm:
-                        tnm = pending_tcs[post_idx] if post_idx < len(pending_tcs) else stype
-                    post_idx += 1
-                    bytes_cnt[tnm] += b
-                    if calls_cnt[tnm] == 0:
-                        calls_cnt[tnm] += 1
-    except Exception as exc:
-        print(f"Failed to stream transcript {tp}: {exc}")
-        return 1
+    tps_used: list[Path] = []
 
+    if is_all:
+        cutoff = time.time() - max(0.1, float(days)) * 86400
+        for base in BRAIN_DIRS:
+            if not base.is_dir():
+                continue
+            for d in base.iterdir():
+                if not d.is_dir():
+                    continue
+                for fname in ("transcript_full.jsonl", "transcript.jsonl"):
+                    tp_c = d / ".system_generated" / "logs" / fname
+                    if tp_c.is_file():
+                        try:
+                            if tp_c.stat().st_mtime >= cutoff:
+                                tps_used.append(tp_c)
+                        except OSError:
+                            pass
+                        break
+        if not tps_used:
+            print(f"No transcripts found in last {days:g} days")
+            return 1
+        for tp_c in tps_used:
+            try:
+                cc, bc, _ = _stream_transcript_tool_inflow(tp_c)
+                calls_cnt.update(cc)
+                bytes_cnt.update(bc)
+            except Exception:
+                continue
+        conv_meta, waste_map = _load_state_db_session_telemetry("")
+        label = f"ALL ({len(tps_used)} sessions, last {days:g}d)"
+    else:
+        tp = _find_transcript_by_prefix(cid_prefix)
+        if tp is None:
+            print(f"Transcript not found for prefix: {cid_prefix}")
+            return 1
+        tps_used.append(tp)
+        try:
+            calls_cnt, bytes_cnt, _ = _stream_transcript_tool_inflow(tp)
+        except Exception as exc:
+            print(f"Failed to stream transcript {tp}: {exc}")
+            return 1
+        cid_full = tp.parents[2].name
+        conv_meta, waste_map = _load_state_db_session_telemetry(cid_full)
+        label = f"{cid_full[:12]}, {tp.name}"
+
+    bpt_ema = float(conv_meta.get("bpt_ema", 3.1) or 3.1)
     tot_bytes = max(1, sum(bytes_cnt.values()))
-    rows = []
-    for tnm in sorted(set(calls_cnt.keys()) | set(bytes_cnt.keys()), key=lambda k: (-bytes_cnt[k], -calls_cnt[k])):
-        cnt = calls_cnt[tnm]
-        tb = bytes_cnt[tnm]
+    all_names = set(calls_cnt.keys()) | set(bytes_cnt.keys()) | set(waste_map.keys())
+    rows: list[dict[str, Any]] = []
+    ace_calls = raw_calls = ace_bytes = raw_bytes = 0
+    for tnm in sorted(all_names, key=lambda k: (-bytes_cnt[k], -calls_cnt[k])):
+        wm = waste_map.get(tnm, {})
+        cnt = max(calls_cnt[tnm], int(wm.get("calls", 0)))
+        tb = max(bytes_cnt[tnm], int(wm.get("total_bytes", 0)))
         kb = tb / 1024.0
-        est_tok = int(round(tb / 3.1))
+        est_tok = int(round(tb / bpt_ema))
         avg_kb = kb / max(1, cnt)
         pct = 100.0 * tb / tot_bytes
+        w_cnt = int(wm.get("bloat_events", 0)) + int(wm.get("reread_blocks", 0)) + int(wm.get("loop_blocks", 0)) + int(wm.get("thrash_warnings", 0))
+        w_pct = round(100.0 * w_cnt / max(1, cnt), 1)
+        if tnm.startswith("mcp_ace_"):
+            ace_calls += cnt
+            ace_bytes += tb
+        elif tnm in ("read_file", "grep_search", "find_by_name", "run_command", "list_dir"):
+            raw_calls += cnt
+            raw_bytes += tb
         rows.append({
             "tool": tnm,
             "calls": cnt,
@@ -904,19 +1932,73 @@ def run_tools_roi(cid_prefix: str, as_json: bool = False) -> int:
             "est_tokens": est_tok,
             "avg_kb": round(avg_kb, 2),
             "inflow_pct": round(pct, 1),
+            "heatmap": _ascii_bar(pct),
+            "waste_events": w_cnt,
+            "waste_pct": w_pct,
+            "waste_detail": wm,
         })
 
+    ace_raw_tot = max(1, ace_calls + raw_calls)
+    ace_share_pct = round(100.0 * ace_calls / ace_raw_tot, 1)
+    hints: list[str] = []
+    if bytes_cnt["read_file"] >= 100_000:
+        hints.append(
+            f"read_file loaded {bytes_cnt['read_file'] / 1024.0:.1f} KB — route code inspection through mcp_ace_read(mode='contract'|'symbol')."
+        )
+    if bytes_cnt["run_command"] >= 80_000:
+        hints.append(
+            f"run_command emitted {bytes_cnt['run_command'] / 1024.0:.1f} KB — bound stdout/stderr or use mcp_ace_exec(action='diagnose'|'patch_verify')."
+        )
+    top_waste = sorted((r for r in rows if r["waste_events"] > 0), key=lambda r: -r["waste_events"])
+    if top_waste:
+        tw = top_waste[0]
+        hints.append(
+            f"{tw['tool']} triggered {tw['waste_events']} waste events ({tw['waste_pct']}% of calls) — inspect reread/loop/thrash patterns."
+        )
+    if not hints:
+        hints.append("Inflow profile looks clean — ACE-first routing is preserving 1x KV runway.")
+    hints = hints[:3]
+
+    payload_out = {
+        "scope": "all" if is_all else str(tps_used[0]),
+        "sessions": len(tps_used),
+        "bpt_ema": round(bpt_ema, 2),
+        "est_turns_to_200k": int(conv_meta.get("est_turns_to_200k", -1)),
+        "last_velocity": int(conv_meta.get("last_velocity", 0)),
+        "total_kb": round(tot_bytes / 1024.0, 1),
+        "est_total_tokens": int(round(tot_bytes / bpt_ema)),
+        "ace_vs_raw": {
+            "ace_calls": ace_calls,
+            "raw_calls": raw_calls,
+            "ace_kb": round(ace_bytes / 1024.0, 1),
+            "raw_kb": round(raw_bytes / 1024.0, 1),
+            "ace_call_share_pct": ace_share_pct,
+        },
+        "hints": hints,
+        "tools": rows,
+    }
     if as_json:
-        print(json.dumps({"transcript": str(tp), "total_kb": round(tot_bytes / 1024.0, 1), "tools": rows}, indent=2))
+        print(json.dumps(payload_out, indent=2))
         return 0
-    print(f"=== AntiLimity v{TARGET_VERSION} Per-Tool Inflow ROI ({tp.parents[2].name[:12]}, {tp.name}) ===")
-    print(f"{'Tool':26s} {'Calls':>6s} {'Total KB':>10s} {'Est Tok':>10s} {'Avg KB':>8s} {'Inflow%':>8s}")
+    runway_s = (
+        f" | runway={conv_meta['est_turns_to_200k']} turns @ +{conv_meta['last_velocity']:,} tok/turn"
+        if conv_meta.get("est_turns_to_200k", -1) >= 0 and conv_meta.get("last_velocity", 0) > 0
+        else ""
+    )
+    print(f"=== AntiLimity v{TARGET_VERSION} Per-Tool Inflow ROI ({label}, bpt={bpt_ema:.2f}{runway_s}) ===")
+    print(f"{'Tool':24s} {'Calls':>5s} {'KB':>8s} {'EstTok':>9s} {'AvgKB':>6s} {'Inflow%':>7s} {'Heatmap':12s} {'Waste%':>7s}")
     for r in rows:
         print(
-            f"{r['tool']:26s} {r['calls']:6d} {r['total_kb']:10.1f} "
-            f"{r['est_tokens']:10,d} {r['avg_kb']:8.2f} {r['inflow_pct']:7.1f}%"
+            f"{r['tool']:24s} {r['calls']:5d} {r['total_kb']:8.1f} "
+            f"{r['est_tokens']:9,d} {r['avg_kb']:6.1f} {r['inflow_pct']:6.1f}% {r['heatmap']:12s} {r['waste_pct']:6.1f}%"
         )
-    print(f"TOTAL INFLOW: {tot_bytes / 1024.0:.1f} KB (~{int(round(tot_bytes / 3.1)):,} est. tokens)")
+    print(
+        f"TOTAL INFLOW: {tot_bytes / 1024.0:.1f} KB (~{int(round(tot_bytes / bpt_ema)):,} est. tokens) | "
+        f"ACE vs Raw calls: {ace_calls}/{raw_calls} ({ace_share_pct:.1f}% ACE)"
+    )
+    print("Actionable hints:")
+    for h in hints:
+        print(f"  - {h}")
     return 0
 
 
@@ -927,19 +2009,35 @@ def main() -> None:
     ap.add_argument("--events", action="store_true")
     ap.add_argument("--radar", action="store_true")
     ap.add_argument("--db-mtime", action="store_true", help="Legacy DB mtime filter instead of exact call_ts")
-    ap.add_argument("--doctor", action="store_true", help="Run 10-point AntiLimity self-diagnostics")
+    ap.add_argument("--doctor", action="store_true", help="Run 10-point (15-point with --deep) AntiLimity self-diagnostics")
+    ap.add_argument("--deep", action="store_true", help="Enable deep checks (11-15) with --doctor")
     ap.add_argument("--fix", action="store_true", help="Safe maintenance with --doctor (prune dead PIDs, GC state.db)")
+    ap.add_argument("--gc-cache", action="store_true", help="Lock-safe garbage collection across ACE cache, WAL, branches & sheets")
+    ap.add_argument("--dry-run", action="store_true", help="Report reclaimable bytes without mutating files (with --gc-cache)")
+    ap.add_argument("--max-age-days", type=int, default=30, help="Age cutoff in days for --gc-cache (default: 30)")
+    ap.add_argument("--vacuum", action="store_true", help="Run full SQLite VACUUM when freelist_pct > 15%% (with --gc-cache)")
+    ap.add_argument("--purge-reverts", action="store_true", help="Also purge <7d branch revert backups (with --gc-cache)")
     ap.add_argument("--compare", nargs=2, metavar=("CID_A", "CID_B"), help="Side-by-side A/B session comparison")
-    ap.add_argument("--tools", type=str, default="", help="Per-tool call & token inflow ROI breakdown for CID prefix")
-    ap.add_argument("--json", action="store_true", help="Machine-readable JSON output for --doctor/--compare/--tools")
+    ap.add_argument("--tools", type=str, default="", help="Per-tool inflow heatmap & waste ROI for CID prefix or 'all'")
+    ap.add_argument("--json", action="store_true", help="Machine-readable JSON output for --doctor/--gc-cache/--compare/--tools")
     args = ap.parse_args()
 
     if args.doctor:
-        raise SystemExit(run_doctor(fix=args.fix, as_json=args.json))
+        raise SystemExit(run_doctor(fix=args.fix, as_json=args.json, deep=args.deep))
+    if args.gc_cache:
+        raise SystemExit(
+            run_gc_cache(
+                dry_run=args.dry_run,
+                max_age_days=args.max_age_days,
+                vacuum=args.vacuum,
+                purge_reverts=args.purge_reverts,
+                as_json=args.json,
+            )
+        )
     if args.compare:
         raise SystemExit(run_compare(args.compare[0], args.compare[1], as_json=args.json))
     if args.tools:
-        raise SystemExit(run_tools_roi(args.tools, as_json=args.json))
+        raise SystemExit(run_tools_roi(args.tools, as_json=args.json, days=args.days))
 
     if args.cid:
         match = _find_conv_db_by_prefix(args.cid)

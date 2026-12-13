@@ -1,18 +1,19 @@
 #!/usr/bin/env python3
-"""AntiLimity v0.1.1 (ACE) Production Semantic Contracts 2.0, Breadcrumbs,
-Adaptive Batch Read/Grep, and Cross-Ecosystem Manifest + Transitive Shader DAG.
+"""AntiLimity v0.1.2 (ACE) Production Semantic Contracts 2.5, Breadcrumbs,
+AST-Boundary-Snapped Adaptive Batch Read/Grep, and Generic Manifest 2.5 + Shader DAG.
 
 Key invariants:
   - ZERO unguarded top-level `import tree_sitter*` (all grammars loaded lazily via
     `ace_common.load_portable_treesitter()` / `ace_common.get_ts_parser()`).
   - Full structural parity across 15 languages (Java, Python, C, C++, C#, JS, TS,
     TSX, Rust, Go, GLSL, Kotlin, Lua, JSON, WGSL) with first-class stdlib fallback.
-  - Guard-enriched contracts (`guards` <= 3/method, <= 180 B/file at level=0 only)
-    and literal / sysprop / env `const_val` extraction.
-  - Thread-safe TLS WAL `ContractCache` (`contract_cache_v2`, `0.1.1`) + bounded
-    2,048-card `os.stat`-verified LRU + file-level `compute_repo_fingerprint`.
-  - Adaptive-budget `batch_read` & unified FTS5 `batch_grep` strictly <= 9,200 B
-    inline (0 duplicate `batch_fts_*.db` storage, 0% @h:xx spill death spirals).
+  - Per-symbol normalized `body_sha256` alongside `body_sha1`, guard-enriched contracts
+    (`guards` <= 3/method, <= 180 B/file at level=0 only), and literal/sysprop/env `const_val`.
+  - Internally thread-safe per-conn RLock WAL `ContractCache` (`contract_cache_v2`, `0.1.2`)
+    with dead-thread pruning, `get_hot_contract_cache()`, bounded 2,048-card `os.stat`-verified
+    LRU, and watcher-backed `get_fast_repo_fingerprint`.
+  - AST-boundary-snapped `snap_lines_to_ast_boundary()` truncation + capped batch headers
+    (`<= 220 B`) strictly <= 9,200 B inline (0 duplicate `batch_fts_*.db`, 0% @h:xx spills).
   - Canonical `ace_common.should_skip_dir` (never skips `src/.../target/`).
 """
 
@@ -20,6 +21,7 @@ from __future__ import annotations
 
 import ast as _py_ast
 import collections
+import contextlib
 import fnmatch
 import hashlib
 import json
@@ -30,7 +32,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Iterator
 from urllib.parse import quote
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
@@ -40,8 +42,11 @@ if str(SCRIPTS_DIR) not in sys.path:
 import ace_common
 import ace_outliner
 
-ACE_CONTRACTS_VERSION = "0.1.1"
+ACE_CONTRACTS_VERSION = "0.1.2"
+CONTRACT_SCHEMA_VERSION = ACE_CONTRACTS_VERSION
+CONTRACT_CACHE_TAG = "contract_cache_v2"
 MAX_BATCH_BYTES = 9_200
+MAX_BATCH_HEADER_BYTES = 220
 DEFAULT_MANIFEST_MAX_BYTES = 4_500
 MAX_GUARDS_PER_METHOD = 3
 MAX_GUARD_COND_CHARS = 38
@@ -135,6 +140,14 @@ def _body_sha1_lines(lines: list[str], start_line: int, end_line: int) -> str:
     return ace_common.sha1_text_normalized("\n".join(lines[s_i:e_i]))
 
 
+def _body_sha256_lines(lines: list[str], s_ln: int, e_ln: int, *, full: bool = False) -> str:
+    if not lines:
+        return ""
+    s_i = max(0, int(s_ln) - 1)
+    e_i = min(len(lines), max(int(e_ln), int(s_ln)))
+    return ace_common.sha256_text_normalized("\n".join(lines[s_i:e_i]), full=full)
+
+
 def default_contracts_db_path(repo_root: str | Path) -> Path:
     """Return canonical per-repo SQLite contracts DB path inside ACE_CACHE_DIR."""
     rid, _ = ace_common.ace_repo_id(str(repo_root))
@@ -148,8 +161,8 @@ def default_batch_fts_db_path(repo_root: str | Path) -> Path:
 
 
 def walk_repo_entries(repo_root: str | Path) -> tuple[str, list[tuple[str, int, int]]]:
-    """Fast os.scandir walk via ace_common.compute_repo_fingerprint returning (fp_sha1, [(rel, mtime_ns, size)])."""
-    return ace_common.compute_repo_fingerprint(repo_root, skip_fn=ace_common.should_skip_dir)
+    """Watcher-backed fast walk via ace_common.get_fast_repo_fingerprint returning (fp_sha1, [(rel, mtime_ns, size)])."""
+    return ace_common.get_fast_repo_fingerprint(repo_root, skip_fn=ace_common.should_skip_dir)
 
 
 def walk_repo_clean(repo_root: str | Path) -> list[Path]:
@@ -493,7 +506,7 @@ def _extract_guards_ts(src: bytes, body_node: Any | None, lang: str = "") -> lis
                     "action": act,
                 })
 
-        # Recurse into `else if (...)` chain at the same depth (e.g. fog.glsl L10-L12!)
+        # Recurse into `else if (...)` chain at the same depth
         if alt_node is not None:
             if alt_node.type in _TS_IF_TYPES:
                 _inspect_if(alt_node, depth)
@@ -978,10 +991,23 @@ def _extract_java_contract_fallback(
     pending_anns: list[dict[str, Any]] = []
     cls_stack: list[tuple[int, dict[str, Any]]] = []
     depth = 0
+    ann_paren_depth = 0
 
     for idx, ln in enumerate(lines):
         ln_no = idx + 1
         st = ln.strip()
+
+        if ann_paren_depth > 0:
+            # Continuing a multi-line annotation argument block such as @Inject(\n  method = ...,\n  at = @At(...)\n)
+            for ch_a in st:
+                if ch_a == "(":
+                    ann_paren_depth += 1
+                elif ch_a == ")":
+                    ann_paren_depth = max(0, ann_paren_depth - 1)
+            if pending_anns:
+                pending_anns[-1]["text"] = _compact_ws(pending_anns[-1]["text"] + " " + st)
+            depth += ln.count("{") - ln.count("}")
+            continue
 
         if st.startswith("package "):
             m_p = re.match(r"^package\s+([A-Za-z0-9_.]+)\s*;", st)
@@ -1001,13 +1027,47 @@ def _extract_java_contract_fallback(
         if st.startswith("@") and not st.startswith("@interface"):
             rest = st
             while rest.startswith("@") and not rest.startswith("@interface"):
-                m_an = re.match(r"^@([A-Za-z_][\w.]*)(?:\(([^)]*)\))?\s*", rest)
+                m_an = re.match(r"^@([A-Za-z_][\w.]*)", rest)
                 if not m_an:
                     break
                 aname = m_an.group(1).split(".")[-1]
-                atext = m_an.group(0).strip()
-                pending_anns.append({"name": aname, "text": atext, "line": ln_no})
-                rest = rest[m_an.end():].strip()
+                pos = m_an.end()
+                while pos < len(rest) and rest[pos] in " \t":
+                    pos += 1
+                if pos < len(rest) and rest[pos] == "(":
+                    pd = 0
+                    in_q = ""
+                    j = pos
+                    while j < len(rest):
+                        cj = rest[j]
+                        if in_q:
+                            if cj == "\\" and j + 1 < len(rest):
+                                j += 2
+                                continue
+                            if cj == in_q:
+                                in_q = ""
+                        else:
+                            if cj in ('"', "'"):
+                                in_q = cj
+                            elif cj == "(":
+                                pd += 1
+                            elif cj == ")":
+                                pd -= 1
+                                if pd == 0:
+                                    j += 1
+                                    break
+                        j += 1
+                    atext = rest[:j].strip()
+                    pending_anns.append({"name": aname, "text": atext, "line": ln_no})
+                    if pd > 0:
+                        ann_paren_depth = pd
+                        rest = ""
+                        break
+                    rest = rest[j:].strip()
+                else:
+                    atext = rest[:m_an.end()].strip()
+                    pending_anns.append({"name": aname, "text": atext, "line": ln_no})
+                    rest = rest[m_an.end():].strip()
             st = rest
             if not st:
                 depth += ln.count("{") - ln.count("}")
@@ -3630,6 +3690,52 @@ def _extract_generic_ts_contract(
     }
 
 
+def _populate_contract_body_sha256(cdict: dict[str, Any], src: bytes) -> dict[str, Any]:
+    """Populate normalized `body_sha256` on every class, method, function, and GLSL function."""
+    if not isinstance(cdict, dict):
+        return cdict
+    raw_lines = src.decode("utf-8", errors="replace").splitlines()
+    for cls in cdict.get("classes") or []:
+        if not isinstance(cls, dict):
+            continue
+        cs = int(cls.get("start_line") or 1)
+        ce = int(cls.get("end_line") or cs)
+        if not cls.get("body_sha256"):
+            cls["body_sha256"] = _body_sha256_lines(raw_lines, cs, ce)
+        if not cls.get("body_sha1"):
+            cls["body_sha1"] = _body_sha1_lines(raw_lines, cs, ce)
+        for m in cls.get("methods") or []:
+            if not isinstance(m, dict):
+                continue
+            ms = int(m.get("start_line") or 1)
+            me = int(m.get("end_line") or ms)
+            if not m.get("body_sha256"):
+                m["body_sha256"] = _body_sha256_lines(raw_lines, ms, me)
+            if not m.get("body_sha1"):
+                m["body_sha1"] = _body_sha1_lines(raw_lines, ms, me)
+    for fn in cdict.get("functions") or []:
+        if not isinstance(fn, dict):
+            continue
+        fs = int(fn.get("start_line") or 1)
+        fe = int(fn.get("end_line") or fs)
+        if not fn.get("body_sha256"):
+            fn["body_sha256"] = _body_sha256_lines(raw_lines, fs, fe)
+        if not fn.get("body_sha1"):
+            fn["body_sha1"] = _body_sha1_lines(raw_lines, fs, fe)
+    glsl = cdict.get("glsl")
+    if isinstance(glsl, dict):
+        for fn in glsl.get("functions") or []:
+            if not isinstance(fn, dict):
+                continue
+            fs = int(fn.get("start_line") or 1)
+            fe = int(fn.get("end_line") or fs)
+            if not fn.get("body_sha256"):
+                fn["body_sha256"] = _body_sha256_lines(raw_lines, fs, fe)
+            if not fn.get("body_sha1"):
+                fn["body_sha1"] = _body_sha1_lines(raw_lines, fs, fe)
+    return cdict
+
+
 def extract_contract(
     file_path: str | Path,
     repo_root: str | Path | None = None,
@@ -3645,13 +3751,13 @@ def extract_contract(
     src = source_bytes if source_bytes is not None else p.read_bytes()
 
     if lang == "java":
-        return _extract_java_contract(src, rel, mixin_reg)
+        return _populate_contract_body_sha256(_extract_java_contract(src, rel, mixin_reg), src)
     if lang == "glsl":
-        return _extract_glsl_contract(src, rel)
+        return _populate_contract_body_sha256(_extract_glsl_contract(src, rel), src)
     if lang == "json":
-        return _extract_json_contract(src, rel)
+        return _populate_contract_body_sha256(_extract_json_contract(src, rel), src)
     if lang in EXT_TO_LANG.values():
-        return _extract_generic_ts_contract(src, rel, lang, file_path=p, repo_root=root)
+        return _populate_contract_body_sha256(_extract_generic_ts_contract(src, rel, lang, file_path=p, repo_root=root), src)
     lines = src.decode("utf-8", errors="replace").splitlines()
     return {
         "rel_path": rel,
@@ -3912,14 +4018,15 @@ def format_contract_card(
 
 
 class ContractCache:
-    """Thread-safe zero-staleness SQLite Contract Card cache (`contract_cache_v2`, `0.1.1`).
+    """Internally thread-safe zero-staleness SQLite Contract Card cache (`contract_cache_v2`, `0.1.2`).
 
     Architecture:
-      - Thread-local read-only WAL connections (`_get_reader()`) + serialized writer
-        (`_writer_lock` + `ace_common.sqlite_write_immediate`) — safe under multi-threaded MCP.
+      - Per-thread read-only WAL connections (`_ro_conns: dict[int, (Connection, RLock)]`) with
+        per-conn RLock + dead-thread pruning (> 16) and serialized writer (`_writer_lock` +
+        `ace_common.sqlite_write_immediate`) — zero cross-thread `sqlite3_close()` SIGSEGV.
       - Bounded 2,048-card `OrderedDict` LRU `mem_cache`, always `os.stat`-verified on every read.
-      - Auto-invalidates stale pre-0.1.1 contract rows via `contract_meta(schema_version='0.1.1')`.
-      - Releases every writer + TLS reader handle cleanly on `close()` (`0 WinError 32`).
+      - Auto-invalidates stale pre-0.1.2 contract rows via `contract_meta(schema_version='0.1.2')`.
+      - Releases every writer + reader handle cleanly under lock on `close()` (`0 WinError 32`).
     """
 
     def __init__(self, repo_root: str | Path, db_path: str | Path | None = None, *, max_mem_cards: int = CONTRACT_MEM_LRU_MAX):
@@ -3927,13 +4034,12 @@ class ContractCache:
         self.db_path = Path(db_path) if db_path is not None else default_contracts_db_path(self.repo_root)
         self._max_mem_cards = max(64, int(max_mem_cards))
         self._mixin_reg: MixinRegistry | None = None
-        self._mixin_lock = threading.Lock()
-        self._mem_lock = threading.Lock()
+        self._mixin_lock = threading.RLock()
+        self._mem_lock = threading.RLock()
         self.mem_cache: collections.OrderedDict[str, tuple[int, int, dict[str, Any], str]] = collections.OrderedDict()
-        self._writer_lock = threading.Lock()
-        self._conn_lock = threading.Lock()
-        self._tls = threading.local()
-        self._read_conns: list[sqlite3.Connection] = []
+        self._writer_lock = threading.RLock()
+        self._ro_lock = threading.RLock()
+        self._ro_conns: dict[int, tuple[sqlite3.Connection, threading.RLock]] = {}
         self._closed = False
 
         self._con = ace_common.connect_sqlite_wal(
@@ -3958,7 +4064,7 @@ class ContractCache:
                     payload_json TEXT NOT NULL
                 )""",
             ),
-            schema_tag="contract_cache_v2",
+            schema_tag=CONTRACT_CACHE_TAG,
             timeout=10.0,
             isolation_level=None,
             foreign_keys=True,
@@ -3966,35 +4072,69 @@ class ContractCache:
         self._ensure_schema_version()
 
     def _ensure_schema_version(self) -> None:
-        """Auto-invalidate stale pre-0.1.1 cache rows cleanly on upgrade."""
-        try:
-            row = self._con.execute("SELECT value FROM contract_meta WHERE key='schema_version'").fetchone()
-            if row is not None and str(row[0]) == ACE_CONTRACTS_VERSION:
-                return
-        except sqlite3.OperationalError:
-            pass
+        """Auto-invalidate stale pre-0.1.2 cache rows cleanly on upgrade."""
         with self._writer_lock:
+            if self._closed:
+                return
+            try:
+                row = self._con.execute("SELECT value FROM contract_meta WHERE key='schema_version'").fetchone()
+                if row is not None and str(row[0]) == CONTRACT_SCHEMA_VERSION:
+                    return
+            except sqlite3.OperationalError:
+                pass
             def _upgrade() -> None:
                 self._con.execute("DELETE FROM contract_cards")
                 self._con.execute("DELETE FROM manifest_cache")
                 self._con.execute(
                     "INSERT OR REPLACE INTO contract_meta(key, value) VALUES ('schema_version', ?)",
-                    (ACE_CONTRACTS_VERSION,),
+                    (CONTRACT_SCHEMA_VERSION,),
                 )
             ace_common.sqlite_write_immediate(self._con, self.db_path, _upgrade)
 
+    def _acquire_reader(self) -> tuple[sqlite3.Connection, threading.RLock]:
+        cur_tid = threading.get_ident()
+        dead_to_close: list[tuple[sqlite3.Connection, threading.RLock]] = []
+        with self._ro_lock:
+            if self._closed:
+                raise RuntimeError("ContractCache is closed")
+            if len(self._ro_conns) > 16:
+                alive_tids = {t.ident for t in threading.enumerate() if t.ident is not None}
+                for tid in list(self._ro_conns.keys()):
+                    if tid != cur_tid and tid not in alive_tids:
+                        pair = self._ro_conns.pop(tid, None)
+                        if pair is not None:
+                            dead_to_close.append(pair)
+            pair = self._ro_conns.get(cur_tid)
+            if pair is None:
+                uri = "file:" + quote(str(self.db_path.resolve()).replace("\\", "/"), safe="/:") + "?mode=ro"
+                rcon = sqlite3.connect(uri, uri=True, timeout=10.0, isolation_level=None, check_same_thread=False)
+                rcon.execute("PRAGMA busy_timeout=10000")
+                rcon.execute("PRAGMA temp_store=MEMORY")
+                try:
+                    rcon.execute("PRAGMA mmap_size=33554432")
+                except sqlite3.Error:
+                    pass
+                pair = (rcon, threading.RLock())
+                self._ro_conns[cur_tid] = pair
+        for dead_con, dead_lock in dead_to_close:
+            with dead_lock:
+                try:
+                    dead_con.close()
+                except Exception:
+                    pass
+        return pair
+
+    @contextlib.contextmanager
+    def _reader_ctx(self) -> Iterator[sqlite3.Connection]:
+        rcon, rlock = self._acquire_reader()
+        with rlock:
+            if self._closed:
+                raise RuntimeError("ContractCache is closed")
+            yield rcon
+
     def _get_reader(self) -> sqlite3.Connection:
-        con = getattr(self._tls, "con", None)
-        if con is not None:
-            return con
-        uri = "file:" + quote(str(self.db_path.resolve()).replace("\\", "/"), safe="/:") + "?mode=ro"
-        rcon = sqlite3.connect(uri, uri=True, timeout=10.0, isolation_level=None, check_same_thread=False)
-        rcon.execute("PRAGMA busy_timeout=10000")
-        rcon.execute("PRAGMA temp_store=MEMORY")
-        self._tls.con = rcon
-        with self._conn_lock:
-            self._read_conns.append(rcon)
-        return rcon
+        """Backward-compatible helper returning the current thread's RO connection."""
+        return self._acquire_reader()[0]
 
     def _mem_get(self, rel: str, mtime_ns: int, size_bytes: int) -> tuple[dict[str, Any], str] | None:
         with self._mem_lock:
@@ -4010,6 +4150,31 @@ class ContractCache:
             self.mem_cache.move_to_end(rel)
             while len(self.mem_cache) > self._max_mem_cards:
                 self.mem_cache.popitem(last=False)
+
+    def get_cached_contract_mem(self, rel_path: str) -> dict[str, Any] | None:
+        """Thread-safe stat-verified in-memory LRU contract lookup (0 SQLite/parse I/O on hit)."""
+        rel = str(rel_path or "").replace("\\", "/").lstrip("./")
+        if not rel:
+            return None
+        with self._mem_lock:
+            hit = self.mem_cache.get(rel)
+            if hit is None:
+                return None
+            rec_mt, rec_sz, cdict = hit[0], hit[1], hit[2]
+        try:
+            st = (self.repo_root / rel).stat()
+            if int(st.st_mtime_ns) == rec_mt and int(st.st_size) == rec_sz:
+                with self._mem_lock:
+                    if rel in self.mem_cache:
+                        self.mem_cache.move_to_end(rel)
+                return cdict
+        except OSError:
+            pass
+        with self._mem_lock:
+            cur = self.mem_cache.get(rel)
+            if cur is not None and cur[0] == rec_mt and cur[1] == rec_sz:
+                self.mem_cache.pop(rel, None)
+        return None
 
     def __enter__(self) -> "ContractCache":
         return self
@@ -4032,13 +4197,13 @@ class ContractCache:
     def get_manifest_cache(self, key: str = "repo_manifest_v2") -> dict[str, Any] | None:
         if self._closed:
             return None
-        rcon = self._get_reader()
         try:
-            row = rcon.execute(
-                "SELECT payload_json FROM manifest_cache WHERE key=?",
-                (key,),
-            ).fetchone()
-        except sqlite3.OperationalError:
+            with self._reader_ctx() as rcon:
+                row = rcon.execute(
+                    "SELECT payload_json FROM manifest_cache WHERE key=?",
+                    (key,),
+                ).fetchone()
+        except (RuntimeError, sqlite3.Error):
             return None
         if row is None:
             return None
@@ -4053,33 +4218,38 @@ class ContractCache:
             return
         encoded = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
         with self._writer_lock:
-            ace_common.sqlite_write_immediate(
-                self._con,
-                self.db_path,
-                lambda: self._con.execute(
-                    "INSERT OR REPLACE INTO manifest_cache (key, updated_ns, payload_json) VALUES (?, ?, ?)",
-                    (key, time.time_ns(), encoded),
-                ),
-            )
+            if self._closed:
+                return
+            try:
+                ace_common.sqlite_write_immediate(
+                    self._con,
+                    self.db_path,
+                    lambda: self._con.execute(
+                        "INSERT OR REPLACE INTO manifest_cache (key, updated_ns, payload_json) VALUES (?, ?, ?)",
+                        (key, time.time_ns(), encoded),
+                    ),
+                )
+            except sqlite3.ProgrammingError:
+                pass
 
     def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
+        with self._ro_lock:
+            if self._closed:
+                return
+            self._closed = True
+            ro_pairs = list(self._ro_conns.values())
+            self._ro_conns.clear()
         with self._writer_lock:
             try:
                 self._con.close()
             except Exception:
                 pass
-        with self._conn_lock:
-            for c in self._read_conns:
+        for rcon, rlock in ro_pairs:
+            with rlock:
                 try:
-                    c.close()
+                    rcon.close()
                 except Exception:
                     pass
-            self._read_conns.clear()
-        if hasattr(self._tls, "con"):
-            self._tls.con = None
 
     def get_contract(self, rel_path: str, bypass_mem: bool = False) -> tuple[dict[str, Any], str]:
         rel = rel_path.replace("\\", "/")
@@ -4092,31 +4262,40 @@ class ContractCache:
             if hit is not None:
                 return hit
 
-        rcon = self._get_reader()
-        row = rcon.execute(
-            "SELECT mtime_ns, size_bytes, contract_json, card_l0 FROM contract_cards WHERE rel_path=?",
-            (rel,),
-        ).fetchone()
-        if row is not None and row[0] == mtime_ns and row[1] == size_bytes:
-            cdict = json.loads(row[2])
-            ccard = row[3]
-            self._mem_put(rel, mtime_ns, size_bytes, cdict, ccard)
-            return cdict, ccard
+        if not self._closed:
+            try:
+                with self._reader_ctx() as rcon:
+                    row = rcon.execute(
+                        "SELECT mtime_ns, size_bytes, contract_json, card_l0 FROM contract_cards WHERE rel_path=?",
+                        (rel,),
+                    ).fetchone()
+                if row is not None and row[0] == mtime_ns and row[1] == size_bytes:
+                    cdict = json.loads(row[2])
+                    ccard = row[3]
+                    self._mem_put(rel, mtime_ns, size_bytes, cdict, ccard)
+                    return cdict, ccard
+            except (RuntimeError, sqlite3.Error):
+                pass
 
         cdict = extract_contract(abs_p, self.repo_root, self.mixin_reg)
         ccard = format_contract_card(cdict, level=0)
         cjson = json.dumps(cdict, separators=(",", ":"), ensure_ascii=False)
-        with self._writer_lock:
-            ace_common.sqlite_write_immediate(
-                self._con,
-                self.db_path,
-                lambda: self._con.execute(
-                    """INSERT OR REPLACE INTO contract_cards
-                       (rel_path, mtime_ns, size_bytes, lang, total_lines, contract_json, card_l0)
-                       VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                    (rel, mtime_ns, size_bytes, cdict["lang"], cdict["total_lines"], cjson, ccard),
-                ),
-            )
+        if not self._closed:
+            with self._writer_lock:
+                if not self._closed:
+                    try:
+                        ace_common.sqlite_write_immediate(
+                            self._con,
+                            self.db_path,
+                            lambda: self._con.execute(
+                                """INSERT OR REPLACE INTO contract_cards
+                                   (rel_path, mtime_ns, size_bytes, lang, total_lines, contract_json, card_l0)
+                                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                                (rel, mtime_ns, size_bytes, cdict["lang"], cdict["total_lines"], cjson, ccard),
+                            ),
+                        )
+                    except sqlite3.ProgrammingError:
+                        pass
         self._mem_put(rel, mtime_ns, size_bytes, cdict, ccard)
         return cdict, ccard
 
@@ -4143,26 +4322,31 @@ class ContractCache:
             need_db.append(r)
 
         need_parse: list[str] = []
-        if need_db:
-            rcon = self._get_reader()
-            for i in range(0, len(need_db), 400):
-                chunk = need_db[i:i + 400]
-                qmarks = ",".join("?" * len(chunk))
-                rows = rcon.execute(
-                    f"SELECT rel_path, mtime_ns, size_bytes, contract_json, card_l0 FROM contract_cards WHERE rel_path IN ({qmarks})",
-                    chunk,
-                ).fetchall()
-                hit_map = {row[0]: row for row in rows}
-                for r in chunk:
-                    row = hit_map.get(r)
-                    mt, sz = stats[r]
-                    if row is not None and row[1] == mt and row[2] == sz:
-                        cd = json.loads(row[3])
-                        cc = row[4]
-                        results[r] = (cd, cc)
-                        self._mem_put(r, mt, sz, cd, cc)
-                    else:
-                        need_parse.append(r)
+        if need_db and not self._closed:
+            try:
+                with self._reader_ctx() as rcon:
+                    for i in range(0, len(need_db), 400):
+                        chunk = need_db[i:i + 400]
+                        qmarks = ",".join("?" * len(chunk))
+                        rows = rcon.execute(
+                            f"SELECT rel_path, mtime_ns, size_bytes, contract_json, card_l0 FROM contract_cards WHERE rel_path IN ({qmarks})",
+                            chunk,
+                        ).fetchall()
+                        hit_map = {row[0]: row for row in rows}
+                        for r in chunk:
+                            row = hit_map.get(r)
+                            mt, sz = stats[r]
+                            if row is not None and row[1] == mt and row[2] == sz:
+                                cd = json.loads(row[3])
+                                cc = row[4]
+                                results[r] = (cd, cc)
+                                self._mem_put(r, mt, sz, cd, cc)
+                            else:
+                                need_parse.append(r)
+            except (RuntimeError, sqlite3.Error):
+                need_parse.extend(r for r in need_db if r not in results)
+        elif need_db:
+            need_parse.extend(need_db)
 
         if need_parse:
             inserts = []
@@ -4175,19 +4359,43 @@ class ContractCache:
                 results[r] = (cd, cc)
                 self._mem_put(r, mt, sz, cd, cc)
                 inserts.append((r, mt, sz, cd["lang"], cd["total_lines"], json.dumps(cd, separators=(",", ":"), ensure_ascii=False), cc))
-            with self._writer_lock:
-                ace_common.sqlite_write_immediate(
-                    self._con,
-                    self.db_path,
-                    lambda: self._con.executemany(
-                        """INSERT OR REPLACE INTO contract_cards
-                           (rel_path, mtime_ns, size_bytes, lang, total_lines, contract_json, card_l0)
-                           VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                        inserts,
-                    ),
-                )
+            if not self._closed:
+                with self._writer_lock:
+                    if not self._closed:
+                        try:
+                            ace_common.sqlite_write_immediate(
+                                self._con,
+                                self.db_path,
+                                lambda: self._con.executemany(
+                                    """INSERT OR REPLACE INTO contract_cards
+                                       (rel_path, mtime_ns, size_bytes, lang, total_lines, contract_json, card_l0)
+                                       VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                                    inserts,
+                                ),
+                            )
+                        except sqlite3.ProgrammingError:
+                            pass
 
         return results
+
+
+def get_hot_contract_cache(repo_root: str | Path) -> tuple[ContractCache, bool]:
+    """Return (ContractCache, must_close). Pins non-ephemeral repos in HotRepoCacheRegistry
+    under ace_common.SLOT_CONTRACT_CACHE; returns ephemeral unpinned instance with must_close=True.
+    """
+    root_p = Path(repo_root).resolve()
+    if ace_common.is_ephemeral_repo_path(root_p):
+        return ContractCache(root_p), True
+    reg = ace_common.get_hot_repo_registry()
+    cc = reg.get_or_create(
+        root_p,
+        ace_common.SLOT_CONTRACT_CACHE,
+        lambda: ContractCache(root_p),
+    )
+    if getattr(cc, "_closed", False):
+        cc = ContractCache(root_p)
+        reg.set(root_p, ace_common.SLOT_CONTRACT_CACHE, cc)
+    return cc, False
 
 
 # =============================================================================
@@ -4310,7 +4518,7 @@ def enclosing_symbols_for_range(
     start_line: int | None,
     end_line: int | None,
 ) -> list[dict[str, Any]]:
-    """Return structured AST symbols enclosing `[start_line, end_line]` with exact `[start_line, end_line, body_sha1]`."""
+    """Return structured AST symbols enclosing `[start_line, end_line]` with `[start_line, end_line, body_sha1, body_sha256]`."""
     syms: list[dict[str, Any]] = []
     if contract.get("lang") == "glsl" and contract.get("glsl"):
         for fn in contract["glsl"].get("functions") or []:
@@ -4321,6 +4529,7 @@ def enclosing_symbols_for_range(
                 "start_line": fn["start_line"],
                 "end_line": fn["end_line"],
                 "body_sha1": fn.get("body_sha1", ""),
+                "body_sha256": fn.get("body_sha256", ""),
             })
     else:
         for cls in contract.get("classes") or []:
@@ -4331,6 +4540,7 @@ def enclosing_symbols_for_range(
                 "start_line": cls["start_line"],
                 "end_line": cls["end_line"],
                 "body_sha1": cls.get("body_sha1", ""),
+                "body_sha256": cls.get("body_sha256", ""),
             })
             for m in cls.get("methods") or []:
                 syms.append({
@@ -4340,6 +4550,7 @@ def enclosing_symbols_for_range(
                     "start_line": m["start_line"],
                     "end_line": m["end_line"],
                     "body_sha1": m.get("body_sha1", ""),
+                    "body_sha256": m.get("body_sha256", ""),
                 })
     if not syms:
         return []
@@ -4366,6 +4577,59 @@ def enclosing_symbols_for_range(
     return top_types[:1] if top_types else syms[:1]
 
 
+def _cap_breadcrumb_header(
+    shown_rel: str,
+    total: int,
+    oob_note: str,
+    enclosing_s: str,
+    fields_s: str,
+    badge_s: str,
+    max_header_bytes: int | None,
+) -> str:
+    """Build `// [...]` breadcrumb header, optionally capping strictly <= `max_header_bytes` UTF-8 B."""
+    parts = [f"file: {shown_rel} ({total}L){oob_note}", f"enclosing: {enclosing_s}"]
+    if fields_s:
+        parts.append(f"class_fields: {fields_s}")
+    breadcrumb = f"// [{' | '.join(parts)}{badge_s}]"
+    if max_header_bytes is None or _utf8_len(breadcrumb) <= max_header_bytes:
+        return breadcrumb
+
+    cap = max(48, int(max_header_bytes))
+    # Step 1: drop class_fields first
+    parts_no_f = [f"file: {shown_rel} ({total}L){oob_note}", f"enclosing: {enclosing_s}"]
+    cand = f"// [{' | '.join(parts_no_f)}{badge_s}]"
+    if _utf8_len(cand) <= cap:
+        return cand
+
+    # Step 2: drop verbose badge suffix if still over cap (keep compact [MIXIN:UNREG] if dead)
+    short_badge = ""
+    if badge_s:
+        if "UNREGISTERED" in badge_s:
+            short_badge = " | [MIXIN:UNREG]"
+        elif "REGISTERED" in badge_s:
+            short_badge = " | [MIXIN:REG]"
+    cand = f"// [{' | '.join(parts_no_f)}{short_badge}]"
+    if _utf8_len(cand) <= cap:
+        return cand
+
+    # Step 3: trim enclosing list to fit strictly <= cap
+    head_part = f"// [file: {shown_rel} ({total}L){oob_note} | enclosing: "
+    tail_part = f"{short_badge}]"
+    rem = cap - _utf8_len(head_part) - _utf8_len(tail_part)
+    if rem >= 12:
+        trimmed_enc = ace_common._truncate_utf8_head(enclosing_s, max(8, rem - 2), prefer_newline=False).rstrip(", ;") + ".."
+        cand = f"{head_part}{trimmed_enc}{tail_part}"
+        if _utf8_len(cand) <= cap:
+            return cand
+
+    # Step 4: fallback compact file header strictly <= cap
+    minimal = f"// [file: {shown_rel} ({total}L){short_badge}]"
+    if _utf8_len(minimal) <= cap:
+        return minimal
+    inner_cap = max(12, cap - 7)
+    return "// [" + ace_common._truncate_utf8_head(f"file: {shown_rel} ({total}L)", inner_cap, prefer_newline=False) + "..]"
+
+
 def read_with_breadcrumbs(
     repo_root: str | Path,
     rel_path: str,
@@ -4374,6 +4638,7 @@ def read_with_breadcrumbs(
     cache: ContractCache | None = None,
     *,
     display_rel: str | None = None,
+    max_header_bytes: int | None = None,
 ) -> str:
     """Read lines [start, end] with compact enclosing-symbol & total-lines breadcrumb."""
     root_p = Path(repo_root).resolve()
@@ -4405,15 +4670,298 @@ def read_with_breadcrumbs(
         except Exception:
             pass
 
-    parts = [f"file: {shown_rel} ({total}L){oob_note}", f"enclosing: {enclosing_s}"]
-    if fields_s:
-        parts.append(f"class_fields: {fields_s}")
-    breadcrumb = f"// [{' | '.join(parts)}{badge_s}]"
+    breadcrumb = _cap_breadcrumb_header(
+        shown_rel, total, oob_note, enclosing_s, fields_s, badge_s, max_header_bytes
+    )
 
     out = [breadcrumb]
     for ln_no in range(s, e + 1):
         out.append(f"{ln_no:4d}: {lines[ln_no - 1]}")
     return "\n".join(out)
+
+
+def _collect_ast_snap_spans(cdict: dict[str, Any] | None) -> list[tuple[str, str, int, int, list[dict[str, Any]]]]:
+    """Collect sorted leaf AST symbol spans `(qualname, short_name, start_line, end_line, guards)`."""
+    if not isinstance(cdict, dict):
+        return []
+    raw_spans: list[tuple[str, str, int, int, list[dict[str, Any]]]] = []
+    seen: set[tuple[str, int, int]] = set()
+
+    def _add(qname: str, sname: str, sl: Any, el: Any, guards: Any) -> None:
+        s_i = int(sl or 0)
+        e_i = int(el or s_i)
+        if s_i < 1 or e_i < s_i:
+            return
+        qn = str(qname or sname or "").strip()
+        sn = str(sname or qn.rsplit(".", 1)[-1].rsplit("::", 1)[-1]).strip()
+        if not qn:
+            return
+        key = (qn, s_i, e_i)
+        if key in seen:
+            return
+        seen.add(key)
+        g_list = list(guards) if isinstance(guards, list) else []
+        raw_spans.append((qn, sn, s_i, e_i, g_list))
+
+    glsl = cdict.get("glsl")
+    if cdict.get("lang") == "glsl" and isinstance(glsl, dict):
+        for fn in glsl.get("functions") or []:
+            if isinstance(fn, dict):
+                _add(fn.get("qualname") or fn.get("name"), fn.get("name"), fn.get("start_line"), fn.get("end_line"), fn.get("guards"))
+    else:
+        non_mod_classes = [
+            c for c in (cdict.get("classes") or [])
+            if isinstance(c, dict) and c.get("kind") not in ("module", "wgsl_module", "json")
+        ]
+        multi_class = len(non_mod_classes) > 1
+        for cls in cdict.get("classes") or []:
+            if not isinstance(cls, dict):
+                continue
+            methods = [m for m in (cls.get("methods") or []) if isinstance(m, dict)]
+            if methods:
+                c_kind = cls.get("kind")
+                c_name = str(cls.get("name") or "")
+                for m in methods:
+                    m_name = str(m.get("name") or "")
+                    m_qual = str(m.get("qualname") or (f"{c_name}.{m_name}" if c_name and c_kind not in ("module", "wgsl_module") else m_name))
+                    disp = f"{c_name}.{m_name}" if (multi_class and c_name and c_kind not in ("module", "wgsl_module")) else m_name
+                    _add(m_qual, disp, m.get("start_line"), m.get("end_line"), m.get("guards"))
+            elif cls.get("kind") not in ("module", "wgsl_module", "json"):
+                _add(cls.get("qualname") or cls.get("name"), cls.get("name"), cls.get("start_line"), cls.get("end_line"), [])
+        for fn in cdict.get("functions") or []:
+            if isinstance(fn, dict):
+                _add(fn.get("qualname") or fn.get("name"), fn.get("name"), fn.get("start_line"), fn.get("end_line"), fn.get("guards"))
+
+    raw_spans.sort(key=lambda sp: (sp[2], sp[3]))
+    return raw_spans
+
+
+def _count_nonblank_code_lines(numbered_lines: list[tuple[int, str]]) -> int:
+    cnt = 0
+    for _lno, ltxt in numbered_lines:
+        body = re.sub(r"^\s*\d+:\s?", "", ltxt)
+        if body.strip():
+            cnt += 1
+    return cnt
+
+
+def snap_lines_to_ast_boundary(
+    numbered_lines: list[tuple[int, str]],
+    req_start: int,
+    req_end: int,
+    total_lines: int,
+    budget_bytes: int,
+    cdict: dict[str, Any] | None,
+    rel_path: str,
+) -> dict[str, Any]:
+    """Snap a byte-capped line slice to AST method/function boundaries and emit a compact
+    [remaining symbols: ...] trailer (<= 180 B reserved before line accumulation).
+
+    Returns:
+      {
+        "text": str,                  # rendered lines + trailer, strictly <= budget_bytes UTF-8 B
+        "cut_line": int,              # last emitted 1-based line number
+        "truncated": bool,
+        "snapped": bool,              # True if cleanly snapped between AST symbols
+        "mid_symbol": str,            # '' or 'Class.hugeMethod L10-220'
+        "remaining_symbols": list[str],
+      }
+    """
+    eff_budget = max(64, int(budget_bytes))
+    eff_total = max(int(total_lines or 0), numbered_lines[-1][0] if numbered_lines else 0)
+    eff_req_start = max(1, int(req_start or (numbered_lines[0][0] if numbered_lines else 1)))
+    eff_req_end = min(eff_total, max(eff_req_start, int(req_end or eff_total))) if eff_total > 0 else max(eff_req_start, int(req_end or eff_req_start))
+
+    if not numbered_lines:
+        return {
+            "text": "",
+            "cut_line": max(0, eff_req_start - 1),
+            "truncated": False,
+            "snapped": False,
+            "mid_symbol": "",
+            "remaining_symbols": [],
+        }
+
+    full_text = "\n".join(ltxt for _, ltxt in numbered_lines)
+    if _utf8_len(full_text) <= eff_budget:
+        return {
+            "text": full_text,
+            "cut_line": int(numbered_lines[-1][0]),
+            "truncated": False,
+            "snapped": False,
+            "mid_symbol": "",
+            "remaining_symbols": [],
+        }
+
+    trailer_reserve = 180 if eff_budget > 240 else min(180, max(48, eff_budget // 3))
+    line_budget = max(16, eff_budget - trailer_reserve - 1)
+
+    spans = _collect_ast_snap_spans(cdict)
+
+    # Compute naive raw cut fitting within budget_bytes - trailer_reserve
+    acc_b = 0
+    raw_count = 0
+    for idx, (_lno, ltxt) in enumerate(numbered_lines):
+        add_b = _utf8_len(ltxt) + (1 if idx > 0 else 0)
+        if raw_count > 0 and acc_b + add_b > line_budget:
+            break
+        if raw_count == 0 and add_b > line_budget:
+            raw_count = 1
+            acc_b = add_b
+            break
+        acc_b += add_b
+        raw_count = idx + 1
+
+    raw_cut_ln = int(numbered_lines[raw_count - 1][0])
+
+    # Find AST symbol containing raw_cut_ln (s_ln <= raw_cut_ln < e_ln)
+    enclosing_hits = [sp for sp in spans if sp[2] <= raw_cut_ln < sp[3]]
+    enclosing_span: tuple[str, str, int, int, list[dict[str, Any]]] | None = None
+    if enclosing_hits:
+        # Prefer innermost symbol (smallest line span)
+        enclosing_hits.sort(key=lambda sp: (sp[3] - sp[2], -sp[2]))
+        enclosing_span = enclosing_hits[0]
+
+    snapped = False
+    mid_symbol = ""
+    mid_guards: list[dict[str, Any]] = []
+    final_count = raw_count
+    cut_ln = raw_cut_ln
+
+    if enclosing_span is not None:
+        sym_qual, _sym_short, s_ln, e_ln, sym_guards = enclosing_span
+        if s_ln > eff_req_start:
+            snap_count = 0
+            for idx, (lno, _ltxt) in enumerate(numbered_lines[:raw_count]):
+                if lno < s_ln:
+                    snap_count = idx + 1
+                else:
+                    break
+            if snap_count > 0:
+                snap_slice = numbered_lines[:snap_count]
+                snap_bytes = _utf8_len("\n".join(ltxt for _, ltxt in snap_slice))
+                snap_code_lines = _count_nonblank_code_lines(snap_slice)
+                if snap_bytes >= int(0.45 * line_budget) or snap_code_lines >= 12:
+                    final_count = snap_count
+                    cut_ln = int(numbered_lines[final_count - 1][0])
+                    snapped = True
+        if not snapped:
+            mid_symbol = f"{sym_qual} L{s_ln}-{e_ln}"
+            mid_guards = [
+                g for g in sym_guards
+                if isinstance(g, dict) and cut_ln < int(g.get("line") or 0) <= e_ln
+            ]
+    else:
+        # Clean boundary outside any symbol body (between methods/functions)
+        snapped = bool(spans)
+
+    # Collect remaining symbols (end_line > cut_ln and start_line <= eff_req_end)
+    rem_entries: list[tuple[str, str, int, int]] = []
+    for qn, sn, s_ln, e_ln, _gs in spans:
+        if mid_symbol and enclosing_span is not None and (qn, s_ln, e_ln) == (enclosing_span[0], enclosing_span[2], enclosing_span[3]):
+            continue
+        if e_ln > cut_ln and s_ln <= eff_req_end:
+            rem_entries.append((sn, qn, s_ln, e_ln))
+    rem_entries.sort(key=lambda item: (item[2], item[3]))
+    remaining_symbols = [f"{sn}(L{s_ln}-{e_ln})" for sn, _qn, s_ln, e_ln in rem_entries]
+
+    # Build compact trailer strictly <= trailer_reserve bytes
+    disp_rel = str(rel_path or "").replace("\\", "/")
+    next_start = min(eff_total, cut_ln + 1) if eff_total > 0 else (cut_ln + 1)
+    short_rel = disp_rel if len(disp_rel) <= 44 else os.path.basename(disp_rel)
+
+    def _fit_trailer(cap_b: int) -> str:
+        if mid_symbol:
+            g_str = ""
+            if mid_guards:
+                g_items = [
+                    f"L{int(g['line'])}:if {str(g.get('cond') or '')[:22]}->{g.get('action', 'ret')}"
+                    for g in mid_guards[:2]
+                ]
+                g_str = "; guards: " + ", ".join(g_items)
+            next_s = f" | next: {short_rel}:{next_start}-{eff_req_end}@lines"
+            cand = f"... [mid-symbol: {mid_symbol} at L{cut_ln}/{eff_total}L{g_str}{next_s}]"
+            if _utf8_len(cand) <= cap_b:
+                return cand
+            cand_no_g = f"... [mid-symbol: {mid_symbol} at L{cut_ln}/{eff_total}L{next_s}]"
+            if _utf8_len(cand_no_g) <= cap_b:
+                return cand_no_g
+            cand_min = f"... [mid-symbol: {mid_symbol} at L{cut_ln}/{eff_total}L]"
+            if _utf8_len(cand_min) <= cap_b:
+                return cand_min
+            return ace_common._truncate_utf8_head(cand_min, max(16, cap_b - 2), prefer_newline=False) + ".]"
+
+        if remaining_symbols:
+            first_sym = rem_entries[0][0]
+            prefix = f"... [snapped at L{cut_ln}/{eff_total}L; remaining: "
+            next_full = f" | next: {short_rel}:{next_start}-{eff_req_end}@lines or ::{first_sym}]"
+            next_compact = f" | next: ::{first_sym}]"
+            for tail in (next_full, next_compact, "]"):
+                avail_syms = cap_b - _utf8_len(prefix) - _utf8_len(tail)
+                if avail_syms < 8:
+                    continue
+                chosen_s: list[str] = []
+                used_s = 0
+                for idx_s, item_s in enumerate(remaining_symbols):
+                    left_after = len(remaining_symbols) - (idx_s + 1)
+                    more_s = f", +{left_after} more" if left_after > 0 else ""
+                    sep_s = ", " if chosen_s else ""
+                    need_s = _utf8_len(sep_s + item_s + more_s)
+                    if used_s + need_s <= avail_syms:
+                        chosen_s.append(item_s)
+                        used_s += _utf8_len(sep_s + item_s)
+                    else:
+                        if chosen_s:
+                            rem_n = len(remaining_symbols) - len(chosen_s)
+                            chosen_s.append(f"+{rem_n} more")
+                        break
+                if chosen_s:
+                    cand = prefix + ", ".join(chosen_s) + tail
+                    if _utf8_len(cand) <= cap_b:
+                        return cand
+            fallback_s = f"... [snapped at L{cut_ln}/{eff_total}L; +{len(remaining_symbols)} symbols]"
+            if _utf8_len(fallback_s) <= cap_b:
+                return fallback_s
+            return ace_common._truncate_utf8_head(fallback_s, max(16, cap_b - 2), prefer_newline=False) + ".]"
+
+        cand = f"... [budget-capped at L{cut_ln}/{eff_total}L; remaining: (trailing lines only)]"
+        if _utf8_len(cand) <= cap_b:
+            return cand
+        cand_short = f"... [budget-capped at L{cut_ln}/{eff_total}L]"
+        if _utf8_len(cand_short) <= cap_b:
+            return cand_short
+        return ace_common._truncate_utf8_head(cand_short, max(16, cap_b - 2), prefer_newline=False) + ".]"
+
+    trailer = _fit_trailer(trailer_reserve)
+
+    # Assemble body + trailer and enforce strict <= eff_budget UTF-8 bytes
+    body_lines = [ltxt for _, ltxt in numbered_lines[:final_count]]
+    body_text = "\n".join(body_lines)
+    out_text = f"{body_text}\n{trailer}" if body_text else trailer
+    while _utf8_len(out_text) > eff_budget and len(body_lines) > 1:
+        body_lines.pop()
+        final_count = len(body_lines)
+        cut_ln = int(numbered_lines[final_count - 1][0])
+        trailer = _fit_trailer(trailer_reserve)
+        body_text = "\n".join(body_lines)
+        out_text = f"{body_text}\n{trailer}"
+
+    if _utf8_len(out_text) > eff_budget:
+        max_body_b = max(16, eff_budget - _utf8_len(trailer) - 5)
+        if max_body_b >= 16 and body_text:
+            body_text = ace_common._truncate_utf8_head(body_text, max_body_b, prefer_newline=False) + "..."
+            out_text = f"{body_text}\n{trailer}"
+        if _utf8_len(out_text) > eff_budget:
+            out_text = ace_common._truncate_utf8_head(out_text, max(16, eff_budget - 3), prefer_newline=False) + "..."
+
+    return {
+        "text": out_text,
+        "cut_line": cut_ln,
+        "truncated": True,
+        "snapped": snapped,
+        "mid_symbol": mid_symbol,
+        "remaining_symbols": remaining_symbols,
+    }
 
 
 def parse_batch_item_spec(
@@ -4527,6 +5075,7 @@ def _extract_symbol_slice(
     *,
     display_rel: str | None = None,
     graph_engine: Any = None,
+    max_header_bytes: int | None = None,
 ) -> tuple[str, int, int, int]:
     rel = rel_path.replace("\\", "/")
     abs_p = repo_root / rel
@@ -4559,7 +5108,15 @@ def _extract_symbol_slice(
             total,
         )
     s_ln, e_ln, matched_qual = matches[0]
-    txt = read_with_breadcrumbs(repo_root, rel, s_ln, e_ln, cache=cache, display_rel=display_rel)
+    txt = read_with_breadcrumbs(
+        repo_root,
+        rel,
+        s_ln,
+        e_ln,
+        cache=cache,
+        display_rel=display_rel,
+        max_header_bytes=max_header_bytes,
+    )
     # Warm caller footer (strictly zero cold build!)
     if graph_engine is not None:
         qfn = getattr(graph_engine, "query_callers_if_warm", None)
@@ -4637,19 +5194,26 @@ def batch_read(
     cap = max(512, min(int(max_bytes or MAX_BATCH_BYTES), MAX_BATCH_BYTES))
 
     own_cache = False
+    use_checkout = False
     if cache is not None:
         eff_cache = cache
     elif db_path is not None:
         eff_cache = ContractCache(repo_root, db_path=db_path)
         own_cache = True
-    elif not ace_common.is_ephemeral_repo_path(repo_root):
-        reg = ace_common.get_hot_repo_registry()
-        eff_cache = reg.get_or_create(repo_root, "contract_cache", lambda: ContractCache(repo_root))
     else:
-        eff_cache = ContractCache(repo_root)
-        own_cache = True
+        eff_cache, own_cache = get_hot_contract_cache(repo_root)
+        use_checkout = not own_cache
+
+    cc_cm = (
+        ace_common.get_hot_repo_registry().checkout(repo_root, ace_common.SLOT_CONTRACT_CACHE)
+        if use_checkout
+        else contextlib.nullcontext(eff_cache)
+    )
 
     try:
+      with cc_cm as pinned_cc:
+        if pinned_cc is not None:
+            eff_cache = pinned_cc
         parsed = [parse_batch_item_spec(it, default_mode=default_mode, explicit_mode=explicit_mode) for it in (items or [])]
         resolved_items: list[tuple[dict[str, Any], Path | None, str]] = []
         code_rels: list[str] = []
@@ -4664,6 +5228,7 @@ def batch_read(
 
         valid_rels = [rel for (_it, ap, rel) in resolved_items if ap is not None]
         common_base = _compute_common_dir_prefix(valid_rels)
+        batch_hdr_cap = MAX_BATCH_HEADER_BYTES if len(resolved_items) >= 2 else None
 
         def _disp(rel: str) -> str:
             if common_base and rel.startswith(common_base):
@@ -4710,13 +5275,19 @@ def batch_read(
                     tl = len(raw_lines)
                     s_r = line_rng[0] if line_rng else 1
                     e_r = min(tl, line_rng[1]) if line_rng else min(tl, 120)
-                    full = read_with_breadcrumbs(repo_root, rel, s_r, e_r, cache=eff_cache, display_rel=d_rel)
-                    short = read_with_breadcrumbs(repo_root, rel, s_r, min(e_r, s_r + 24), cache=eff_cache, display_rel=d_rel)
+                    full = read_with_breadcrumbs(repo_root, rel, s_r, e_r, cache=eff_cache, display_rel=d_rel, max_header_bytes=batch_hdr_cap)
+                    short = read_with_breadcrumbs(repo_root, rel, s_r, min(e_r, s_r + 24), cache=eff_cache, display_rel=d_rel, max_header_bytes=batch_hdr_cap)
                     rendered.append({"idx": idx, "rel": rel, "d_rel": d_rel, "mode": "contract", "prio": 1, "tiers": [full, short], "total_lines": tl, "is_code": False})
             elif mode == "symbol":
                 sym = str(it.get("symbol", ""))
                 txt, s_ln, e_ln, tl = _extract_symbol_slice(
-                    repo_root, rel, sym, eff_cache, display_rel=d_rel, graph_engine=graph_engine,
+                    repo_root,
+                    rel,
+                    sym,
+                    eff_cache,
+                    display_rel=d_rel,
+                    graph_engine=graph_engine,
+                    max_header_bytes=batch_hdr_cap,
                 )
                 rendered.append({
                     "idx": idx, "rel": rel, "d_rel": d_rel, "mode": "symbol",
@@ -4727,7 +5298,15 @@ def batch_read(
             else:
                 s_ln = int(it.get("start", 1))
                 e_ln = int(it.get("end", s_ln + 60))
-                txt = read_with_breadcrumbs(repo_root, rel, s_ln, e_ln, cache=eff_cache, display_rel=d_rel)
+                txt = read_with_breadcrumbs(
+                    repo_root,
+                    rel,
+                    s_ln,
+                    e_ln,
+                    cache=eff_cache,
+                    display_rel=d_rel,
+                    max_header_bytes=batch_hdr_cap,
+                )
                 cdict_opt = None
                 if is_code:
                     try:
@@ -4776,6 +5355,7 @@ def batch_read(
         chosen = cur_texts()
         truncated_flags = [False] * len(rendered)
         downgraded_flags = [False] * len(rendered)
+        snapped_flags = [False] * len(rendered)
         if cur_total_bytes() > avail and rendered:
             n = len(rendered)
             min_floor = min(200, avail // max(1, n))
@@ -4815,49 +5395,104 @@ def batch_read(
                     continue
                 r = rendered[i]
                 lines = txt.splitlines()
+                hdr_line = lines[0] if lines else ""
+                hdr_b = _utf8_len(hdr_line + "\n") if hdr_line else 0
+
+                if r["mode"] == "lines":
+                    s0 = int(r.get("start", 1))
+                    e0 = int(r.get("end", r["total_lines"]))
+                    numbered: list[tuple[int, str]] = []
+                    cur_lno = s0
+                    for ln in lines[1:]:
+                        m_ln = re.match(r"^\s*(\d+):", ln)
+                        if m_ln:
+                            cur_lno = int(m_ln.group(1))
+                        numbered.append((cur_lno, ln))
+                        cur_lno += 1
+
+                    body_lim = b_lim - hdr_b
+                    # AST-boundary smart overflow downgrade only when budget is tiny (< 450 B)
+                    if r.get("is_code") and r.get("cdict") is not None and (b_lim < 450 or body_lim < 220):
+                        dg_footer = f"... [budget-downgraded->contract; read next: {r['rel']}:{s0}-{e0}@lines]"
+                        dg_budget = max(80, b_lim - _utf8_len(dg_footer) - 2)
+                        cdict = r["cdict"]
+                        card_pick = ""
+                        for lvl in (0, 1, 2):
+                            cand_card = format_contract_card(cdict, level=lvl, line_range=(s0, e0), display_rel=r["d_rel"])
+                            if _utf8_len(cand_card) <= dg_budget:
+                                card_pick = cand_card
+                                break
+                            if lvl == 2:
+                                card_pick = ace_common._truncate_utf8_head(cand_card, dg_budget, prefer_newline=True)
+                        cand = f"{card_pick}\n{dg_footer}"
+                        if _utf8_len(cand) > b_lim:
+                            cand = ace_common._truncate_utf8_head(cand, max(48, b_lim - 3), prefer_newline=False) + "..."
+                        chosen[i] = cand
+                        truncated_flags[i] = True
+                        downgraded_flags[i] = True
+                        continue
+
+                    snap_res = snap_lines_to_ast_boundary(
+                        numbered,
+                        s0,
+                        e0,
+                        r["total_lines"],
+                        max(64, body_lim),
+                        r.get("cdict"),
+                        r["rel"],
+                    )
+                    # If unsnapped and severely starved (< 10 emitted lines on code file), downgrade to contract card
+                    emitted_cnt = max(0, snap_res["cut_line"] - s0 + 1) if numbered else 0
+                    if (
+                        r.get("is_code")
+                        and r.get("cdict") is not None
+                        and not snap_res["snapped"]
+                        and emitted_cnt < 10
+                    ):
+                        dg_footer = f"... [budget-downgraded->contract; read next: {r['rel']}:{s0}-{e0}@lines]"
+                        dg_budget = max(80, b_lim - _utf8_len(dg_footer) - 2)
+                        cdict = r["cdict"]
+                        card_pick = ""
+                        for lvl in (0, 1, 2):
+                            cand_card = format_contract_card(cdict, level=lvl, line_range=(s0, e0), display_rel=r["d_rel"])
+                            if _utf8_len(cand_card) <= dg_budget:
+                                card_pick = cand_card
+                                break
+                            if lvl == 2:
+                                card_pick = ace_common._truncate_utf8_head(cand_card, dg_budget, prefer_newline=True)
+                        cand = f"{card_pick}\n{dg_footer}"
+                        if _utf8_len(cand) > b_lim:
+                            cand = ace_common._truncate_utf8_head(cand, max(48, b_lim - 3), prefer_newline=False) + "..."
+                        chosen[i] = cand
+                        truncated_flags[i] = True
+                        downgraded_flags[i] = True
+                        continue
+
+                    cand = f"{hdr_line}\n{snap_res['text']}" if hdr_line else snap_res["text"]
+                    if _utf8_len(cand) > b_lim:
+                        cand = ace_common._truncate_utf8_head(cand, max(48, b_lim - 3), prefer_newline=False) + "..."
+                    chosen[i] = cand
+                    truncated_flags[i] = bool(snap_res["truncated"])
+                    snapped_flags[i] = bool(snap_res["snapped"])
+                    continue
+
                 footer_tpl = f"... [budget-capped {r['d_rel']} ({r['total_lines']}L); read next slice explicitly]"
                 foot_b = _utf8_len(footer_tpl) + 1
                 kept = [lines[0]] if lines else []
                 used = _utf8_len(kept[0] + "\n") if kept else 0
                 last_ln_seen = r.get("start", 1)
-                kept_code_lines = 0
                 for ln in lines[1:]:
                     lb = _utf8_len(ln + "\n")
                     if used + lb + foot_b > b_lim:
                         break
                     kept.append(ln)
                     used += lb
-                    kept_code_lines += 1
                     m_ln = re.match(r"^\s*(\d+):", ln)
                     if m_ln:
                         last_ln_seen = int(m_ln.group(1))
 
-                # AST-boundary smart overflow downgrade: if a `lines` slice on a code file would
-                # be truncated to < 15 lines or < 450 B, replace with guard-enriched contract card!
-                if r["mode"] == "lines" and r.get("is_code") and r.get("cdict") is not None and (kept_code_lines < 15 or b_lim < 450):
-                    s0 = int(r.get("start", 1))
-                    e0 = int(r.get("end", r["total_lines"]))
-                    dg_footer = f"... [budget-downgraded->contract; read next: {r['rel']}:{s0}-{e0}@lines]"
-                    dg_budget = max(80, b_lim - _utf8_len(dg_footer) - 2)
-                    cdict = r["cdict"]
-                    card_pick = ""
-                    for lvl in (0, 1, 2):
-                        cand_card = format_contract_card(cdict, level=lvl, line_range=(s0, e0), display_rel=r["d_rel"])
-                        if _utf8_len(cand_card) <= dg_budget:
-                            card_pick = cand_card
-                            break
-                        if lvl == 2:
-                            card_pick = ace_common._truncate_utf8_head(cand_card, dg_budget, prefer_newline=True)
-                    cand = f"{card_pick}\n{dg_footer}"
-                    if _utf8_len(cand) > b_lim:
-                        cand = ace_common._truncate_utf8_head(cand, max(48, b_lim - 3), prefer_newline=False) + "..."
-                    chosen[i] = cand
-                    truncated_flags[i] = True
-                    downgraded_flags[i] = True
-                    continue
-
                 truncated_flags[i] = True
-                if r["mode"] in ("lines", "symbol") and r["total_lines"] > 0:
+                if r["mode"] == "symbol" and r["total_lines"] > 0:
                     footer = f"... [budget-capped at L{last_ln_seen} of {r['total_lines']}L; next: {r['rel']}:{last_ln_seen+1}-{r.get('end', r['total_lines'])}@lines]"
                 else:
                     footer = footer_tpl
@@ -4882,6 +5517,7 @@ def batch_read(
             "items_compacted": sum(1 for i in range(len(rendered)) if tier_idx[i] > 0 and not truncated_flags[i]),
             "items_truncated": sum(1 for f in truncated_flags if f),
             "items_downgraded": sum(1 for f in downgraded_flags if f),
+            "items_snapped": sum(1 for f in snapped_flags if f),
             "per_item_meta": [
                 {
                     "rel": rendered[i]["rel"],
@@ -4889,6 +5525,7 @@ def batch_read(
                     "tier": tier_idx[i],
                     "truncated": truncated_flags[i],
                     "downgraded": downgraded_flags[i],
+                    "snapped": snapped_flags[i],
                     "total_lines": rendered[i]["total_lines"],
                 }
                 for i in range(len(rendered))
@@ -5090,16 +5727,14 @@ def batch_grep(
     # Resolve hot or scoped ContractCache so [Class.method(Ls-Le)] tags are ALWAYS live!
     eff_cache = contract_cache if contract_cache is not None else cache
     own_cache = False
+    use_checkout = False
     if eff_cache is None:
         if contracts_db_path is not None:
             eff_cache = ContractCache(repo_root, db_path=contracts_db_path)
             own_cache = True
-        elif not ace_common.is_ephemeral_repo_path(repo_root):
-            reg = ace_common.get_hot_repo_registry()
-            eff_cache = reg.get_or_create(repo_root, "contract_cache", lambda: ContractCache(repo_root))
         else:
-            eff_cache = ContractCache(repo_root)
-            own_cache = True
+            eff_cache, own_cache = get_hot_contract_cache(repo_root)
+            use_checkout = not own_cache
 
     eff_engine = fts_engine
     if eff_engine is None and fts is not None:
@@ -5111,13 +5746,22 @@ def batch_grep(
             reg = ace_common.get_hot_repo_registry()
             eff_engine = reg.get_or_create(
                 repo_root,
-                "fts_engine",
+                ace_common.SLOT_FTS_ENGINE,
                 lambda: ace_fts.AceFtsEngine(str(cdir), str(cdir / "ace_state.db")),
             )
         else:
             eff_engine = ace_fts.AceFtsEngine(str(cdir), str(cdir / "ace_state.db"))
 
+    cc_cm = (
+        ace_common.get_hot_repo_registry().checkout(repo_root, ace_common.SLOT_CONTRACT_CACHE)
+        if use_checkout
+        else contextlib.nullcontext(eff_cache)
+    )
+
     try:
+      with cc_cm as pinned_cc:
+        if pinned_cc is not None:
+            eff_cache = pinned_cc
         parsed_q: list[dict[str, Any]] = []
         for q in (queries or []):
             if isinstance(q, str):
@@ -5187,10 +5831,8 @@ def batch_grep(
         def _fmt_hit(rel: str, ln_no: int, snip: str, is_cmt: bool) -> str:
             enc = ""
             if eff_cache is not None:
-                with eff_cache._mem_lock:
-                    hit_c = eff_cache.mem_cache.get(rel)
-                if hit_c is not None:
-                    cd = hit_c[2]
+                cd = eff_cache.get_cached_contract_mem(rel)
+                if cd is not None:
                     es, _, _ = find_enclosing_symbols(cd, ln_no, ln_no)
                     if es and es[0] != "<top-level>":
                         enc = f" [{es[0]}]"
@@ -5443,9 +6085,84 @@ def _scan_java_mixins_fallback(raw: bytes, rel: str) -> list[dict[str, Any]]:
     return results
 
 
-def scan_java_mixins(java_files: list[Path] | list[tuple[str, Path]], repo_root: Path) -> list[dict[str, Any]]:
+_OTHER_MIXIN_HOOK_ANNS: tuple[str, ...] = (
+    "ModifyArg",
+    "ModifyArgs",
+    "ModifyVariable",
+    "ModifyConstant",
+    "ModifyExpressionValue",
+    "WrapOperation",
+    "WrapWithCondition",
+    "Accessor",
+    "Invoker",
+)
+
+
+def _extract_mixin_hook_entry(
+    cls_dict: dict[str, Any],
+    rel_path: str,
+    targets: list[str],
+) -> dict[str, Any]:
+    """Build exact per-mixin AST hook counts from a ContractCache class dict.
+
+    Strictly separates Mixin `@Overwrite` from Java `@Override` and splits `@Shadow`
+    into `Shadow_fields` and `Shadow_methods`.
+    """
+    ann_c = cls_dict.get("ann_counts") or {}
+    sh = ann_c.get("Shadow") or {}
+    shadow_f = int(sh.get("fields", 0))
+    shadow_m = int(sh.get("methods", 0))
+    overwrite = int((ann_c.get("Overwrite") or {}).get("total", 0))
+    inject = int((ann_c.get("Inject") or {}).get("total", 0))
+    redirect = int((ann_c.get("Redirect") or {}).get("total", 0))
+    override = int((ann_c.get("Override") or {}).get("total", 0))
+    accessor = int((ann_c.get("Accessor") or {}).get("total", 0))
+    invoker = int((ann_c.get("Invoker") or {}).get("total", 0))
+    unique = int((ann_c.get("Unique") or {}).get("total", 0))
+    other_hooks = sum(int((ann_c.get(a) or {}).get("total", 0)) for a in _OTHER_MIXIN_HOOK_ANNS)
+    total_hooks = overwrite + inject + redirect + other_hooks
+
+    methods_map: dict[str, list[str]] = {}
+    for m in cls_dict.get("methods") or []:
+        mname = str(m.get("name") or "")
+        if not mname:
+            continue
+        anns = [str(a) for a in (m.get("ann_names") or []) if a]
+        if mname not in methods_map:
+            methods_map[mname] = list(dict.fromkeys(anns))
+        else:
+            existing = methods_map[mname]
+            for a in anns:
+                if a not in existing:
+                    existing.append(a)
+
+    return {
+        "rel_path": rel_path,
+        "targets": list(targets),
+        "Shadow_fields": shadow_f,
+        "Shadow_methods": shadow_m,
+        "Overwrite": overwrite,
+        "Inject": inject,
+        "Redirect": redirect,
+        "Override": override,
+        "Accessor": accessor,
+        "Invoker": invoker,
+        "Unique": unique,
+        "other_hooks": other_hooks,
+        "total_hooks": total_hooks,
+        "methods": methods_map,
+    }
+
+
+def scan_java_mixins(
+    java_files: list[Path] | list[tuple[str, Path]],
+    repo_root: Path,
+    *,
+    cache: ContractCache | None = None,
+) -> list[dict[str, Any]]:
     """Find EVERY @Mixin class on disk (top-level AND nested $Inner) via Tree-sitter Java AST,
-    with clean comment-stripped lexical fallback when tree_sitter is unavailable (113/113 parity).
+    with clean comment-stripped lexical fallback when tree_sitter is unavailable.
+    When `cache` is provided, enriches each entry with exact AST hook summary counts.
     """
     parser = ace_common.get_ts_parser("java")
     results: list[dict[str, Any]] = []
@@ -5502,52 +6219,298 @@ def scan_java_mixins(java_files: list[Path] | list[tuple[str, Path]], repo_root:
                     _visit(ch, outer)
 
         _visit(root)
+
+    if cache is not None and results:
+        mixin_rels = sorted({r["rel_path"] for r in results})
+        batch = cache.get_batch_contracts(mixin_rels)
+        for item in results:
+            pair = batch.get(item["rel_path"])
+            if not pair:
+                continue
+            cd = pair[0]
+            fq_dot = item["fqn"].replace("$", ".")
+            simple = item["fqn"].split(".")[-1].split("$")[-1]
+            cls_match = None
+            for cls in cd.get("classes") or []:
+                cfq = str(cls.get("fqcn") or "").replace("$", ".")
+                if cfq == fq_dot:
+                    cls_match = cls
+                    break
+            if cls_match is None:
+                for cls in cd.get("classes") or []:
+                    if cls.get("name") == simple and cls.get("mixin_badge"):
+                        cls_match = cls
+                        break
+            if cls_match is not None:
+                item["hooks"] = _extract_mixin_hook_entry(cls_match, item["rel_path"], item.get("targets") or [])
     return results
 
 
+def _resolve_java_str_expr(expr_txt: str, str_consts: dict[str, str], param_name: str = "") -> tuple[str, bool]:
+    """Resolve simple Java string/constant concatenation expressions.
+
+    Returns `(prefix_str, uses_param)`. Handles `"foo." + k`, `CONST + k`, `"a." + "b." + k`.
+    """
+    parts = [p.strip() for p in re.split(r"\+", expr_txt.strip()) if p.strip()]
+    if not parts:
+        return "", False
+    out_segs: list[str] = []
+    uses_param = False
+    for p in parts:
+        if param_name and p == param_name:
+            uses_param = True
+            continue
+        m_lit = re.match(r'^"([^"\r\n]*)"$', p)
+        if m_lit:
+            out_segs.append(m_lit.group(1))
+        elif p in str_consts:
+            out_segs.append(str_consts[p])
+        else:
+            # Unresolved dynamic piece
+            if not uses_param:
+                return "", False
+    return "".join(out_segs), uses_param
+
+
 def _parse_mixin_plugin(plugin_path: Path, repo_root: Path) -> dict[str, Any]:
-    txt = plugin_path.read_text(encoding="utf-8", errors="replace")
-    rel = _norm_rel(plugin_path, repo_root)
-    families: dict[str, list[str]] = {}
-    for m in re.finditer(r"String\[\]\[\]\s+(\w+)\s*=\s*\{([^;]+)\}", txt):
-        fname = m.group(1)
-        ids = re.findall(r'\{\s*"([^"]+)"\s*,\s*"([^"]+)"\s*\}', m.group(2))
-        families[fname] = [f"{a}({b})" for a, b in ids]
+    """Generic AST-driven Java `IMixinConfigPlugin` parser (Tree-sitter primary + regex fallback).
 
-    cond_rules: list[dict[str, Any]] = []
+    Zero hardcoded property prefixes, zero hardcoded helper names, zero hardcoded config classes.
+    Extracts exact `System.getProperty`/`Boolean.getBoolean`/`Integer.getInteger` prefixes & keys
+    from helper method bodies, `shouldApplyMixin`/`getMixins`/`onLoad` guard branches, mod-ID tables,
+    referenced config files, and explicit exemption lists.
+    """
+    raw = plugin_path.read_bytes()
+    txt = raw.decode("utf-8", errors="replace")
+    clean_txt = _strip_c_comments_preserve_lines(txt)
     plines = txt.splitlines()
-    for i, ln in enumerate(plines):
-        if "simple.equals(" in ln and "!simple.equals(" not in ln:
-            mnames = re.findall(r'simple\.equals\("([^"]+)"\)', ln)
-            window = "\n".join(plines[i : min(len(plines), i + 4)])
-            next_branch = window.find("else if", 10)
-            if next_branch > 0:
-                window = window[:next_branch]
-            prop_m = re.search(r'off\("([^"]+)"\)', window)
-            fam_m = re.search(r'firstPresent\((\w+)\)', window)
-            if mnames and (prop_m or fam_m):
-                cond_rules.append({
-                    "mixins": mnames,
-                    "sys_prop": f"-Dengine.{prop_m.group(1)}=false" if prop_m else "",
-                    "mod_family": fam_m.group(1) if fam_m else "",
-                })
+    rel = _norm_rel(plugin_path, repo_root)
 
-    exempt = re.findall(r'!simple\.equals\("([^"]+)"\)', txt)
-    settings_flag = re.findall(r'\\?"(\w+)\\?":\s*false', txt)
-    has_rules_cfg = "MixinRulesConfig" in txt
+    class_name = plugin_path.stem
+    str_consts: dict[str, str] = {}
+    helper_prefixes: dict[str, tuple[str, str]] = {}  # method_name -> (prop_prefix, trigger_val)
+    direct_sysprops: list[str] = []
+    seen_sysprops: set[str] = set()
+    families: dict[str, list[str]] = {}
+    guard_methods: list[str] = []
+    method_bodies: dict[str, str] = {}
+
+    def _add_sysprop(key: str, default_val: str = "") -> None:
+        k = key.strip()
+        if not k or k in seen_sysprops or k in ("os.name", "java.version", "user.home", "user.dir"):
+            return
+        seen_sysprops.add(k)
+        direct_sysprops.append(f"-D{k}={default_val}" if default_val else f"-D{k}")
+
+    def _inspect_helper_body(mname: str, param_names: list[str], body_txt: str) -> None:
+        # Look for System.getProperty(...) / Boolean.getBoolean(...) / Integer.getInteger(...)
+        for m_call in re.finditer(
+            r"""(System\.getProperty|Boolean\.getBoolean|Integer\.getInteger|Long\.getLong)\s*\(([^()]{1,180})\)""",
+            body_txt,
+        ):
+            api = m_call.group(1)
+            arg0 = m_call.group(2).split(",", 1)[0].strip()
+            # Direct string literal key
+            m_lit = re.match(r'^"([^"\r\n]{2,80})"$', arg0)
+            if m_lit:
+                _add_sysprop(m_lit.group(1))
+                continue
+            # Dynamic concatenation with a String parameter -> helper prefix!
+            for pname in param_names:
+                pref, uses_p = _resolve_java_str_expr(arg0, str_consts, pname)
+                if uses_p and pref:
+                    # Infer expected trigger value from helper body comparison
+                    trig = ""
+                    if re.search(r'"false"\s*\.equals(?:IgnoreCase)?\s*\(', body_txt) or re.search(r'\.equals(?:IgnoreCase)?\s*\(\s*"false"\s*\)', body_txt):
+                        trig = "false"
+                    elif api == "Boolean.getBoolean" or re.search(r'"true"\s*\.equals(?:IgnoreCase)?\s*\(', body_txt) or re.search(r'\.equals(?:IgnoreCase)?\s*\(\s*"true"\s*\)', body_txt):
+                        trig = "true"
+                    helper_prefixes[mname] = (pref, trig)
+                    break
+
+    parser = ace_common.get_ts_parser("java")
+    if parser is not None:
+        try:
+            tree = parser.parse(raw)
+            root = tree.root_node
+            stack = [root]
+            while stack:
+                nd = stack.pop()
+                t = nd.type
+                if t == "class_declaration":
+                    nm_nd = nd.child_by_field_name("name")
+                    if nm_nd is not None and class_name == plugin_path.stem:
+                        class_name = _node_text(raw, nm_nd)
+                elif t == "field_declaration":
+                    ft_nd = nd.child_by_field_name("type")
+                    ft_txt = _compact_ws(_node_text(raw, ft_nd)) if ft_nd is not None else ""
+                    for dec in [c for c in nd.children if c.type == "variable_declarator"]:
+                        dn = dec.child_by_field_name("name")
+                        dv = dec.child_by_field_name("value")
+                        if dn is None or dv is None:
+                            continue
+                        fname = _node_text(raw, dn)
+                        vtxt = _node_text(raw, dv).strip()
+                        if ft_txt == "String":
+                            m_s = re.match(r'^"([^"\r\n]*)"$', vtxt)
+                            if m_s:
+                                str_consts[fname] = m_s.group(1)
+                        elif "String[][]" in ft_txt:
+                            ids = re.findall(r'\{\s*"([^"]+)"\s*,\s*"([^"]+)"\s*\}', vtxt)
+                            if ids:
+                                families[fname] = [f"{a}({b})" for a, b in ids]
+                        elif "String[]" in ft_txt or "Set<" in ft_txt or "List<" in ft_txt:
+                            lits = re.findall(r'"([A-Za-z0-9_.-]{2,48})"', vtxt)
+                            if lits and any(k in fname.lower() for k in ("mod", "compat", "family", "conflict", "disable", "shader")):
+                                families[fname] = lits[:16]
+                elif t == "method_declaration":
+                    mn = nd.child_by_field_name("name")
+                    mp = nd.child_by_field_name("parameters")
+                    mb = nd.child_by_field_name("body")
+                    if mn is not None and mb is not None:
+                        mname = _node_text(raw, mn)
+                        btxt = _strip_c_comments_preserve_lines(_node_text(raw, mb))
+                        method_bodies[mname] = btxt
+                        if mname in ("shouldApplyMixin", "getMixins", "onLoad", "acceptTargets", "preApply", "postApply"):
+                            guard_methods.append(mname)
+                        pnames: list[str] = []
+                        if mp is not None:
+                            for pch in mp.children:
+                                if pch.type == "formal_parameter":
+                                    p_n = pch.child_by_field_name("name")
+                                    if p_n is not None:
+                                        pnames.append(_node_text(raw, p_n))
+                        _inspect_helper_body(mname, pnames, btxt)
+                for ch in reversed(nd.children):
+                    if ch.is_named:
+                        stack.append(ch)
+        except Exception:
+            pass
+
+    # Fallback / supplement regex scans (guarantees parity when tree_sitter=None)
+    for m_sc in re.finditer(r'\bstatic\s+final\s+String\s+([A-Za-z_]\w*)\s*=\s*"([^"\r\n]*)"\s*;', clean_txt):
+        str_consts.setdefault(m_sc.group(1), m_sc.group(2))
+    for m_fam in re.finditer(r"String\[\]\[\]\s+(\w+)\s*=\s*\{([^;]+)\}", clean_txt):
+        fname = m_fam.group(1)
+        if fname not in families:
+            ids = re.findall(r'\{\s*"([^"]+)"\s*,\s*"([^"]+)"\s*\}', m_fam.group(2))
+            if ids:
+                families[fname] = [f"{a}({b})" for a, b in ids]
+    if not method_bodies:
+        clean_lines = clean_txt.splitlines()
+        m_sig_re = re.compile(r"(?:public|protected|private|static|final|\s)+\s+[A-Za-z0-9_<>\[\]]+\s+([A-Za-z_]\w*)\s*\(([^)]*)\)\s*\{")
+        for idx_l, cln in enumerate(clean_lines):
+            mm = m_sig_re.search(cln)
+            if not mm:
+                continue
+            mname = mm.group(1)
+            if mname in ("if", "for", "while", "switch", "catch", "synchronized"):
+                continue
+            end_l = _find_brace_end_lines(clean_lines, idx_l)
+            btxt = "\n".join(clean_lines[idx_l:end_l])
+            method_bodies[mname] = btxt
+            if mname in ("shouldApplyMixin", "getMixins", "onLoad", "acceptTargets", "preApply", "postApply") and mname not in guard_methods:
+                guard_methods.append(mname)
+            pnames = [seg.strip().split()[-1] for seg in mm.group(2).split(",") if seg.strip()]
+            _inspect_helper_body(mname, pnames, btxt)
+
+    # Also capture any direct System.getProperty / Boolean.getBoolean literals across the whole plugin
+    for m_sp in re.finditer(
+        r'(?:System\.getProperty|Boolean\.getBoolean|Integer\.getInteger)\s*\(\s*"([^"\r\n]{2,80})"(?:\s*,\s*"([^"\r\n]{0,20})")?\s*\)',
+        clean_txt,
+    ):
+        _add_sysprop(m_sp.group(1), m_sp.group(2) or "")
+
+    # Extract conditional mixin guard rules generically from shouldApplyMixin / getMixins / plugin text
+    cond_rules: list[dict[str, Any]] = []
+    seen_rules: set[tuple[tuple[str, ...], str, str]] = set()
+    scan_text = method_bodies.get("shouldApplyMixin") or clean_txt
+    scan_lines = scan_text.splitlines()
+    helper_names_pat = "|".join(re.escape(h) for h in sorted(helper_prefixes.keys(), key=len, reverse=True)) if helper_prefixes else ""
+
+    for i, ln in enumerate(scan_lines):
+        # Match mixin name tests: `.equals("Foo")`, `.endsWith("Foo")`, `case "Foo":`
+        if ".equals(" in ln or ".endsWith(" in ln or "case " in ln:
+            # Exclude negated exemptions like `!simple.equals("Foo")`
+            clean_mnames: list[str] = []
+            for m_eq in re.finditer(r'(!?)\s*\b[A-Za-z_]\w*\.(?:equals|endsWith)\s*\(\s*"([^"]+)"\s*\)', ln):
+                if m_eq.group(1) != "!":
+                    clean_mnames.append(m_eq.group(2))
+            for m_cs in re.finditer(r'\bcase\s+"([^"]+)"\s*:', ln):
+                clean_mnames.append(m_cs.group(1))
+            mnames = list(dict.fromkeys(clean_mnames))
+            if not mnames:
+                continue
+
+            window = "\n".join(scan_lines[i : min(len(scan_lines), i + 6)])
+            first_nl = window.find("\n")
+            if first_nl > 0:
+                next_branch = window.find("else if", first_nl + 1)
+                if next_branch > 0:
+                    window = window[:next_branch]
+
+            sys_prop_str = ""
+            if helper_names_pat:
+                m_h = re.search(rf'\b({helper_names_pat})\s*\(\s*"([^"\r\n]+)"\s*\)', window)
+                if m_h:
+                    pref, trig = helper_prefixes[m_h.group(1)]
+                    arg_k = m_h.group(2)
+                    sys_prop_str = f"-D{pref}{arg_k}={trig}" if trig else f"-D{pref}{arg_k}"
+            if not sys_prop_str:
+                m_direct = re.search(
+                    r'(?:System\.getProperty|Boolean\.getBoolean)\s*\(\s*"([^"\r\n]{2,80})"',
+                    window,
+                )
+                if m_direct:
+                    sys_prop_str = f"-D{m_direct.group(1)}"
+
+            mod_fam = ""
+            m_fam_ref = re.search(r'\b(?:firstPresent|isAnyModLoaded|hasAnyMod|isLoaded)\s*\(\s*(\w+)\s*\)', window)
+            if m_fam_ref:
+                mod_fam = m_fam_ref.group(1)
+            else:
+                m_mod_id = re.search(r'\b(?:isModLoaded|getModFileById|isLoaded)\s*\(\s*"([^"]+)"\s*\)', window)
+                if m_mod_id:
+                    mod_fam = m_mod_id.group(1)
+
+            if sys_prop_str or mod_fam:
+                rk = (tuple(mnames), sys_prop_str, mod_fam)
+                if rk not in seen_rules:
+                    seen_rules.add(rk)
+                    cond_rules.append({
+                        "mixins": mnames,
+                        "sys_prop": sys_prop_str,
+                        "mod_family": mod_fam,
+                    })
+
+    # Exemptions (`!ident.equals("X")` or `!ident.endsWith("X")`)
+    exempt = list(dict.fromkeys(re.findall(r'!\s*[A-Za-z_]\w*\.(?:equals|endsWith)\s*\(\s*"([^"]+)"\s*\)', clean_txt)))
+    # Generic JSON/config toggle flag detection
+    settings_flag = re.findall(r'\\?"([A-Za-z_][A-Za-z0-9_]{2,32})\\?":\s*false', clean_txt)
+    # Generic config file references (e.g. *.properties, *.json, mods.toml, fabric.mod.json)
+    cfg_files = list(dict.fromkeys(re.findall(r'"([A-Za-z0-9_./-]+\.(?:properties|json|toml|cfg|conf|yml|yaml))"', clean_txt)))[:8]
+    cfg_classes = list(dict.fromkeys(re.findall(r'\b([A-Z][A-Za-z0-9_]*(?:Config|Rules|Settings|Options))\b', clean_txt)))
+    cfg_classes = [c for c in cfg_classes if c != class_name][:4]
+    ext_cfg_parts = cfg_classes + ([f"({', '.join(cfg_files[:4])})"] if cfg_files else [])
+
     return {
+        "class_name": class_name,
         "rel_path": rel,
         "lines": len(plines),
+        "guard_methods": guard_methods,
+        "sys_prop_prefixes": {k: {"prefix": v[0], "trigger": v[1]} for k, v in sorted(helper_prefixes.items())},
+        "sys_props": direct_sysprops[:16],
         "families": families,
         "conditional_mixins": cond_rules,
         "engine_toggle_flag": settings_flag[0] if settings_flag else "",
         "engine_exempt_mixins": exempt,
-        "external_rules_config": "MixinRulesConfig (mixins.properties + mod metadata options)" if has_rules_cfg else "",
+        "config_files": cfg_files,
+        "external_rules_config": " ".join(ext_cfg_parts),
     }
 
 
 def _parse_polyglot_manifests(files: list[Path], repo_root: Path) -> dict[str, Any]:
-    """Parse root + nested (depth <= 2) polyglot monorepo manifests."""
+    """Parse root + nested (depth <= 2) polyglot monorepo manifests and workspace dependency edges."""
     out: dict[str, Any] = {}
     workspaces: list[dict[str, Any]] = []
     csproj_list: list[dict[str, Any]] = []
@@ -5568,17 +6531,33 @@ def _parse_polyglot_manifests(files: list[Path], repo_root: Path) -> dict[str, A
                     k, v = s.split("=", 1)
                     props[k.strip()] = v.strip()
             out["gradle_properties"] = {"rel_path": rel, "props": props}
-        elif nm in ("build.gradle", "build.gradle.kts") and is_root:
+        elif nm in ("settings.gradle", "settings.gradle.kts") and is_root:
+            txt = f.read_text(encoding="utf-8", errors="replace")
+            rp_m = re.search(r'rootProject\.name\s*=\s*["\']([^"\']+)["\']', txt)
+            inc_mods: list[str] = []
+            for m_inc in re.finditer(r'\binclude\s*\(?([^)\r\n]+)\)?', txt):
+                for mod in re.findall(r'["\']([^"\']+)["\']', m_inc.group(1)):
+                    if mod not in inc_mods:
+                        inc_mods.append(mod)
+            out["settings_gradle"] = {
+                "rel_path": rel,
+                "root_project": rp_m.group(1) if rp_m else "",
+                "subprojects": inc_mods[:24],
+            }
+            for sm in inc_mods[:16]:
+                workspaces.append({"kind": "gradle", "rel_path": sm.lstrip(":").replace(":", "/"), "name": sm})
+        elif nm in ("build.gradle", "build.gradle.kts") and depth <= 2:
             txt = f.read_text(encoding="utf-8", errors="replace")
             rel_m = re.search(r"options\.release(?:\.set\s*\(|\s*=\s*)(\d+)", txt)
             mc_cfgs = re.findall(r'mixinConfig\s*\(?\s*"([^"]+)"', txt)
             aw_m = re.search(r'accessWidenerPath\s*=\s*file\("([^"]+)"\)', txt)
             tasks = re.findall(r'tasks\.register(?:<JavaExec>)?\s*\(\s*"([^"]+)"[^)]*\)[\s\S]{0,220}?mainClass(?:\.set)?\s*[=(]\s*"([^"]+)"', txt)
-            map_entries = re.findall(r'(\w+)\s*:\s*"(dev\.[^"]+Check)"', txt)
+            map_entries = re.findall(r'\b([A-Za-z_]\w*)\s*:\s*"([A-Za-z_][\w.]*(?:Check|Validator|Verify|Test|Main))"', txt)
+            proj_deps = list(dict.fromkeys(re.findall(r'project\s*\(\s*["\']([^"\']+)["\']\s*\)', txt)))[:12]
             all_tasks = {t: cls for t, cls in tasks}
             for t, cls in map_entries:
                 all_tasks[t] = cls
-            out["build_gradle"] = {
+            entry = {
                 "rel_path": rel,
                 "lines": len(txt.splitlines()),
                 "java_release": int(rel_m.group(1)) if rel_m else None,
@@ -5586,17 +6565,28 @@ def _parse_polyglot_manifests(files: list[Path], repo_root: Path) -> dict[str, A
                 "access_widener": aw_m.group(1) if aw_m else "",
                 "test_tasks_count": len(all_tasks),
                 "test_tasks": all_tasks,
+                "project_deps": proj_deps,
             }
+            if is_root:
+                out["build_gradle"] = entry
+            else:
+                workspaces.append({"kind": "gradle", "rel_path": rel, "name": f.parent.name, "deps": proj_deps})
         elif nm == "pom.xml" and depth <= 2:
             txt = f.read_text(encoding="utf-8", errors="replace")
             aid = re.search(r"<artifactId>([^<]+)</artifactId>", txt)
             ver = re.search(r"<version>([^<]+)</version>", txt)
-            entry = {"rel_path": rel, "artifactId": aid.group(1).strip() if aid else "", "version": ver.group(1).strip() if ver else ""}
+            mods = re.findall(r"<module>([^<]+)</module>", txt)[:16]
+            entry = {
+                "rel_path": rel,
+                "artifactId": aid.group(1).strip() if aid else "",
+                "version": ver.group(1).strip() if ver else "",
+                "modules": mods,
+            }
             if is_root:
                 out["pom_xml"] = entry
             else:
                 workspaces.append({"kind": "maven", **entry})
-        elif nm == "mods.toml" and rel.startswith("src/main/"):
+        elif nm in ("mods.toml", "neoforge.mods.toml") and ("src/" in rel or depth <= 3):
             txt = f.read_text(encoding="utf-8", errors="replace")
             mod_id_m = re.search(r'modId\s*=\s*"([^"]+)"', txt)
             loader_m = re.search(r'loaderVersion\s*=\s*"([^"]+)"', txt)
@@ -5610,23 +6600,46 @@ def _parse_polyglot_manifests(files: list[Path], repo_root: Path) -> dict[str, A
                 "loaderVersion": loader_m.group(1) if loader_m else "",
                 "dependencies": deps,
             }
+        elif nm == "fabric.mod.json" and ("src/" in rel or depth <= 3):
+            try:
+                fj = json.loads(f.read_text(encoding="utf-8", errors="replace"))
+            except Exception:
+                continue
+            if isinstance(fj, dict):
+                out["fabric_mod_json"] = {
+                    "rel_path": rel,
+                    "id": str(fj.get("id") or ""),
+                    "version": str(fj.get("version") or ""),
+                    "mixins": [m if isinstance(m, str) else str(m.get("config") or "") for m in (fj.get("mixins") or [])][:8],
+                }
         elif nm == "package.json" and depth <= 2:
             try:
                 j = json.loads(f.read_text(encoding="utf-8", errors="replace"))
             except Exception:
                 continue
+            ws_raw = j.get("workspaces")
+            ws_list: list[str] = []
+            if isinstance(ws_raw, list):
+                ws_list = [str(x) for x in ws_raw[:16]]
+            elif isinstance(ws_raw, dict) and isinstance(ws_raw.get("packages"), list):
+                ws_list = [str(x) for x in ws_raw["packages"][:16]]
+            deps_all = dict(j.get("dependencies") or {})
+            deps_all.update(j.get("devDependencies") or {})
+            ws_deps = [k for k, v in deps_all.items() if isinstance(v, str) and v.startswith(("workspace:", "file:"))][:12]
             entry = {
                 "rel_path": rel,
                 "name": j.get("name", ""),
                 "version": j.get("version", ""),
                 "scripts": list((j.get("scripts") or {}).keys())[:12],
+                "workspaces": ws_list,
+                "workspace_deps": ws_deps,
                 "deps_count": len(j.get("dependencies") or {}),
                 "dev_deps_count": len(j.get("devDependencies") or {}),
             }
             if is_root:
                 out["package_json"] = entry
             else:
-                workspaces.append({"kind": "npm", "rel_path": rel, "name": entry["name"], "scripts": entry["scripts"][:6]})
+                workspaces.append({"kind": "npm", "rel_path": rel, "name": entry["name"], "scripts": entry["scripts"][:6], "deps": ws_deps})
         elif nm in ("tsconfig.json", "jsconfig.json") and depth <= 2:
             raw_tc = _strip_c_comments_preserve_lines(f.read_text(encoding="utf-8", errors="replace"))
             raw_tc = re.sub(r",\s*([}\]])", r"\1", raw_tc)
@@ -5649,16 +6662,41 @@ def _parse_polyglot_manifests(files: list[Path], repo_root: Path) -> dict[str, A
             nm_m = re.search(r'(?m)^name\s*=\s*"([^"]+)"', txt)
             ver_m = re.search(r'(?m)^version\s*=\s*"([^"]+)"', txt)
             ed_m = re.search(r'(?m)^edition\s*=\s*"([^"]+)"', txt)
+            ws_members: list[str] = []
+            m_ws = re.search(r'(?ms)^\[workspace\](.*?)(?=^\[|\Z)', txt)
+            if m_ws:
+                m_mem = re.search(r'members\s*=\s*\[([^\]]*)\]', m_ws.group(1), re.S)
+                if m_mem:
+                    ws_members = re.findall(r'"([^"]+)"', m_mem.group(1))[:24]
+            path_deps = re.findall(r'(?m)^([A-Za-z0-9_-]+)\s*=\s*\{[^}\n]*\bpath\s*=\s*"([^"]+)"', txt)[:16]
             entry = {
                 "rel_path": rel,
                 "name": nm_m.group(1) if nm_m else "",
                 "version": ver_m.group(1) if ver_m else "",
                 "edition": ed_m.group(1) if ed_m else "",
+                "workspace_members": ws_members,
+                "path_deps": [{"name": a, "path": b} for a, b in path_deps],
             }
             if is_root:
                 out["cargo_toml"] = entry
             else:
-                workspaces.append({"kind": "cargo", "rel_path": rel, "name": entry["name"]})
+                workspaces.append({"kind": "cargo", "rel_path": rel, "name": entry["name"], "deps": [a for a, _ in path_deps]})
+        elif nm == "go.work" and is_root:
+            txt = f.read_text(encoding="utf-8", errors="replace")
+            go_m = re.search(r"(?m)^go\s+(\S+)", txt)
+            uses: list[str] = []
+            for m_blk in re.finditer(r"(?ms)\buse\s*\(([^)]*)\)", txt):
+                for ln_u in m_blk.group(1).splitlines():
+                    u = ln_u.split("//", 1)[0].strip().strip('"')
+                    if u and u not in uses:
+                        uses.append(u)
+            for m_one in re.finditer(r'(?m)^\s*use\s+([^\s(]+)', txt):
+                u = m_one.group(1).strip().strip('"')
+                if u and u not in uses:
+                    uses.append(u)
+            out["go_work"] = {"rel_path": rel, "go": go_m.group(1) if go_m else "", "use": uses[:24]}
+            for u in uses[:16]:
+                workspaces.append({"kind": "go_work", "rel_path": u, "name": u})
         elif nm == "go.mod" and depth <= 2:
             txt = f.read_text(encoding="utf-8", errors="replace")
             mod_m = re.search(r"(?m)^module\s+(\S+)", txt)
@@ -5686,19 +6724,39 @@ def _parse_polyglot_manifests(files: list[Path], repo_root: Path) -> dict[str, A
             txt = f.read_text(encoding="utf-8", errors="replace")
             nm_m = re.search(r'(?m)^name\s*=\s*"([^"]+)"', txt)
             ver_m = re.search(r'(?m)^version\s*=\s*"([^"]+)"', txt)
+            py_scripts: dict[str, str] = {}
+            m_ps = re.search(r'(?ms)^\[project\.scripts\](.*?)(?=^\[|\Z)', txt)
+            if m_ps:
+                for m_kv in re.finditer(r'(?m)^\s*([A-Za-z0-9_.-]+)\s*=\s*["\']([^"\']+)["\']', m_ps.group(1)):
+                    py_scripts[m_kv.group(1)] = m_kv.group(2)
+            pytest_opts: list[str] = []
+            m_pt = re.search(r'(?ms)^\[tool\.pytest(?:\.ini_options)?\](.*?)(?=^\[|\Z)', txt)
+            if m_pt:
+                for m_tp in re.finditer(r'testpaths\s*=\s*\[([^\]]*)\]', m_pt.group(1)):
+                    pytest_opts.extend(re.findall(r'["\']([^"\']+)["\']', m_tp.group(1)))
+                if not pytest_opts:
+                    pytest_opts.append("configured")
             entry = {
                 "rel_path": rel,
                 "name": nm_m.group(1) if nm_m else "",
                 "version": ver_m.group(1) if ver_m else "",
+                "scripts": py_scripts,
+                "pytest": pytest_opts[:8],
             }
             if is_root:
                 out["pyproject_toml"] = entry
             else:
-                workspaces.append({"kind": "python", "rel_path": rel, "name": entry["name"]})
+                workspaces.append({"kind": "python", "rel_path": rel, "name": entry["name"], "scripts": list(py_scripts.keys())[:6]})
         elif nm_low.endswith(".csproj") and depth <= 2:
             txt = f.read_text(encoding="utf-8", errors="replace")
             tf = re.search(r"<TargetFrameworks?>([^<]+)</TargetFrameworks?>", txt)
-            csproj_list.append({"rel_path": rel, "name": f.stem, "tfm": tf.group(1).strip() if tf else ""})
+            proj_refs = re.findall(r'<ProjectReference\s+[^>]*Include\s*=\s*"([^"]+)"', txt)[:12]
+            csproj_list.append({
+                "rel_path": rel,
+                "name": f.stem,
+                "tfm": tf.group(1).strip() if tf else "",
+                "project_references": [pr.replace("\\", "/") for pr in proj_refs],
+            })
         elif nm_low.endswith(".sln") and depth <= 1:
             sln_list.append(rel)
 
@@ -5871,8 +6929,27 @@ def _scan_dev_flags_in_text(rel: str, txt: str, out_flags: list[dict[str, Any]],
             })
 
 
+def _format_mixin_hook_chip(mname: str, h: dict[str, Any]) -> str:
+    """Compact hook summary chip, e.g. `LevelRendererMixin(S:5f,O:7,I:6,R:1)`."""
+    parts: list[str] = []
+    sf = int(h.get("Shadow_fields", 0))
+    sm = int(h.get("Shadow_methods", 0))
+    if sf or sm:
+        s_str = f"{sf}f+{sm}m" if (sf and sm) else (f"{sf}f" if sf else f"{sm}m")
+        parts.append(f"S:{s_str}")
+    if h.get("Overwrite"):
+        parts.append(f"O:{int(h['Overwrite'])}")
+    if h.get("Inject"):
+        parts.append(f"I:{int(h['Inject'])}")
+    if h.get("Redirect"):
+        parts.append(f"R:{int(h['Redirect'])}")
+    if h.get("other_hooks"):
+        parts.append(f"+{int(h['other_hooks'])}")
+    return f"{mname}({','.join(parts)})" if parts else mname
+
+
 def render_manifest_markdown(data: dict[str, Any], max_bytes: int = DEFAULT_MANIFEST_MAX_BYTES) -> str:
-    """Render compact <= 4,500 B zero-LLM-token manifest, DevFlags, Mixin Targets & transitive shader DAG report."""
+    """Render compact <= 4,500 B zero-LLM-token Manifest 2.5, Mixin Hooks, Tools & generic Shader DAG report."""
     lines: list[str] = ["# ACE Manifest & Shader DAG Summary (0 LLM tok)"]
 
     pm = data.get("polyglot_manifests") or {}
@@ -5880,12 +6957,15 @@ def render_manifest_markdown(data: dict[str, Any], max_bytes: int = DEFAULT_MANI
         gp = (pm.get("gradle_properties") or {}).get("props") or {}
         bg = pm.get("build_gradle") or {}
         mt = pm.get("mods_toml") or {}
+        fm = pm.get("fabric_mod_json") or {}
+        mod_id = mt.get("modId") or fm.get("id") or gp.get("mod_id") or "?"
+        mod_ver = gp.get("mod_version") or fm.get("version") or "?"
         lines.append(
-            f"- **Build/Mod**: `mod={mt.get('modId','?')}` v`{gp.get('mod_version','?')}` | "
+            f"- **Build/Mod**: `mod={mod_id}` v`{mod_ver}` | "
             f"MC `{gp.get('minecraft_version','?')}` Forge `{gp.get('forge_version','?')}` LWJGL `{gp.get('lwjgl_version','?')}` "
             f"| Java `{bg.get('java_release','?')}` | AW `{bg.get('access_widener','-')}` | Gradle checks `{bg.get('test_tasks_count',0)}`"
         )
-    for k in ("package_json", "tsconfig_json", "cargo_toml", "go_mod", "cmake", "makefile", "pyproject_toml", "pom_xml", "dotnet"):
+    for k in ("settings_gradle", "package_json", "tsconfig_json", "cargo_toml", "go_work", "go_mod", "cmake", "makefile", "pyproject_toml", "pom_xml", "dotnet"):
         if k in pm:
             lines.append(f"- **{k}**: `{json.dumps(pm[k], ensure_ascii=False, separators=(',',':'))[:220]}`")
     if pm.get("workspace_manifests"):
@@ -5897,20 +6977,45 @@ def render_manifest_markdown(data: dict[str, Any], max_bytes: int = DEFAULT_MANI
         unreg = mx.get("unregistered_on_disk") or []
         unreg_s = ", ".join(f"`{u['fqn']}` ({u['rel_path']}:L{u['line']})" for u in unreg) or "none"
         lines.append(
-            f"- **Mixins (`{mx['manifest_path']}`)**: **{mx['registered_total']} registered** "
-            f"(mixins={mx['counts'].get('mixins',0)}, client={mx['counts'].get('client',0)}, server={mx['counts'].get('server',0)}), "
-            f"on-disk AST `@Mixin`={mx['on_disk_total']}, missing={len(mx.get('missing_on_disk') or [])}, "
+            f"- **Mixins (`{mx.get('manifest_path', '')}`)**: **{mx.get('registered_total', 0)} registered** "
+            f"(mixins={mx.get('counts', {}).get('mixins',0)}, client={mx.get('counts', {}).get('client',0)}, server={mx.get('counts', {}).get('server',0)}), "
+            f"on-disk AST `@Mixin`={mx.get('on_disk_total', 0)}, missing={len(mx.get('missing_on_disk') or [])}, "
             f"**UNREGISTERED ({len(unreg)})**: {unreg_s}"
         )
         pr = mx.get("plugin_rules") or {}
         if pr:
-            fams_s = "; ".join(f"{k}=[{','.join(v)}]" for k, v in (pr.get("families") or {}).items())
-            conds = [f"{'/'.join(c['mixins'])}({c['sys_prop']}|{c['mod_family']})" for c in (pr.get("conditional_mixins") or [])]
-            lines.append(
-                f"- **MixinPlugin (`{pr['rel_path']}`, {pr['lines']}L)**: flag=`{pr.get('engine_toggle_flag')}:false` "
-                f"(exempt: {','.join(pr.get('engine_exempt_mixins') or [])}); {fams_s}; "
-                f"rules: {'; '.join(conds)}; ext=`{pr.get('external_rules_config')}`"
-            )
+            pr_bits: list[str] = []
+            if pr.get("engine_toggle_flag"):
+                pr_bits.append(f"flag=`{pr['engine_toggle_flag']}:false`")
+            if pr.get("engine_exempt_mixins"):
+                pr_bits.append(f"exempt: {','.join(pr['engine_exempt_mixins'][:6])}")
+            if pr.get("families"):
+                fams_s = "; ".join(f"{k}=[{','.join(v[:6])}]" for k, v in list(pr["families"].items())[:4])
+                pr_bits.append(fams_s)
+            if pr.get("conditional_mixins"):
+                conds = [
+                    f"{'/'.join(c['mixins'])}({c['sys_prop']}{'|' + c['mod_family'] if c.get('mod_family') else ''})"
+                    for c in pr["conditional_mixins"][:8]
+                ]
+                pr_bits.append(f"rules: {'; '.join(conds)}")
+            elif pr.get("sys_props"):
+                pr_bits.append(f"sysprops: {', '.join(pr['sys_props'][:6])}")
+            if pr.get("external_rules_config"):
+                pr_bits.append(f"cfg=`{pr['external_rules_config']}`")
+            lines.append(f"- **MixinPlugin (`{pr['rel_path']}`, {pr['lines']}L)**: " + "; ".join(pr_bits))
+
+        hs = mx.get("hook_summary") or {}
+        if hs:
+            ranked_hs = sorted(
+                hs.items(),
+                key=lambda kv: (
+                    -(int(kv[1].get("total_hooks", 0)) + int(kv[1].get("Shadow_fields", 0)) + int(kv[1].get("Shadow_methods", 0))),
+                    kv[0],
+                ),
+            )[:8]
+            chips = [_format_mixin_hook_chip(nm, h) for nm, h in ranked_hs if (h.get("total_hooks") or h.get("Shadow_fields") or h.get("Shadow_methods"))]
+            if chips:
+                lines.append(f"- **Mixin Hooks (top {len(chips)}/{len(hs)})**: " + ", ".join(chips))
 
     mt_idx = data.get("mixin_targets") or {}
     if mt_idx:
@@ -5938,31 +7043,27 @@ def render_manifest_markdown(data: dict[str, Any], max_bytes: int = DEFAULT_MANI
             lines.append(df_hdr + ", ".join(df_parts))
 
     sd = data.get("shader_dag") or {}
-    fg = sd.get("fog_glsl") or {}
-    if fg.get("path"):
+    if sd.get("total_source_shaders", 0) > 0:
+        top_hdrs = sd.get("top_headers") or []
+        top_s = ", ".join(
+            f"`{h['name']}`(dir={h['direct_includers']},trans={h['transitive_includers']})"
+            for h in top_hdrs[:3]
+        ) or "none"
         lines.append(
-            f"- **Shader DAG (`fog.glsl`)**: **{fg['transitive_includers']} active `#include` includers** "
-            f"(families: {fg['families']}, exts: {fg['extensions']}; total src shaders={sd['total_source_shaders']}); "
-            f"**{fg['fog_linked_json_configs']}** fog-linked JSON configs ({fg['fog_linked_json_families']}, "
-            f"+{len(fg['fog_uniform_only_jsons'])} uniform-only: {', '.join(fg['fog_uniform_only_jsons'])}) / {sd['total_shader_jsons']} total JSONs"
+            f"- **Shader DAG**: {sd['total_source_shaders']} shaders, {sd.get('total_shader_jsons', 0)} JSONs "
+            f"({sd.get('json_binding_count', 0)} linked), max_depth={sd.get('max_include_depth', 0)}; "
+            f"top headers: {top_s}"
         )
-        lines.append(
-            f"- **`linear_fog_fade`**: def `{fg['linear_fog_fade_def']}`; **{len(fg['linear_fog_fade_call_sites'])} call sites**: "
-            + ", ".join(f"`{c}`" for c in fg["linear_fog_fade_call_sites"])
-        )
-        jsc = [f"`{os.path.basename(c['rel_path'])}`({c['lines']}L:{'+'.join(c['roles'])})" for c in (sd.get("java_shader_classes") or [])]
-        if jsc:
-            lines.append(f"- **Java Shader Preprocessor/Compiler**: {', '.join(jsc)}")
-        mh = sd.get("multihop_test_proof") or {}
-        if mh.get("target"):
-            lines.append(
-                f"- **Transitive Multi-Hop Proof**: `{os.path.basename(mh['target'])}` <- direct {len(mh['direct_includers'])}, "
-                f"transitive {len(mh['transitive_includers'])} ({', '.join(os.path.basename(x) for x in mh['transitive_includers'])})"
-            )
-    elif sd.get("total_source_shaders", 0) > 0:
-        inc_t = sd.get("include_targets") or {}
-        top_inc = ", ".join(f"`{k}`({v})" for k, v in list(inc_t.items())[:8]) or "none"
-        lines.append(f"- **Shader DAG**: {sd['total_source_shaders']} shaders, {sd.get('total_shader_jsons', 0)} JSONs; top `#include` targets: {top_inc}")
+        sp_list = sd.get("shader_processors") or []
+        if sp_list:
+            sp_s = ", ".join(f"`{os.path.basename(c['rel_path'])}`({c['lines']}L:{'+'.join(c['roles'])})" for c in sp_list[:6])
+            lines.append(f"- **Shader Processors/Compilers**: {sp_s}")
+
+    tv = data.get("tools_validators") or []
+    if tv:
+        tv_s = ", ".join(f"`{t['rel_path']}`({t['lines']}L)" for t in tv[:8])
+        more_tv = f", +{len(tv) - 8} more" if len(tv) > 8 else ""
+        lines.append(f"- **Tools/Validators ({len(tv)})**: {tv_s}{more_tv}")
 
     def _fmt_inv_item(x: dict[str, Any]) -> str:
         hint = str(x.get("hint") or "").strip()
@@ -6016,6 +7117,42 @@ def render_manifest_markdown(data: dict[str, Any], max_bytes: int = DEFAULT_MANI
     return out
 
 
+_TOOLS_DIR_NAMES: frozenset[str] = frozenset({"tools", "scripts", "checks", "verifiers"})
+_TOOLS_CODE_EXTS: frozenset[str] = frozenset({".java", ".py", ".ts", ".tsx", ".js", ".rs", ".go"})
+_TOOLS_NAME_RE = re.compile(r"(?:check|validator|verify|verifier|audit|lint|bench|tool)", re.I)
+_TOOLS_ENTRY_RE = re.compile(
+    r"(?:public\s+static\s+void\s+main\s*\(|if\s+__name__\s*==\s*['\"]__main__['\"]|\bfn\s+main\s*\(|\bfunc\s+main\s*\(|^#!/usr/bin/env\b)",
+    re.MULTILINE,
+)
+
+
+def _compute_shader_max_depth(fwd_edges: dict[str, list[str]]) -> int:
+    """Compute cycle-safe maximum include depth across all shaders in `fwd_edges`."""
+    memo: dict[str, int] = {}
+
+    def _dfs(node: str, visiting: set[str]) -> int:
+        if node in memo:
+            return memo[node]
+        if node in visiting:
+            return 0
+        visiting.add(node)
+        best = 0
+        for nxt in fwd_edges.get(node, ()):
+            d = 1 + _dfs(nxt, visiting)
+            if d > best:
+                best = d
+        visiting.remove(node)
+        memo[node] = best
+        return best
+
+    max_d = 0
+    for k in fwd_edges:
+        d = _dfs(k, set())
+        if d > max_d:
+            max_d = d
+    return max_d
+
+
 def build_manifest_graph(
     repo_root: str | Path,
     cache_db: str | Path | None = None,
@@ -6025,34 +7162,51 @@ def build_manifest_graph(
     repo_fp: str | None = None,
     walked_files: list[tuple[str, int, int]] | None = None,
 ) -> dict[str, Any]:
-    """Build (or warm-load with file-level NTFS-safe `compute_repo_fingerprint`) polyglot manifest & shader DAG.
+    """Build (or warm-load in < 1 ms via Win32 watcher + `SLOT_MANIFEST_DATA`) generic Manifest 2.5 & Shader DAG.
 
-    Warm path validates every file's `(rel, mtime_ns, size)` via `os.scandir` (~10-15 ms on a 600-file repo),
-    guaranteeing instant invalidation on in-place external file edits with zero blind burst windows.
+    Zero hardcoded repo/file names; instant invalidation on external NTFS file edits.
     """
     t0 = time.perf_counter()
     root_p = Path(repo_root).resolve()
+
+    can_pin = (cache_db is None) and use_default_cache and (not ace_common.is_ephemeral_repo_path(root_p))
+    reg = ace_common.get_hot_repo_registry() if can_pin else None
+
+    # Tier-0a: Watcher-validated in-process SLOT_MANIFEST_DATA (< 0.2 ms, 0 os.scandir!)
+    if reg is not None and repo_fp is None and walked_files is None:
+        snap = reg.get(root_p, ace_common.SLOT_MANIFEST_DATA)
+        if isinstance(snap, tuple) and len(snap) == 3:
+            c_gen, _c_fp, c_data = snap
+            delta = ace_common.get_dirty_paths(root_p, int(c_gen))
+            if delta.watch_active and delta.clean and isinstance(c_data, dict):
+                hit_copy = dict(c_data)
+                hit_copy["cache_hit"] = True
+                hit_copy["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+                return hit_copy
 
     if repo_fp is not None and walked_files is not None:
         eff_repo_fp = str(repo_fp)
         entries = list(walked_files)
     else:
-        eff_repo_fp, entries = ace_common.compute_repo_fingerprint(root_p, skip_fn=ace_common.should_skip_dir)
+        eff_repo_fp, entries = ace_common.get_fast_repo_fingerprint(root_p, skip_fn=ace_common.should_skip_dir)
 
-    can_pin = (cache_db is None) and use_default_cache and (not ace_common.is_ephemeral_repo_path(root_p))
-    reg = ace_common.get_hot_repo_registry() if can_pin else None
+    watcher = ace_common.get_repo_watcher(root_p) if reg is not None else None
+    cur_watch_gen = watcher.current_gen()[0] if watcher is not None else 0
 
-    # Tier-0: In-process HotRepoCacheRegistry snapshot (validated by file-level repo_fp!)
+    # Tier-0b: In-process SLOT_MANIFEST_DATA validated by exact file-level repo_fp
     if reg is not None:
-        snap = reg.get(root_p, "manifest_snap")
-        if isinstance(snap, tuple) and len(snap) == 2 and snap[0] == eff_repo_fp and isinstance(snap[1], dict):
-            hit_copy = dict(snap[1])
+        snap = reg.get(root_p, ace_common.SLOT_MANIFEST_DATA)
+        if isinstance(snap, tuple) and len(snap) == 3 and snap[1] == eff_repo_fp and isinstance(snap[2], dict):
+            if int(snap[0]) != cur_watch_gen:
+                reg.set(root_p, ace_common.SLOT_MANIFEST_DATA, (cur_watch_gen, eff_repo_fp, snap[2]))
+            hit_copy = dict(snap[2])
             hit_copy["cache_hit"] = True
             hit_copy["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
             return hit_copy
 
-    # Acquire ContractCache (reusing caller cache or hot registry when non-ephemeral)
+    # Acquire thread-safe ContractCache via canonical factory + ref-counted checkout
     own_cache = False
+    use_checkout = False
     eff_cache: ContractCache | None = None
     if cache is not None:
         eff_cache = cache
@@ -6060,21 +7214,27 @@ def build_manifest_graph(
         eff_cache = ContractCache(root_p, db_path=cache_db)
         own_cache = True
     elif use_default_cache:
-        if reg is not None:
-            eff_cache = reg.get_or_create(root_p, "contract_cache", lambda: ContractCache(root_p))
-        else:
-            eff_cache = ContractCache(root_p)
-            own_cache = True
+        eff_cache, own_cache = get_hot_contract_cache(root_p)
+        use_checkout = not own_cache
 
-    cache_key = f"manifest_graph_v3:{ace_common.norm_path_key(str(root_p))}"
+    cc_cm = (
+        ace_common.get_hot_repo_registry().checkout(root_p, ace_common.SLOT_CONTRACT_CACHE)
+        if use_checkout
+        else contextlib.nullcontext(eff_cache)
+    )
+    cache_key = f"manifest_graph_v4:{ace_common.norm_path_key(str(root_p))}"
 
     try:
+      with cc_cm as pinned_cc:
+        if pinned_cc is not None:
+            eff_cache = pinned_cc
+
         # Tier-1: Persistent SQLite manifest_cache (validated strictly by file-level repo_fp!)
         if eff_cache is not None:
             cached = eff_cache.get_manifest_cache(key=cache_key)
             if isinstance(cached, dict) and cached.get("repo_fp") == eff_repo_fp:
                 if reg is not None:
-                    reg.set(root_p, "manifest_snap", (eff_repo_fp, cached))
+                    reg.set(root_p, ace_common.SLOT_MANIFEST_DATA, (cur_watch_gen, eff_repo_fp, cached))
                 hit_copy = dict(cached)
                 hit_copy["cache_hit"] = True
                 hit_copy["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -6084,32 +7244,41 @@ def build_manifest_graph(
         java_main: list[tuple[str, Path]] = []
         java_test: list[tuple[str, Path]] = []
         java_dev: list[tuple[str, Path]] = []
+        java_all_non_test: list[tuple[str, Path]] = []
         polyglot_tests: list[tuple[str, Path]] = []
         shader_files: list[tuple[str, Path]] = []
         shader_jsons: list[tuple[str, Path]] = []
         mixin_jsons: list[tuple[str, Path]] = []
         flag_scan_files: list[tuple[str, Path]] = []
+        tool_candidates: list[tuple[str, Path]] = []
 
         for rel, _mt, _sz in entries:
             f = root_p / rel
             files.append(f)
             ext = os.path.splitext(rel)[1].lower()
             nm = os.path.basename(rel)
+            rel_parts_low = [p.lower() for p in rel.split("/")[:-1]]
+            if ext in _TOOLS_CODE_EXTS and any(seg in _TOOLS_DIR_NAMES for seg in rel_parts_low):
+                tool_candidates.append((rel, f))
             if ext == ".java":
-                if rel.startswith("src/test/java/"):
+                if rel.startswith("src/test/java/") or "/src/test/java/" in rel:
                     java_test.append((rel, f))
-                elif rel.startswith("src/main/java/"):
+                elif rel.startswith(("src/main/java/", "src/client/java/")) or "/src/main/java/" in rel or "/src/client/java/" in rel:
                     java_main.append((rel, f))
-                    if "/dev/" in rel[len("src/main/java/"):]:
+                    java_all_non_test.append((rel, f))
+                    if "/dev/" in rel:
                         java_dev.append((rel, f))
                 elif rel.startswith("dev/") or "/dev/" in rel:
                     java_dev.append((rel, f))
+                    java_all_non_test.append((rel, f))
+                else:
+                    java_all_non_test.append((rel, f))
             elif ext in _SHADER_EXTS:
                 shader_files.append((rel, f))
             elif ext == ".json":
                 if nm.lower().endswith("mixins.json"):
                     mixin_jsons.append((rel, f))
-                elif "/shaders/" in rel:
+                elif "/shaders/" in rel or rel.startswith("shaders/"):
                     shader_jsons.append((rel, f))
             else:
                 if _is_polyglot_test_file(rel):
@@ -6119,71 +7288,105 @@ def build_manifest_graph(
 
         polyglot = _parse_polyglot_manifests(files, root_p)
 
-        # Warm batch contracts ONCE for test + dev Java files (avoids per-file uncached extract_contract!)
+        # Warm batch contracts ONCE for test + dev Java files
         inv_rels = sorted({r for r, _ in java_test} | {r for r, _ in java_dev})
         inv_contracts: dict[str, tuple[dict[str, Any], str]] = (
             eff_cache.get_batch_contracts(inv_rels) if (eff_cache is not None and inv_rels) else {}
         )
 
+        # Mixin 2.5 inventory: scan all non-test Java files (supports src/main, src/client, multi-module!)
         mixin_data: dict[str, Any] = {}
         mixin_targets: dict[str, list[str]] = {}
         registered_set: set[str] = set()
-        if mixin_jsons:
-            mj_rel, mj_path = mixin_jsons[0]
+        java_scan_pool = java_all_non_test if java_all_non_test else java_main
+        on_disk_mixins = scan_java_mixins(java_scan_pool, root_p, cache=eff_cache) if (mixin_jsons or java_scan_pool) else []
+
+        if mixin_jsons or on_disk_mixins:
+            mj_rel = mixin_jsons[0][0] if mixin_jsons else ""
             all_sections: dict[str, list[str]] = {"mixins": [], "client": [], "server": []}
             mpkg = ""
-            plugin_fqn = ""
+            plugin_fqns: list[str] = []
             for _mrel, mp in mixin_jsons:
                 try:
                     mj = json.loads(mp.read_text(encoding="utf-8", errors="replace"))
                 except Exception:
                     continue
+                if not isinstance(mj, dict):
+                    continue
                 pkg_i = str(mj.get("package") or "")
-                if not mpkg:
+                if not mpkg and pkg_i:
                     mpkg = pkg_i
-                if not plugin_fqn and mj.get("plugin"):
-                    plugin_fqn = str(mj.get("plugin"))
+                pfqn_i = str(mj.get("plugin") or "").strip()
+                if pfqn_i and pfqn_i not in plugin_fqns:
+                    plugin_fqns.append(pfqn_i)
                 for sec in ("mixins", "client", "server"):
-                    entries_m = [f"{pkg_i}.{m}" if (pkg_i and not m.startswith(pkg_i)) else m for m in (mj.get(sec) or [])]
+                    entries_m = [f"{pkg_i}.{m}" if (pkg_i and not m.startswith(pkg_i)) else m for m in (mj.get(sec) or []) if isinstance(m, str)]
                     all_sections[sec].extend(entries_m)
                     registered_set.update(entries_m)
 
-            on_disk = scan_java_mixins(java_main, root_p)
-            on_disk_map = {x["fqn"]: x for x in on_disk}
-            unregistered = [x for x in on_disk if x["fqn"] not in registered_set]
+            on_disk_map = {x["fqn"]: x for x in on_disk_mixins}
+            unregistered = [x for x in on_disk_mixins if x["fqn"] not in registered_set]
             missing_on_disk = sorted(registered_set - set(on_disk_map.keys()))
 
-            # Build reverse index TargetClass -> [MixinA, MixinB]
+            # Reverse index TargetClass -> [MixinA, MixinB] & per-mixin hook_summary
             mt_map: dict[str, set[str]] = collections.defaultdict(set)
-            for item in on_disk:
+            hook_summary: dict[str, dict[str, Any]] = {}
+            for item in on_disk_mixins:
                 m_simple = item["fqn"].split(".")[-1].split("$")[-1]
                 for tgt in item.get("targets") or []:
                     t_simple = str(tgt).split(".")[-1].split("/")[-1].strip()
                     if t_simple:
                         mt_map[t_simple].add(m_simple)
+                h_entry = item.get("hooks")
+                if isinstance(h_entry, dict):
+                    h_key = m_simple if m_simple not in hook_summary else item["fqn"].split(".")[-1]
+                    hook_summary[h_key] = h_entry
             mixin_targets = {k: sorted(v) for k, v in sorted(mt_map.items())}
 
-            plugin_info: dict[str, Any] = {}
-            if plugin_fqn:
-                plug_rel = Path("src/main/java") / (plugin_fqn.replace(".", "/") + ".java")
-                if (root_p / plug_rel).is_file():
-                    plugin_info = _parse_mixin_plugin(root_p / plug_rel, root_p)
+            # Generic IMixinConfigPlugin discovery: from ALL *.mixins.json plugin entries + AST/text scan
+            plugin_paths: list[Path] = []
+            seen_plug_rels: set[str] = set()
+            for pfqn in plugin_fqns:
+                suffix = pfqn.replace(".", "/") + ".java"
+                for jrel, jf in java_scan_pool:
+                    if jrel == suffix or jrel.endswith("/" + suffix):
+                        if jrel not in seen_plug_rels:
+                            seen_plug_rels.add(jrel)
+                            plugin_paths.append(jf)
+            for jrel, jf in java_scan_pool:
+                if jrel in seen_plug_rels:
+                    continue
+                try:
+                    raw_b = jf.read_bytes()
+                except OSError:
+                    continue
+                if b"IMixinConfigPlugin" in raw_b and re.search(rb"\bimplements\b[^{]*\bIMixinConfigPlugin\b", raw_b):
+                    seen_plug_rels.add(jrel)
+                    plugin_paths.append(jf)
+
+            parsed_plugins = [_parse_mixin_plugin(pp, root_p) for pp in plugin_paths]
+            plugin_info: dict[str, Any] = parsed_plugins[0] if parsed_plugins else {}
 
             mixin_data = {
                 "manifest_path": mj_rel,
                 "manifest_paths": [r for r, _ in mixin_jsons],
                 "package": mpkg,
-                "plugin": plugin_fqn,
+                "plugin": plugin_fqns[0] if plugin_fqns else (plugin_info.get("class_name", "") if plugin_info else ""),
+                "plugins": parsed_plugins,
                 "registered_total": len(registered_set),
                 "registered_list": sorted(registered_set),
                 "counts": {k: len(v) for k, v in all_sections.items()},
-                "on_disk_total": len(on_disk),
-                "on_disk": on_disk,
+                "on_disk_total": len(on_disk_mixins),
+                "on_disk": on_disk_mixins,
                 "unregistered_on_disk": unregistered,
+                "unregistered": unregistered,
                 "missing_on_disk": missing_on_disk,
                 "plugin_rules": plugin_info,
+                "hook_summary": hook_summary,
+                "by_target": mixin_targets,
             }
 
+        # Generic Shader Include DAG (zero hardcoded shader/file names!)
         shader_by_name: dict[str, list[str]] = collections.defaultdict(list)
         shader_texts: dict[str, str] = {}
         for rel, sp in shader_files:
@@ -6220,78 +7423,68 @@ def build_manifest_graph(
             return sorted(visited)
 
         transitive_map = {k: _transitive_includers(k) for k in sorted(rev_edges.keys())}
+        max_include_depth = _compute_shader_max_depth(fwd_edges)
 
-        fog_rel = next((r for r in shader_texts if r.endswith("/shaders/include/fog.glsl") and r.startswith("src/main/")), "")
-        fog_direct = sorted(rev_edges.get(fog_rel, [])) if fog_rel else []
-        fog_trans = transitive_map.get(fog_rel, []) if fog_rel else []
-        fog_fams: dict[str, int] = collections.Counter()
-        fog_exts: dict[str, int] = collections.Counter()
-        for r in fog_trans:
-            after = r.split("shaders/", 1)[-1]
-            fog_fams[after.split("/", 1)[0]] += 1
-            fog_exts[Path(r).suffix.lower()] += 1
+        top_headers: list[dict[str, Any]] = []
+        ranked_headers = sorted(
+            rev_edges.keys(),
+            key=lambda k: (-len(transitive_map.get(k, [])), -len(rev_edges.get(k, [])), k),
+        )
+        for hdr in ranked_headers[:5]:
+            hdr_trans = transitive_map.get(hdr, [])
+            hdr_fams: dict[str, int] = collections.Counter()
+            hdr_exts: dict[str, int] = collections.Counter()
+            for r in hdr_trans:
+                after = r.split("shaders/", 1)[-1] if "shaders/" in r else r
+                hdr_fams[after.split("/", 1)[0]] += 1
+                hdr_exts[Path(r).suffix.lower()] += 1
+            top_headers.append({
+                "rel_path": hdr,
+                "name": os.path.basename(hdr),
+                "direct_includers": len(rev_edges.get(hdr, [])),
+                "transitive_includers": len(hdr_trans),
+                "families": dict(hdr_fams),
+                "extensions": dict(hdr_exts),
+            })
 
-        nest_c = next((r for r in shader_texts if r.endswith("nest_c.glsl")), "")
-        nest_c_trans = transitive_map.get(nest_c, []) if nest_c else []
-
-        lff_def = ""
-        lff_calls: list[str] = []
-        for rel, txt in sorted(shader_texts.items()):
-            if "linear_fog_fade" not in txt:
-                continue
-            for lno, ln in enumerate(txt.splitlines(), 1):
-                if "linear_fog_fade" in ln:
-                    if re.match(r"^\s*float\s+linear_fog_fade\s*\(", ln):
-                        lff_def = f"{rel}:{lno}"
-                    else:
-                        lff_calls.append(f"{rel.split('shaders/', 1)[-1]}:{lno}")
-
-        fog_trans_set = set(fog_trans)
-        fog_json_linked: list[str] = []
-        fog_json_linked_fams: dict[str, int] = collections.Counter()
-        fog_json_uniform_only: list[str] = []
+        # Generic shader JSON config -> shader source bindings
+        shader_stem_set = {os.path.splitext(os.path.basename(r))[0] for r in shader_texts}
+        json_binding_count = 0
         for rel, jp in shader_jsons:
-            txt = jp.read_text(encoding="utf-8", errors="replace")
             try:
-                j = json.loads(txt)
+                j = json.loads(jp.read_text(encoding="utf-8", errors="replace"))
             except Exception:
                 continue
-            v_name = str(j.get("vertex") or "")
-            f_name = str(j.get("fragment") or "")
-            short_rel = rel.split("shaders/", 1)[-1]
-            fam = short_rel.split("/", 1)[0]
-            v_hit = any(r.endswith(f"/{v_name.split('/')[-1]}.vsh") for r in fog_trans_set) if v_name else False
-            f_hit = any(r.endswith(f"/{f_name.split('/')[-1]}.fsh") for r in fog_trans_set) if f_name else False
-            if v_hit or f_hit:
-                fog_json_linked.append(short_rel)
-                fog_json_linked_fams[fam] += 1
-            elif re.search(r"FogStart|FogEnd|FogColor|FogShape", txt):
-                fog_json_uniform_only.append(short_rel)
+            if not isinstance(j, dict):
+                continue
+            v_name = str(j.get("vertex") or "").split("/")[-1]
+            f_name = str(j.get("fragment") or "").split("/")[-1]
+            if (v_name and v_name in shader_stem_set) or (f_name and f_name in shader_stem_set):
+                json_binding_count += 1
 
-        java_shader_classes: list[dict[str, Any]] = []
+        # Generic shader processor/compiler discovery + DevFlags scan
+        shader_processors: list[dict[str, Any]] = []
         dev_flags_raw: list[dict[str, Any]] = []
         seen_flags: set[str] = set()
         java_texts: dict[str, str] = {}
         java_main_set = {r for r, _ in java_main}
 
-        for rel, jf in java_main + java_test:
+        for rel, jf in java_scan_pool + java_test:
+            if rel in java_texts:
+                continue
             try:
                 txt = jf.read_text(encoding="utf-8", errors="replace")
             except OSError:
                 continue
             java_texts[rel] = txt
             _scan_dev_flags_in_text(rel, txt, dev_flags_raw, seen_flags)
-            roles = []
-            if "moj_import" in txt or '"#include"' in txt or "#include" in txt:
-                roles.append("preprocessor(#include/moj_import)")
-            if "shaderc_compile" in txt:
-                roles.append("spirv_compiler(shaderc)")
-            if "ShaderLoadUtil" in jf.name:
-                roles.append("shader_loader")
-            if "ShaderInstanceM" in jf.name:
-                roles.append("mc_shader_mixin(FogShape/uniforms)")
-            if roles and (rel in java_main_set or "ShaderProgramCheck" in jf.name):
-                java_shader_classes.append({
+            roles: list[str] = []
+            if "moj_import" in txt or '"#include"' in txt or "'#include'" in txt:
+                roles.append("preprocessor")
+            if "shaderc_compile" in txt or "glslang" in txt or "vkCreateShaderModule" in txt:
+                roles.append("spirv_compiler")
+            if roles and rel in java_main_set:
+                shader_processors.append({
                     "rel_path": rel,
                     "lines": len(txt.splitlines()),
                     "roles": roles,
@@ -6313,6 +7506,29 @@ def build_manifest_graph(
             for item in dev_flags_raw[:24]
         ]
 
+        # Standalone tools/ & validators discovery
+        tools_validators: list[dict[str, Any]] = []
+        for rel, tf in sorted(tool_candidates, key=lambda x: x[0]):
+            try:
+                t_txt = java_texts.get(rel)
+                if t_txt is None:
+                    t_txt = tf.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            stem = tf.stem
+            is_val_name = bool(_TOOLS_NAME_RE.search(stem))
+            has_entry = bool(_TOOLS_ENTRY_RE.search(t_txt))
+            if is_val_name or has_entry:
+                tools_validators.append({
+                    "rel_path": rel,
+                    "name": tf.name,
+                    "lang": EXT_TO_LANG.get(tf.suffix.lower(), tf.suffix.lower().lstrip(".")),
+                    "lines": len(t_txt.splitlines()),
+                    "kind": "validator" if is_val_name else "tool",
+                })
+                if len(tools_validators) >= 40:
+                    break
+
         def _build_java_inv(jitems: list[tuple[str, Path]]) -> list[dict[str, Any]]:
             out_inv: list[dict[str, Any]] = []
             for rel, f in sorted(jitems, key=lambda x: x[0]):
@@ -6333,7 +7549,6 @@ def build_manifest_graph(
             return out_inv
 
         test_inv = _build_java_inv(java_test)
-        # Add polyglot test files when present
         if polyglot_tests:
             poly_rels = [r for r, _ in polyglot_tests[:40]]
             poly_contracts = eff_cache.get_batch_contracts(poly_rels) if (eff_cache is not None and poly_rels) else {}
@@ -6371,31 +7586,18 @@ def build_manifest_graph(
             "mixins": mixin_data,
             "mixin_targets": mixin_targets,
             "dev_flags": dev_flags,
+            "tools_validators": tools_validators,
             "shader_dag": {
                 "total_source_shaders": len([r for r in shader_texts if r.startswith("src/main/")]) or len(shader_texts),
                 "total_shader_jsons": len(shader_jsons),
+                "json_binding_count": json_binding_count,
+                "max_include_depth": max_include_depth,
+                "top_headers": top_headers,
                 "include_targets": {os.path.basename(k): len(v) for k, v in sorted(rev_edges.items(), key=lambda x: -len(x[1]))},
                 "forward_edges": fwd_edges,
                 "reverse_edges": {k: sorted(v) for k, v in rev_edges.items()},
                 "transitive_includers": transitive_map,
-                "fog_glsl": {
-                    "path": fog_rel,
-                    "direct_includers": len(fog_direct),
-                    "transitive_includers": len(fog_trans),
-                    "families": dict(fog_fams),
-                    "extensions": dict(fog_exts),
-                    "linear_fog_fade_def": lff_def,
-                    "linear_fog_fade_call_sites": lff_calls,
-                    "fog_linked_json_configs": len(fog_json_linked),
-                    "fog_linked_json_families": dict(fog_json_linked_fams),
-                    "fog_uniform_only_jsons": fog_json_uniform_only,
-                },
-                "multihop_test_proof": {
-                    "target": nest_c,
-                    "direct_includers": sorted(rev_edges.get(nest_c, [])) if nest_c else [],
-                    "transitive_includers": nest_c_trans,
-                },
-                "java_shader_classes": java_shader_classes,
+                "shader_processors": shader_processors,
             },
             "test_inventory": test_inv,
             "dev_inventory": dev_inv,
@@ -6409,7 +7611,7 @@ def build_manifest_graph(
             except Exception:
                 pass
         if reg is not None:
-            reg.set(root_p, "manifest_snap", (eff_repo_fp, result))
+            reg.set(root_p, ace_common.SLOT_MANIFEST_DATA, (cur_watch_gen, eff_repo_fp, result))
 
         return result
     finally:

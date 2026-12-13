@@ -1,6 +1,6 @@
 # Third-Party Notices
 
-AntiLimity (`v0.1.1`) itself is licensed under the MIT License (see `LICENSE`).
+AntiLimity (`v0.1.2`) itself is licensed under the MIT License (see `LICENSE`).
 
 The Git source repository contains **only** first-party auditable source code (Python, C++20, PowerShell, Batch, JSON, Markdown). Prebuilt Windows release archives (`AntiLimity-v*-win64.zip`) additionally bundle offline Tree-sitter Python bindings under `payload/scripts/vendor_py312/` (accompanied by a deterministic `MANIFEST.sha256`) and link dynamically against three standard Windows system DLLs (`/DEBUG:NONE`, zero `.pdb` debug paths).
 

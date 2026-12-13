@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-AntiLimity v0.1.1 (QuotaGuard) — Crash-Proof `ffmpeg` HD Contact-Sheet Engine.
+AntiLimity v0.1.2 (QuotaGuard) — Crash-Proof `ffmpeg` HD Contact-Sheet Engine.
 
 Lazy-imported ONLY on >8 MB raw video reads or >=6 same-folder image bursts
 (0 ms import cost on normal hook calls).
@@ -25,7 +25,21 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-SHEETS_DIR = Path(tempfile.gettempdir()) / "agy_quota_guard" / "sheets"
+def _resolve_sheets_dir() -> Path:
+    env_db = os.environ.get("QUOTA_GUARD_STATE_DB", "").strip()
+    if env_db:
+        return Path(env_db).parent / "sheets"
+    return Path(tempfile.gettempdir()) / "agy_quota_guard" / "sheets"
+
+
+_DEFAULT_SHEETS_DIR = _resolve_sheets_dir()
+SHEETS_DIR = _DEFAULT_SHEETS_DIR
+
+
+def _active_sheets_dir() -> Path:
+    if SHEETS_DIR != _DEFAULT_SHEETS_DIR:
+        return SHEETS_DIR
+    return _resolve_sheets_dir()
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
 WIN_FONTS = [
     r"C:\Windows\Fonts\consola.ttf",
@@ -56,8 +70,22 @@ _IMAGE2_SINGLE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"
 
 
 def _safe_abs_path(p: str) -> str:
-    """Resolve absolute path so relative names starting with '-' can never be parsed as ffmpeg/ffprobe options."""
-    return os.path.abspath(p)
+    """Resolve absolute path and guarantee it never begins with '-' (prevents ffmpeg/ffprobe flag injection)."""
+    try:
+        import ace_common  # type: ignore[import-not-found]
+        if hasattr(ace_common, "safe_abs_path_no_leading_dash"):
+            return str(ace_common.safe_abs_path_no_leading_dash(p))
+    except ImportError:
+        pass
+    raw = str(p or "")
+    if not raw.strip():
+        raise ValueError("Empty media path")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        raise ValueError("Control character in media path")
+    abs_p = os.path.abspath(raw)
+    if abs_p.startswith("-"):
+        abs_p = os.path.join(".", abs_p)
+    return abs_p
 
 
 def _img_input_args(p: str) -> list[str]:
@@ -118,13 +146,14 @@ def _tmp_tag() -> str:
     return f"{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:6]}"
 
 
-def _prune_old_sheets(max_files: int = 80) -> None:
+def _prune_old_sheets(max_files: int = 80, sheets_dir: Path | None = None) -> None:
     try:
-        if not SHEETS_DIR.exists():
+        sdir = sheets_dir if sheets_dir is not None else _active_sheets_dir()
+        if not sdir.exists():
             return
         now = time.time()
         kept: list[tuple[float, Path]] = []
-        for p in SHEETS_DIR.glob("*.jpg"):
+        for p in sdir.glob("*.jpg"):
             try:
                 mt = p.stat().st_mtime
             except OSError:
@@ -252,11 +281,13 @@ def generate_video_contact_sheet(
     if not ffmpeg:
         return None
     try:
+        video_path = _safe_abs_path(video_path)
         cols = max(1, min(int(cols), 6))
         rows = max(1, min(int(rows), 5))
         n_frames = cols * rows
-        SHEETS_DIR.mkdir(parents=True, exist_ok=True)
-        norm_p = os.path.normcase(os.path.abspath(video_path))
+        sdir = _active_sheets_dir()
+        sdir.mkdir(parents=True, exist_ok=True)
+        norm_p = os.path.normcase(video_path)
         dur = _probe_duration(video_path)
         t_start = max(0.0, float(start_sec)) if start_sec is not None else 0.0
         t_end = float(end_sec) if end_sec is not None else dur
@@ -269,7 +300,7 @@ def generate_video_contact_sheet(
         key = hashlib.sha256(
             f"vid:{norm_p}:{sig}:{cols}x{rows}:{range_tag}:mb{max_bytes}".encode("utf-8", errors="replace")
         ).hexdigest()[:16]
-        out_path = SHEETS_DIR / f"vid_{key}.jpg"
+        out_path = sdir / f"vid_{key}.jpg"
         if out_path.exists() and out_path.stat().st_size > 1024:
             return {
                 "path": str(out_path),
@@ -280,7 +311,7 @@ def generate_video_contact_sheet(
                 "cached": True,
             }
 
-        tmp_out = SHEETS_DIR / f"vid_{key}.{_tmp_tag()}.tmp.jpg"
+        tmp_out = sdir / f"vid_{key}.{_tmp_tag()}.tmp.jpg"
         draw = _ffmpeg_font_filter()
         font_esc = _ffmpeg_font_path()
         cflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -375,7 +406,7 @@ def generate_video_contact_sheet(
                 _enforce_jpeg_budget(tmp_out, max_bytes=max_bytes)
                 if _atomic_replace_or_reuse(tmp_out, out_path, min_bytes=1024):
                     replaced = True
-                    _prune_old_sheets()
+                    _prune_old_sheets(sheets_dir=sdir)
                     return {
                         "path": str(out_path),
                         "kb": round(out_path.stat().st_size / 1024.0, 1),
@@ -412,6 +443,7 @@ def generate_folder_contact_sheet(
     if not ffmpeg:
         return None
     try:
+        dir_path = _safe_abs_path(dir_path)
         cols = max(1, min(int(cols), 6))
         if rows is not None:
             rows = max(1, min(int(rows), 5))
@@ -440,8 +472,9 @@ def generate_folder_contact_sheet(
             f"dir:{norm_d}:{cols}x{eff_rows}:mb{max_bytes}:{'|'.join(sig_parts)}".encode("utf-8", errors="replace")
         ).hexdigest()[:16]
 
-        SHEETS_DIR.mkdir(parents=True, exist_ok=True)
-        out_path = SHEETS_DIR / f"dir_{key}.jpg"
+        sdir = _active_sheets_dir()
+        sdir.mkdir(parents=True, exist_ok=True)
+        out_path = sdir / f"dir_{key}.jpg"
         if out_path.exists() and out_path.stat().st_size >= 1024:
             return {
                 "path": str(out_path),
@@ -452,7 +485,7 @@ def generate_folder_contact_sheet(
                 "cached": True,
             }
 
-        tmp_out = SHEETS_DIR / f"dir_{key}.{_tmp_tag()}.tmp.jpg"
+        tmp_out = sdir / f"dir_{key}.{_tmp_tag()}.tmp.jpg"
         cmd = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error"]
         for p in picked:
             cmd += _img_input_args(str(p))
@@ -478,7 +511,7 @@ def generate_folder_contact_sheet(
                 _enforce_jpeg_budget(tmp_out, max_bytes=max_bytes)
                 if _atomic_replace_or_reuse(tmp_out, out_path, min_bytes=1024):
                     replaced = True
-                    _prune_old_sheets()
+                    _prune_old_sheets(sheets_dir=sdir)
                     return {
                         "path": str(out_path),
                         "kb": round(out_path.stat().st_size / 1024.0, 1),
@@ -506,9 +539,12 @@ def generate_image_crop(
 ) -> dict[str, Any] | None:
     """Crop region box='x1,y1,x2,y2' (<=1.0 normalized OR >1.0 pixels) + resize <=max_dim + <=max_bytes JPEG."""
     ffmpeg = shutil.which("ffmpeg")
-    if not ffmpeg or not os.path.isfile(img_path):
+    if not ffmpeg:
         return None
     try:
+        img_path = _safe_abs_path(img_path)
+        if not os.path.isfile(img_path):
+            return None
         w, h = _probe_image_dims(img_path)
         if w <= 0 or h <= 0:
             return None
@@ -541,8 +577,9 @@ def generate_image_crop(
         key = hashlib.sha256(
             f"crop:{norm_p}:{st.st_mtime_ns}:{st.st_size}:{x1},{y1},{cw},{ch}:{max_dim}:mb{max_bytes}".encode("utf-8", errors="replace")
         ).hexdigest()[:16]
-        SHEETS_DIR.mkdir(parents=True, exist_ok=True)
-        out_path = SHEETS_DIR / f"crop_{key}.jpg"
+        sdir = _active_sheets_dir()
+        sdir.mkdir(parents=True, exist_ok=True)
+        out_path = sdir / f"crop_{key}.jpg"
         if out_path.exists() and out_path.stat().st_size >= 128:
             return {
                 "path": str(out_path),
@@ -557,7 +594,7 @@ def generate_image_crop(
             f"scale='if(gt(iw,ih),min({max_dim},iw),-2)':'if(gt(iw,ih),-2,min({max_dim},ih))',"
             f"setsar=1"
         )
-        tmp_out = SHEETS_DIR / f"crop_{key}.{_tmp_tag()}.tmp.jpg"
+        tmp_out = sdir / f"crop_{key}.{_tmp_tag()}.tmp.jpg"
         cflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         replaced = False
         try:
@@ -572,7 +609,7 @@ def generate_image_crop(
                 _enforce_jpeg_budget(tmp_out, max_bytes=max_bytes)
                 if _atomic_replace_or_reuse(tmp_out, out_path, min_bytes=128):
                     replaced = True
-                    _prune_old_sheets()
+                    _prune_old_sheets(sheets_dir=sdir)
                     return {
                         "path": str(out_path),
                         "kb": round(out_path.stat().st_size / 1024.0, 1),

@@ -1,20 +1,24 @@
 #!/usr/bin/env python3
 """
-AntiLimity v0.1.1 — 7-Scenario Cyrillic+Spaces Sandbox Installer & Upgrade E2E Test Suite.
+AntiLimity v0.1.2 — 8-Scenario Cyrillic+Spaces+Special-Chars Sandbox Installer & Upgrade E2E Suite.
 
 Scenarios:
-  1. Clean Engine install (-Profile clean -NonInteractive) from Release ZIP (+ doctor.bat / MANIFEST.sha256 / 5 newly-native hooks)
+  1. Clean Engine install (-Profile clean -NonInteractive) from Release ZIP (+ doctor.bat / MANIFEST.sha256 / 14 native hooks)
   2. Full Engineering Profile install (-Profile engineer -NonInteractive) from Release ZIP
   3. Non-destructive upgrade over pre-existing user config (custom MCP, hooks, AGENTS.md, config.json)
   4. Idempotent 2x back-to-back re-install (millisecond-unique backups, zero duplicate blocks, MANIFEST skip)
   5. Clean Uninstall & Full Rollback (both upgraded custom config & fresh install, zero directory nesting)
   6. Raw git clone install without prebuilt binaries (6a: pure-Python + AST fallback; 6b: default auto-compile/fallback)
-  7. Zero-Data-Loss v0.1.0 -> v0.1.1 upgrade (custom quota_guard_config.json deep-merge, live ace_state.db rows
+  7. Zero-Data-Loss v0.1.0 -> v0.1.2 upgrade (custom quota_guard_config.json deep-merge, live ace_state.db rows
      preserved across isolated self-test, missing MANIFEST.sha256 upgrade, locked quota_guard_fast.exe atomic
      rename-swap, --doctor check, and uninstall.ps1 -KeepMemory verification)
+  8. v0.1.1 -> v0.1.2 Upgrade & Hardening (INS-1..5): pre-install backup pointer preservation across multi-hop
+     upgrades, engineer -> clean unmodified rule/skill cleanup with user-edit preservation, ReadOnly file swap,
+     mid-install self-test failure transactional auto-rollback, sibling mcp_config.json top-level key preservation
+     on uninstall, and Cyrillic+&-path safety.
 
 Usage:
-  python -B tests/test_installer_e2e.py --zip dist/AntiLimity-v0.1.1-win64.zip
+  python -B tests/test_installer_e2e.py --zip dist/AntiLimity-v0.1.2-win64.zip
 """
 from __future__ import annotations
 
@@ -25,6 +29,7 @@ import json
 import os
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -33,6 +38,7 @@ import zipfile
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+EXPECTED_VER = (REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip()
 PASS_COUNT = 0
 FAIL_COUNT = 0
 
@@ -117,8 +123,8 @@ def release_win_handle(handle: int) -> None:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="AntiLimity v0.1.1 7-scenario installer & upgrade E2E test")
-    ap.add_argument("--zip", required=True, help="Path to built AntiLimity-v0.1.1-win64.zip")
+    ap = argparse.ArgumentParser(description=f"AntiLimity v{EXPECTED_VER} 8-scenario installer & upgrade E2E test")
+    ap.add_argument("--zip", required=True, help=f"Path to built AntiLimity-v{EXPECTED_VER}-win64.zip")
     args = ap.parse_args()
 
     zip_path = Path(args.zip).resolve()
@@ -131,7 +137,7 @@ def main() -> int:
     extracted_dir = sandbox / "Распаковка Архива"
     extracted_dir.mkdir(parents=True, exist_ok=True)
 
-    print(f"=== AntiLimity v0.1.1 Installer & Upgrade E2E Suite (ZIP={zip_path.name}) ===")
+    print(f"=== AntiLimity v{EXPECTED_VER} Installer & Upgrade E2E Suite (ZIP={zip_path.name}) ===")
 
     try:
         with zipfile.ZipFile(zip_path, "r") as zf:
@@ -164,11 +170,11 @@ def main() -> int:
             assert "quota_guard_fast.exe" in hooks["quota-guard"]["PreInvocation"][0]["command"]
             pre_matchers = {entry["matcher"]: entry["hooks"][0]["command"] for entry in hooks["quota-guard"]["PreToolUse"]}
             native_matcher = next((m for m in pre_matchers if "mcp_ace_read" in m), "")
-            for newly_native in ("write_file", "run_command", "search_web", "manage_task", "send_message"):
+            for newly_native in ("mcp_ace_memory", "define_subagent", "write_file", "run_command", "search_web", "manage_task", "send_message"):
                 assert newly_native in native_matcher, f"{newly_native} missing from native PreToolUse matcher: {native_matcher}"
             assert "quota_guard_fast.exe" in pre_matchers[native_matcher]
             qg = assert_zero_bom_json(cfg / "quota_guard_config.json")
-            assert qg["version"] == "0.1.1" and qg["product"] == "AntiLimity" and qg["test_overrides"] == {}
+            assert qg["version"] == EXPECTED_VER and qg["product"] == "AntiLimity" and qg["test_overrides"] == {}
             assert (cfg / "scripts" / "quota_guard_fast.exe").is_file()
             assert (cfg / "scripts" / "vendor_py312" / "tree_sitter").is_dir()
             assert (cfg / "scripts" / "vendor_py312" / "MANIFEST.sha256").is_file()
@@ -176,7 +182,7 @@ def main() -> int:
             assert not list((cfg / "scripts" / "vendor_py312").rglob("__pycache__"))
             skill_txt = (cfg / "skills" / "ace-context-engine" / "SKILL.md").read_text(encoding="utf-8")
             assert "<USERPROFILE>" not in skill_txt and str(home1) in skill_txt
-            return "native C++20 (5 newly-native hooks) + vendor_py312 MANIFEST + doctor.bat + Clean AGENTS.md OK"
+            return "native C++20 (14 native hooks) + vendor_py312 MANIFEST + doctor.bat + Clean AGENTS.md OK"
 
         run_scenario("Scenario 1: Clean Engine (Release ZIP)", s1_clean_engine)
 
@@ -416,9 +422,9 @@ def main() -> int:
 
             assert res.returncode == 0, f"Upgrade failed while .exe locked: rc={res.returncode}\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
 
-            # 1. Verify quota_guard_config.json upgraded to 0.1.1 AND preserved all custom overrides + added new defaults
+            # 1. Verify quota_guard_config.json upgraded to EXPECTED_VER AND preserved all custom overrides + added new defaults
             qg_up = assert_zero_bom_json(cfg7 / "quota_guard_config.json")
-            assert qg_up["version"] == "0.1.1" and qg_up.get("release") == "0.1.1", qg_up
+            assert qg_up["version"] == EXPECTED_VER and qg_up.get("release") == EXPECTED_VER, qg_up
             assert qg_up["precliff_175k_tokens"] == 168000, f"Lost precliff override: {qg_up}"
             assert qg_up["subagent_soft_tokens"] == 310000, f"Lost subagent_soft override: {qg_up}"
             assert qg_up["read_batch_threshold"] == 9, f"Lost read_batch override: {qg_up}"
@@ -510,11 +516,172 @@ def main() -> int:
             return f"config-merged + 5/5 DB tables intact + locked-exe-swapped + MANIFEST-upgraded + {doc_note} + KeepMemory OK"
 
         run_scenario(
-            "Scenario 7: Zero-Data-Loss v0.1.0 -> v0.1.1 Upgrade & -KeepMemory Uninstall",
+            f"Scenario 7: Zero-Data-Loss v0.1.0 -> v{EXPECTED_VER} Upgrade & -KeepMemory Uninstall",
             s7_zero_data_loss_upgrade_and_keep_memory,
         )
 
+        # ------------------------------------------------------------------
+        # Scenario 8: v0.1.1 -> v0.1.2 Upgrade, engineer->clean Cleanup, ReadOnly Swap,
+        #             Mid-Install Auto-Rollback & Sibling mcp_config.json Preservation (INS-1..5)
+        # ------------------------------------------------------------------
+        home8 = sandbox / "Юзер 8 A & B Роллбэк"
+        gem8 = home8 / ".gemini"
+        cfg8 = gem8 / "config"
+        (cfg8 / "scripts").mkdir(parents=True, exist_ok=True)
+        (cfg8 / "rules").mkdir(parents=True, exist_ok=True)
+        (cfg8 / "skills" / "deep-review").mkdir(parents=True, exist_ok=True)
+        (cfg8 / "skills" / "root-cause-debug").mkdir(parents=True, exist_ok=True)
+
+        # Seed true pre-AntiLimity backup (as created by v0.1.1 initial install)
+        orig_bak8 = gem8 / "_config_backup_2026-01-01_00-00-00_000_before_antilimity"
+        orig_bak8.mkdir(parents=True, exist_ok=True)
+        true_pre_agents = "# True Pre-AntiLimity Baseline\n- Keep original team rules.\n"
+        true_pre_mcp = {
+            "globalTimeout": 90,
+            "inputs": [{"id": "api-token", "type": "promptString"}],
+            "mcpServers": {"custom-srv": {"command": "node", "args": ["srv.js"]}},
+        }
+        (orig_bak8 / "AGENTS.md").write_text(true_pre_agents, encoding="utf-8")
+        (orig_bak8 / "mcp_config.json").write_text(json.dumps(true_pre_mcp, indent=2) + "\n", encoding="utf-8")
+        # v0.1.1 only wrote _antilimity_last_backup.txt (no _antilimity_preinstall_backup.txt yet)
+        (gem8 / "_antilimity_last_backup.txt").write_text(str(orig_bak8), encoding="utf-8")
+
+        # Seed active v0.1.1 engineer-profile installation
+        (cfg8 / "quota_guard_config.json").write_text(
+            json.dumps({"product": "AntiLimity", "version": "0.1.1", "release": "0.1.1", "read_batch_threshold": 11, "test_overrides": {}}, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        (cfg8 / "scripts" / "ace_mcp.py").write_text("# v0.1.1 stub\n", encoding="utf-8")
+        (cfg8 / "AGENTS.md").write_text("# AntiLimity — Open-Source Senior Engineering Profile\n# v0.1.1\n", encoding="utf-8")
+        (cfg8 / "mcp_config.json").write_text(
+            json.dumps(
+                {
+                    "globalTimeout": 90,
+                    "inputs": [{"id": "api-token", "type": "promptString"}],
+                    "mcpServers": {
+                        "custom-srv": {"command": "node", "args": ["srv.js"]},
+                        "ace": {"command": "python", "args": ["-u", "ace_mcp.py"]},
+                    },
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        # Copy 4 engineer-only files: 3 unmodified (MUST be removed on engineer->clean) + 1 user-modified (MUST survive!)
+        shutil.copy2(pack_root / "payload" / "rules" / "game-re-checklists.md", cfg8 / "rules" / "game-re-checklists.md")
+        custom_glsl_rule = (pack_root / "payload" / "rules" / "glsl-spirv.md").read_text(encoding="utf-8") + "\n# USER CUSTOM RULE EDIT\n"
+        (cfg8 / "rules" / "glsl-spirv.md").write_text(custom_glsl_rule, encoding="utf-8")
+        shutil.copy2(pack_root / "payload" / "skills" / "deep-review" / "SKILL.md", cfg8 / "skills" / "deep-review" / "SKILL.md")
+        shutil.copy2(pack_root / "payload" / "skills" / "root-cause-debug" / "SKILL.md", cfg8 / "skills" / "root-cause-debug" / "SKILL.md")
+        shutil.copy2(pack_root / "payload" / "rules" / "multi-agent-orchestration.md", cfg8 / "rules" / "multi-agent-orchestration.md")
+
+        # Mark critical files ReadOnly to verify INS-2 Clear-ReadOnlyAttr + atomic swap
+        ro_targets = [
+            cfg8 / "AGENTS.md",
+            cfg8 / "quota_guard_config.json",
+            cfg8 / "mcp_config.json",
+            cfg8 / "rules" / "multi-agent-orchestration.md",
+            cfg8 / "rules" / "game-re-checklists.md",
+        ]
+        for rt in ro_targets:
+            os.chmod(rt, stat.S_IREAD)
+
+        def s8_v011_upgrade_cleanup_readonly_rollback_siblings() -> str:
+            # 8a. Upgrade v0.1.1 (engineer) -> v0.1.2 (clean) over ReadOnly files & '&' in TargetHome
+            r8a = run_ps(install_ps1, ["-TargetHome", str(home8), "-Profile", "clean", "-NonInteractive", "-NoRestart"])
+            assert r8a.returncode == 0, f"8a upgrade failed rc={r8a.returncode}\nSTDOUT:\n{r8a.stdout}\nSTDERR:\n{r8a.stderr}"
+
+            qg8 = assert_zero_bom_json(cfg8 / "quota_guard_config.json")
+            assert qg8["version"] == EXPECTED_VER and qg8.get("release") == EXPECTED_VER, qg8
+            assert qg8["read_batch_threshold"] == 11, qg8
+
+            # INS-3: Unmodified engineer-only files cleaned; user-modified glsl-spirv.md preserved!
+            assert not (cfg8 / "rules" / "game-re-checklists.md").exists(), "Leaked unmodified game-re-checklists.md!"
+            assert not (cfg8 / "skills" / "deep-review").exists(), "Leaked unmodified deep-review skill!"
+            assert not (cfg8 / "skills" / "root-cause-debug").exists(), "Leaked unmodified root-cause-debug skill!"
+            assert (cfg8 / "rules" / "glsl-spirv.md").read_text(encoding="utf-8") == custom_glsl_rule, "User-modified glsl-spirv.md was clobbered!"
+
+            # INS-1: Pre-install backup pointer migrated from v0.1.1 last_backup & preserved!
+            pre_ptr_file = gem8 / "_antilimity_preinstall_backup.txt"
+            last_ptr_file = gem8 / "_antilimity_last_backup.txt"
+            assert pre_ptr_file.is_file(), "Missing _antilimity_preinstall_backup.txt!"
+            assert Path(pre_ptr_file.read_text(encoding="utf-8").strip()).resolve() == orig_bak8.resolve(), (
+                f"Pre-install backup pointer clobbered: {pre_ptr_file.read_text(encoding='utf-8')}"
+            )
+            assert Path(last_ptr_file.read_text(encoding="utf-8").strip()).resolve() != orig_bak8.resolve(), (
+                "Last backup pointer did not advance to v0.1.1 backup!"
+            )
+
+            # 8b. Transactional mid-install / self-test auto-rollback (INS-1)
+            broken_pack = sandbox / "Сломанный Пакет"
+            shutil.copytree(pack_root, broken_pack)
+            (broken_pack / "payload" / "scripts" / "ace_outliner.py").write_text("def broken_syntax(:\n    pass\n", encoding="utf-8")
+            snap_before = {
+                "agents": (cfg8 / "AGENTS.md").read_bytes(),
+                "qg": (cfg8 / "quota_guard_config.json").read_bytes(),
+                "outliner": (cfg8 / "scripts" / "ace_outliner.py").read_bytes(),
+                "pre_ptr": pre_ptr_file.read_text(encoding="utf-8"),
+                "last_ptr": last_ptr_file.read_text(encoding="utf-8"),
+            }
+            r8b = run_ps(
+                broken_pack / "installer" / "install.ps1",
+                ["-TargetHome", str(home8), "-Profile", "engineer", "-NonInteractive", "-NoRestart"],
+            )
+            assert r8b.returncode != 0, f"Broken pack unexpectedly succeeded:\n{r8b.stdout}"
+            assert (cfg8 / "AGENTS.md").read_bytes() == snap_before["agents"], "Auto-rollback failed to restore AGENTS.md!"
+            assert (cfg8 / "quota_guard_config.json").read_bytes() == snap_before["qg"], "Auto-rollback failed to restore quota_guard_config.json!"
+            assert (cfg8 / "scripts" / "ace_outliner.py").read_bytes() == snap_before["outliner"], "Auto-rollback left broken ace_outliner.py!"
+            assert not (cfg8 / "rules" / "game-re-checklists.md").exists(), "Auto-rollback left newly added engineer rule behind!"
+            assert pre_ptr_file.read_text(encoding="utf-8") == snap_before["pre_ptr"], "Failed install clobbered _antilimity_preinstall_backup.txt!"
+            assert last_ptr_file.read_text(encoding="utf-8") == snap_before["last_ptr"], "Failed install clobbered _antilimity_last_backup.txt!"
+
+            # 8c. INS-5: uninstall.ps1 preserves sibling top-level keys in mcp_config.json (even when backup is absent!)
+            home8_sib = sandbox / "Юзер 8б Sibling Keys"
+            r_sib_in = run_ps(install_ps1, ["-TargetHome", str(home8_sib), "-Profile", "clean", "-NonInteractive", "-NoRestart"])
+            assert r_sib_in.returncode == 0, f"sib install failed:\n{r_sib_in.stdout}\n{r_sib_in.stderr}"
+            sib_mcp_path = home8_sib / ".gemini" / "config" / "mcp_config.json"
+            sib_mcp = assert_zero_bom_json(sib_mcp_path)
+            sib_mcp["customRootSetting"] = {"mode": "strict", "version": 7}
+            sib_mcp["inputs"] = [{"id": "db_pass"}]
+            sib_mcp["mcpServers"]["other-srv"] = {"command": "node", "args": ["o.js"]}
+            sib_mcp_path.write_text(json.dumps(sib_mcp, indent=2) + "\n", encoding="utf-8")
+            # Remove backups so uninstall exercises live mcp_config.json stripping directly
+            for p_rm in list((home8_sib / ".gemini").glob("_antilimity_*")) + list((home8_sib / ".gemini").glob("_config_backup_*")):
+                if p_rm.is_dir():
+                    shutil.rmtree(p_rm)
+                else:
+                    p_rm.unlink(missing_ok=True)
+            r_sib_un = run_ps(uninstall_ps1, ["-TargetHome", str(home8_sib), "-NonInteractive", "-NoRestart"])
+            assert r_sib_un.returncode == 0, f"sib uninstall failed:\n{r_sib_un.stdout}\n{r_sib_un.stderr}"
+            sib_after = assert_zero_bom_json(sib_mcp_path)
+            assert "ace" not in sib_after.get("mcpServers", {}), sib_after
+            assert "other-srv" in sib_after.get("mcpServers", {}), sib_after
+            assert sib_after.get("customRootSetting") == {"mode": "strict", "version": 7}, f"INS-5 dropped sibling key: {sib_after}"
+            assert sib_after.get("inputs") == [{"id": "db_pass"}], f"INS-5 dropped inputs sibling key: {sib_after}"
+
+            # 8d. Default uninstall on multi-hop upgraded home8 restores TRUE pre-AntiLimity baseline (not v0.1.1!)
+            r8d = run_ps(uninstall_ps1, ["-TargetHome", str(home8), "-NonInteractive", "-NoRestart"])
+            assert r8d.returncode == 0, f"8d uninstall failed:\n{r8d.stdout}\n{r8d.stderr}"
+            assert (cfg8 / "AGENTS.md").read_text(encoding="utf-8") == true_pre_agents, "Uninstall restored v0.1.1 instead of true pre-install baseline!"
+            mcp8_restored = assert_zero_bom_json(cfg8 / "mcp_config.json")
+            assert mcp8_restored.get("globalTimeout") == 90 and "ace" not in mcp8_restored.get("mcpServers", {}) and "custom-srv" in mcp8_restored.get("mcpServers", {}), mcp8_restored
+
+            return "v0.1.1->v0.1.2 + ReadOnly swap + engineer->clean (user edit kept) + auto-rollback + sibling mcp_config + pre-install restore OK"
+
+        run_scenario(
+            f"Scenario 8: v0.1.1 -> v{EXPECTED_VER} Hardening (ReadOnly, Cleanup, Auto-Rollback, Sibling Keys)",
+            s8_v011_upgrade_cleanup_readonly_rollback_siblings,
+        )
+
     finally:
+        # Clear any ReadOnly bits inside sandbox before rmtree
+        for root_d, _dirs, files_d in os.walk(sandbox):
+            for fn in files_d:
+                try:
+                    os.chmod(Path(root_d) / fn, stat.S_IWRITE | stat.S_IREAD)
+                except OSError:
+                    pass
         shutil.rmtree(sandbox, ignore_errors=True)
 
     clean_ok = not sandbox.exists()

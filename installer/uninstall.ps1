@@ -3,19 +3,22 @@
     [Alias("Silent")]
     [switch]$NonInteractive,
     [switch]$NoRestart,
-    [switch]$KeepMemory
+    [switch]$KeepMemory,
+    [switch]$RollbackLastUpgrade
 )
 
 $ErrorActionPreference = "Stop"
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $OutputEncoding = [System.Text.Encoding]::UTF8
-$AntiLimityVersion = "0.1.1"
+$AntiLimityVersion = "0.1.2"
 $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 
 if ([string]::IsNullOrWhiteSpace($TargetHome)) {
     $TargetHome = $env:USERPROFILE
 }
-$TargetHome = $TargetHome.TrimEnd('\')
+if ($TargetHome.Length -gt 3) {
+    $TargetHome = $TargetHome.TrimEnd('\')
+}
 
 $GeminiDir    = Join-Path $TargetHome ".gemini"
 $ConfigDir    = Join-Path $GeminiDir  "config"
@@ -33,22 +36,100 @@ function Show-Popup([string]$title, [string]$body, [string]$icon = "Information"
     } catch {}
 }
 
+function Clear-ReadOnlyAttr([string]$path) {
+    if (-not (Test-Path -LiteralPath $path)) { return }
+    try {
+        $item = Get-Item -LiteralPath $path -Force -ErrorAction Stop
+        if (($item.Attributes -band [System.IO.FileAttributes]::ReadOnly) -ne 0) {
+            $item.Attributes = $item.Attributes -band (-bnot [System.IO.FileAttributes]::ReadOnly)
+        }
+    } catch {}
+}
+
+function Clear-ReadOnlyTree([string]$dirPath) {
+    if (-not (Test-Path -LiteralPath $dirPath)) { return }
+    Clear-ReadOnlyAttr $dirPath
+    try {
+        foreach ($it in @(Get-ChildItem -LiteralPath $dirPath -Recurse -Force -ErrorAction SilentlyContinue)) {
+            if (($it.Attributes -band [System.IO.FileAttributes]::ReadOnly) -ne 0) {
+                try { $it.Attributes = $it.Attributes -band (-bnot [System.IO.FileAttributes]::ReadOnly) } catch {}
+            }
+        }
+    } catch {}
+}
+
+function Write-Utf8NoBom([string]$path, [string]$content) {
+    $dir = Split-Path -Parent $path
+    if (-not (Test-Path -LiteralPath $dir)) {
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    }
+    $tmp = "$path.tmp.$PID." + [guid]::NewGuid().ToString("N").Substring(0, 8)
+    try {
+        [System.IO.File]::WriteAllText($tmp, $content, $Utf8NoBom)
+        if (Test-Path -LiteralPath $path -PathType Leaf) {
+            Clear-ReadOnlyAttr $path
+            [System.IO.File]::Replace($tmp, $path, $null)
+        } else {
+            Move-Item -LiteralPath $tmp -Destination $path -Force
+        }
+    } catch {
+        Clear-ReadOnlyAttr $path
+        if (Test-Path -LiteralPath $tmp -PathType Leaf) {
+            Copy-Item -LiteralPath $tmp -Destination $path -Force
+            Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+        } else {
+            [System.IO.File]::WriteAllText($path, $content, $Utf8NoBom)
+        }
+    } finally {
+        if (Test-Path -LiteralPath $tmp -PathType Leaf) {
+            Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+function Copy-FileSafe([string]$srcFile, [string]$dstFile) {
+    $dir = Split-Path -Parent $dstFile
+    if (-not (Test-Path -LiteralPath $dir)) {
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    }
+    $tmp = "$dstFile.tmp.$PID." + [guid]::NewGuid().ToString("N").Substring(0, 8)
+    try {
+        Copy-Item -LiteralPath $srcFile -Destination $tmp -Force
+        Clear-ReadOnlyAttr $tmp
+        if (Test-Path -LiteralPath $dstFile -PathType Leaf) {
+            Clear-ReadOnlyAttr $dstFile
+            [System.IO.File]::Replace($tmp, $dstFile, $null)
+        } else {
+            Move-Item -LiteralPath $tmp -Destination $dstFile -Force
+        }
+    } catch {
+        Clear-ReadOnlyAttr $dstFile
+        Copy-Item -LiteralPath $srcFile -Destination $dstFile -Force
+        Clear-ReadOnlyAttr $dstFile
+    } finally {
+        if (Test-Path -LiteralPath $tmp -PathType Leaf) {
+            Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
 function Copy-TreeMerge([string]$src, [string]$dst) {
     if (-not (Test-Path -LiteralPath $dst)) {
         New-Item -ItemType Directory -Path $dst -Force | Out-Null
     }
-    foreach ($entry in Get-ChildItem -LiteralPath $src -Force) {
+    foreach ($entry in @(Get-ChildItem -LiteralPath $src -Force)) {
         $target = Join-Path $dst $entry.Name
         if ($entry.PSIsContainer) {
             Copy-TreeMerge $entry.FullName $target
         } else {
-            Copy-Item -LiteralPath $entry.FullName -Destination $target -Force
+            Copy-FileSafe $entry.FullName $target
         }
     }
 }
 
 function Remove-FileBestEffort([string]$targetFile) {
     if (-not (Test-Path -LiteralPath $targetFile -PathType Leaf)) { return }
+    Clear-ReadOnlyAttr $targetFile
     try {
         Remove-Item -LiteralPath $targetFile -Force -ErrorAction Stop
     } catch {
@@ -65,7 +146,12 @@ Write-Host "   AntiLimity v$AntiLimityVersion — Uninstaller                   
 Write-Host "====================================================================" -ForegroundColor Yellow
 
 $BackupDir = ""
-foreach ($ptrName in @("_antilimity_last_backup.txt", "_quotaguard_last_backup.txt")) {
+$ptrPriority = if ($RollbackLastUpgrade) {
+    @("_antilimity_last_backup.txt", "_antilimity_preinstall_backup.txt", "_quotaguard_last_backup.txt")
+} else {
+    @("_antilimity_preinstall_backup.txt", "_antilimity_last_backup.txt", "_quotaguard_last_backup.txt")
+}
+foreach ($ptrName in $ptrPriority) {
     $ptr = Join-Path $GeminiDir $ptrName
     if (Test-Path -LiteralPath $ptr -PathType Leaf) {
         $cand = ([System.IO.File]::ReadAllText($ptr, [System.Text.Encoding]::UTF8)).Trim()
@@ -81,21 +167,36 @@ if (-not $BackupDir -and (Test-Path -LiteralPath $GeminiDir)) {
     if ($latest) { $BackupDir = $latest.FullName }
 }
 
-# Clean only ACE / QuotaGuard entries from mcp_config.json and hooks.json (preserve other MCP servers & custom hooks)
+# Clean only ACE / QuotaGuard entries from mcp_config.json and hooks.json (preserve sibling top-level keys, other MCP servers & custom hooks)
 $mcpPath = Join-Path $ConfigDir "mcp_config.json"
 if (Test-Path -LiteralPath $mcpPath -PathType Leaf) {
     try {
         $m = ([System.IO.File]::ReadAllText($mcpPath, [System.Text.Encoding]::UTF8)) | ConvertFrom-Json
-        if ($m -and $m.PSObject.Properties["mcpServers"] -and $m.mcpServers) {
-            $kept = [ordered]@{}
-            foreach ($prop in $m.mcpServers.PSObject.Properties) {
-                if ($prop.Name -ne "ace") { $kept[$prop.Name] = $prop.Value }
+        if ($m) {
+            $outRoot = [ordered]@{}
+            $siblingCount = 0
+            foreach ($topProp in $m.PSObject.Properties) {
+                if ($topProp.Name -ne "mcpServers") {
+                    $outRoot[$topProp.Name] = $topProp.Value
+                    $siblingCount++
+                }
             }
-            if ($kept.Count -eq 0) {
-                Remove-Item -LiteralPath $mcpPath -Force
+            $kept = [ordered]@{}
+            $hadServersProp = $false
+            if ($m.PSObject.Properties["mcpServers"] -and $m.mcpServers) {
+                $hadServersProp = $true
+                foreach ($prop in $m.mcpServers.PSObject.Properties) {
+                    if ($prop.Name -ne "ace") { $kept[$prop.Name] = $prop.Value }
+                }
+            }
+            if ($kept.Count -eq 0 -and $siblingCount -eq 0) {
+                Remove-FileBestEffort $mcpPath
             } else {
-                $outMcp = ([ordered]@{ mcpServers = $kept } | ConvertTo-Json -Depth 16) + "`n"
-                [System.IO.File]::WriteAllText($mcpPath, $outMcp, $Utf8NoBom)
+                if ($kept.Count -gt 0 -or $hadServersProp) {
+                    $outRoot["mcpServers"] = $kept
+                }
+                $outMcp = ($outRoot | ConvertTo-Json -Depth 16) + "`n"
+                Write-Utf8NoBom $mcpPath $outMcp
             }
         }
     } catch {}
@@ -110,15 +211,15 @@ if (Test-Path -LiteralPath $hooksPath -PathType Leaf) {
             if ($prop.Name -ne "quota-guard") { $keptH[$prop.Name] = $prop.Value }
         }
         if ($keptH.Count -eq 0) {
-            Remove-Item -LiteralPath $hooksPath -Force
+            Remove-FileBestEffort $hooksPath
         } else {
-            [System.IO.File]::WriteAllText($hooksPath, (($keptH | ConvertTo-Json -Depth 16) + "`n"), $Utf8NoBom)
+            Write-Utf8NoBom $hooksPath (($keptH | ConvertTo-Json -Depth 16) + "`n")
         }
-    } catch { Remove-Item -LiteralPath $hooksPath -Force -ErrorAction SilentlyContinue }
+    } catch { Remove-FileBestEffort $hooksPath }
 }
 
-$qgCfg = Join-Path $ConfigDir "quota_guard_config.json"
-if (Test-Path -LiteralPath $qgCfg) { Remove-Item -LiteralPath $qgCfg -Force }
+Remove-FileBestEffort (Join-Path $ConfigDir "quota_guard_config.json")
+Remove-FileBestEffort (Join-Path $ConfigDir ".antilimity_profile_files.json")
 
 $installedScripts = @(
     "ace_branch.py", "ace_branch_runner.py", "ace_common.py", "ace_contracts.py",
@@ -155,24 +256,33 @@ if ($KeepMemory) {
 }
 foreach ($sub in @("src", ".venv_ace", "vendor_py312", "__pycache__")) {
     $sp = Join-Path $ScriptsDir $sub
-    if (Test-Path -LiteralPath $sp) { Remove-Item -LiteralPath $sp -Recurse -Force -ErrorAction SilentlyContinue }
+    if (Test-Path -LiteralPath $sp) {
+        Clear-ReadOnlyTree $sp
+        Remove-Item -LiteralPath $sp -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }
 foreach ($rf in @("game-re-checklists.md", "multi-agent-orchestration.md", "glsl-spirv.md")) {
     $p = Join-Path $RulesDir $rf
-    if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force }
+    Remove-FileBestEffort $p
 }
 foreach ($sk in @("ace-context-engine", "deep-review", "root-cause-debug")) {
     $p = Join-Path $SkillsDir $sk
-    if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Recurse -Force }
+    if (Test-Path -LiteralPath $p) {
+        Clear-ReadOnlyTree $p
+        Remove-Item -LiteralPath $p -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }
 $wfAce = Join-Path $WorkflowsDir "ace_branch"
-if (Test-Path -LiteralPath $wfAce) { Remove-Item -LiteralPath $wfAce -Recurse -Force }
+if (Test-Path -LiteralPath $wfAce) {
+    Clear-ReadOnlyTree $wfAce
+    Remove-Item -LiteralPath $wfAce -Recurse -Force -ErrorAction SilentlyContinue
+}
 
 # Remove installed AGENTS.md before restoring backup (restores cleanly to pre-install state)
 $dstAgents = Join-Path $ConfigDir "AGENTS.md"
-if (Test-Path -LiteralPath $dstAgents) { Remove-Item -LiteralPath $dstAgents -Force }
+Remove-FileBestEffort $dstAgents
 
-# Restore backup using Copy-TreeMerge (zero directory nesting bug)
+# Restore backup using Copy-TreeMerge (zero directory nesting bug, clears ReadOnly)
 $restoredNote = "AntiLimity v$AntiLimityVersion files have been removed."
 if ($BackupDir) {
     Write-Host "[OK] Restoring configuration from backup: $BackupDir" -ForegroundColor Green
@@ -182,8 +292,7 @@ if ($BackupDir) {
         $restoredNote = "Original configuration restored from backup:`n$BackupDir"
     } else {
         # Fresh pre-install state had no prior files; remove auto-created config.json if present
-        $cfgJson = Join-Path $ConfigDir "config.json"
-        if (Test-Path -LiteralPath $cfgJson) { Remove-Item -LiteralPath $cfgJson -Force }
+        Remove-FileBestEffort (Join-Path $ConfigDir "config.json")
         $restoredNote = "Clean pre-install state restored (backup: $BackupDir)."
     }
 }

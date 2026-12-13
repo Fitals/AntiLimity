@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
-"""AntiLimity v0.1.1 (ACE) Hybrid Semantic Code Graph, Compound Query Engine & Repo World Model.
+"""AntiLimity v0.1.2 (ACE) Hybrid Semantic Code Graph 2.5, Compound Query Engine & Repo World Model 2.0.
 
-Pillar A + Self-Validating Repo World Model implementation:
+Pillar A + Self-Validating Repo World Model 2.0 implementation:
 - Zero-SPOF lazy portable Tree-sitter loader (14 grammars: java, python, c, cpp, c_sharp,
   typescript/tsx, javascript, glsl, kotlin, rust, go, lua, json) with high-recall/high-precision
   stdlib AST & comment-stripped lexical fallback on Python 3.10-3.14.
 - Persistent per-repo SQLite WAL graph (graph_<repo_id>.db under ACE_CACHE_DIR) with
-  auto_vacuum=INCREMENTAL, foreign_keys=ON, external-content nodes_fts triggers,
-  nullable edges.src_node_id, compact unresolved_refs, and mandatory composite indexes.
-- File-level os.scandir repo fingerprinting (`compute_repo_fingerprint`) for zero-staleness
-  delta sync + handle-safe `HotRepoCacheRegistry` + `repo_world_snapshots`.
+  pooled thread-local RO connections via HotRepoCacheRegistry.checkout(), Win32 watcher
+  O(k) delta sync (<5 ms warm), auto_vacuum=INCREMENTAL, foreign_keys=ON, external-content
+  nodes_fts triggers, nullable edges.src_node_id, compact unresolved_refs, and composite indexes.
+- Graph 2.5 deep semantics: bidirectional shortest call-path (query_path / action='path' / bundle op='path'),
+  selective AST READS_FIELD + WRITES_FIELD/RESETS_FIELD + query_field_access(), multi-hop
+  dossier(depth=1..3), fuzzy FQN resolution, and Repo World Model 2.0 seeding (tests_for, modules).
 - Fully-qualified static call resolution (`ast_fqn_exact`), Java `::` method references,
   method-level `OVERRIDES` + polymorphic expansion, TS/JS barrel `REEXPORTS` + `tsconfig.json`
   paths, Rust `mod`/`use`/`impl Trait`, Go same-dir packages + structural interfaces,
@@ -19,7 +21,7 @@ Pillar A + Self-Validating Repo World Model implementation:
   GLSL/Vulkan (.vsh/.fsh/.glsl/.comp/.wgsl, pack-root-relative #include "/lib/...",
   layout(binding=...) SHADER_BINDS), C/C++ .h<->.cpp decl-def unification + virtual
   overrides + function-like #define macros, Python self.attr + callbacks + constants.
-- Compound actions: dossier, impact, query, bundle, manifest, ext_type, verify, map, status
+- Compound actions: dossier, impact, path, query, bundle, manifest, ext_type, verify, map, status
   + mandatory provenance tag (resolution_mode=static_ast_only | lsp_enriched) + opt-in clangd.
 """
 
@@ -29,6 +31,7 @@ import ast
 import atexit
 import collections
 import concurrent.futures
+import contextlib
 import hashlib
 import json
 import math
@@ -41,22 +44,26 @@ import sys
 import threading
 import time
 import warnings
+import weakref
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 from urllib.parse import unquote
 
 import ace_common
 import ace_outliner
 
-SCHEMA_VERSION = "0.1.1"
-GRAPH_SCHEMA_VERSION = "0.1.1"
+SCHEMA_VERSION = "0.1.2"
+GRAPH_SCHEMA_VERSION = "0.1.2"
 MAX_FILE_BYTES = 1_048_576  # 1 MiB
 MAX_JSON_BYTES = 65_536     # 64 KiB cap for config/manifest JSON
 FULL_SCAN_TTL_SEC = 30.0    # Non-Git full os.scandir TTL
 GIT_STATUS_TTL_SEC = 2.0    # Short burst cache for repeated hot calls on Git repos
 MAX_REVIVE_FILES = 25       # Bounded unresolved_refs revival cap
 MAX_CASCADE_FILES = 25      # Bounded return_type diff cascade cap
+MAX_READS_FIELD_PER_FILE = 24  # Cap materialized READS_FIELD edges per file (DB growth < 15%)
+MAX_PATH_DEPTH = 8          # Bidirectional shortest-path max hop clamp
+MAX_PATH_VISITED = 2_000    # Bidirectional shortest-path visited node cap
 MAX_BFS_NODES = 250
 MAX_BFS_DEPTH = 4
 DOSSIER_BODY_MAX_LINES = 80
@@ -72,17 +79,14 @@ PROVENANCE_NOTE = (
 )
 
 _EXTRA_GRAPH_SKIP_DIRS = frozenset({"crash-reports", "saves", "screenshots"})
-ALWAYS_SKIP_DIRS = ace_common.ALWAYS_SKIP_DIRS | _EXTRA_GRAPH_SKIP_DIRS
+ALWAYS_SKIP_DIRS = ace_common.ALWAYS_SKIP_DIRS
 # Only skipped OUTSIDE source trees (preserves src/.../render/target/*!)
 BUILD_ROOT_SKIP_DIRS = ace_common.BUILD_ROOT_SKIP_DIRS
 SKIP_DIRS = ALWAYS_SKIP_DIRS | BUILD_ROOT_SKIP_DIRS
 
 
 def _graph_skip_dir(dir_name: str, rel_parts_lower: tuple[str, ...] = ()) -> bool:
-    """Canonical source-aware directory skip filter combining ace_common.should_skip_dir + game runtime dirs."""
-    low = str(dir_name or "").lower()
-    if low in _EXTRA_GRAPH_SKIP_DIRS:
-        return True
+    """Unified directory skip filter matching ace_common.should_skip_dir (eliminates B4 WORLD_DRIFT)."""
     return ace_common.should_skip_dir(dir_name, rel_parts_lower)
 
 
@@ -372,6 +376,8 @@ _TS_QUERY_STRINGS: dict[str, str] = {
         (formal_parameter) @param_var
         (enhanced_for_statement) @for_var
         (assignment_expression) @assign
+        (update_expression) @upd
+        (field_access) @fld_acc
         (method_invocation) @call
         (object_creation_expression) @new_call
         (method_reference) @mref
@@ -384,6 +390,7 @@ _TS_QUERY_STRINGS: dict[str, str] = {
         (decorated_definition) @dec_def
         (assignment) @assign
         (augmented_assignment) @assign
+        (attribute) @fld_acc
         (call) @call
         (dictionary) @dict_lit
         (typed_parameter) @param_var
@@ -400,6 +407,8 @@ _TS_QUERY_STRINGS: dict[str, str] = {
         (field_declaration) @field_def
         (parameter_declaration) @param_var
         (assignment_expression) @assign
+        (update_expression) @upd
+        (field_expression) @fld_acc
         (call_expression) @call
     """,
     "cpp": """
@@ -415,6 +424,8 @@ _TS_QUERY_STRINGS: dict[str, str] = {
         (field_declaration) @field_def
         (parameter_declaration) @param_var
         (assignment_expression) @assign
+        (update_expression) @upd
+        (field_expression) @fld_acc
         (call_expression) @call
     """,
     "c_sharp": """
@@ -433,6 +444,9 @@ _TS_QUERY_STRINGS: dict[str, str] = {
         (local_declaration_statement) @local_var
         (parameter) @param_var
         (assignment_expression) @assign
+        (postfix_unary_expression) @upd
+        (prefix_unary_expression) @upd
+        (member_access_expression) @fld_acc
         (invocation_expression) @call
         (object_creation_expression) @new_call
     """,
@@ -453,6 +467,8 @@ _TS_QUERY_STRINGS: dict[str, str] = {
         (optional_parameter) @param_var
         (assignment_expression) @assign
         (augmented_assignment_expression) @assign
+        (update_expression) @upd
+        (member_expression) @fld_acc
         (call_expression) @call
         (new_expression) @new_call
     """,
@@ -473,6 +489,8 @@ _TS_QUERY_STRINGS: dict[str, str] = {
         (optional_parameter) @param_var
         (assignment_expression) @assign
         (augmented_assignment_expression) @assign
+        (update_expression) @upd
+        (member_expression) @fld_acc
         (call_expression) @call
         (new_expression) @new_call
     """,
@@ -486,6 +504,8 @@ _TS_QUERY_STRINGS: dict[str, str] = {
         (variable_declarator) @var_decl
         (assignment_expression) @assign
         (augmented_assignment_expression) @assign
+        (update_expression) @upd
+        (member_expression) @fld_acc
         (call_expression) @call
         (new_expression) @new_call
     """,
@@ -523,6 +543,7 @@ _TS_QUERY_STRINGS: dict[str, str] = {
         (let_declaration) @local_var
         (assignment_expression) @assign
         (compound_assignment_expr) @assign
+        (field_expression) @fld_acc
         (call_expression) @call
     """,
     "go": """
@@ -536,6 +557,9 @@ _TS_QUERY_STRINGS: dict[str, str] = {
         (parameter_declaration) @param_var
         (short_var_declaration) @local_var
         (assignment_statement) @assign
+        (inc_statement) @upd
+        (dec_statement) @upd
+        (selector_expression) @fld_acc
         (call_expression) @call
     """,
     "lua": """
@@ -751,6 +775,9 @@ def _is_test_file(rel_path: str, text_head: str = "") -> int:
 
 
 def _should_index_file(rel_path: str, size_bytes: int) -> Optional[str]:
+    parts_low = [p.lower() for p in rel_path.replace("\\", "/").split("/") if p]
+    if any(p in _EXTRA_GRAPH_SKIP_DIRS for p in parts_low[:-1]):
+        return None
     ext = os.path.splitext(rel_path)[1].lower()
     lang = EXT_TO_LANG.get(ext)
     if not lang:
@@ -763,11 +790,10 @@ def _should_index_file(rel_path: str, size_bytes: int) -> Optional[str]:
         base = os.path.basename(rel_path).lower()
         if base in JSON_SKIP_NAMES:
             return None
-        parts = [p.lower() for p in rel_path.replace("\\", "/").split("/")]
-        if any(p in JSON_ASSET_DIR_SKIP for p in parts):
+        if any(p in JSON_ASSET_DIR_SKIP for p in parts_low):
             return None
         # Keep manifests/configs/mixins/shaders json; skip deep data/assets jsons unless mixin or shader
-        if ("assets" in parts or "data" in parts) and "mixin" not in base and "shaders" not in parts:
+        if ("assets" in parts_low or "data" in parts_low) and "mixin" not in base and "shaders" not in parts_low:
             return None
     return lang
 
@@ -1284,13 +1310,15 @@ def _extract_java(src: bytes, text: str, root: Any, matches: list[Any], nodes: l
                 if tname and tname != "var":
                     local_types.setdefault(enc.temp_idx, {})[vnm] = tname
 
-    # 4b. Field Writes & Resets (WRITES_FIELD / RESETS_FIELD — NO global READS_FIELD bloat!)
+    # 4b. Field Writes, Updates & Resets (WRITES_FIELD / RESETS_FIELD) + span tracking for selective READS_FIELD
+    written_spans: set[tuple[int, int]] = set()
     for an in all_caps["assign"]:
         left = an.child_by_field_name("left")
         right = an.child_by_field_name("right")
         op_n = an.child_by_field_name("operator")
         if not left:
             continue
+        written_spans.add((left.start_byte, left.end_byte))
         enc = _find_enclosing_node(nodes, an.start_byte)
         if enc is None:
             continue
@@ -1332,6 +1360,51 @@ def _extract_java(src: bytes, text: str, root: Any, matches: list[Any], nodes: l
                 meta={"rhs_preview": rhs_txt, "lhs": lhs_txt},
             ))
 
+    # 4c. Unary ++ / -- field updates (WRITES_FIELD)
+    for un in all_caps["upd"]:
+        u_txt = _clean_ws(_node_text(src, un), 120)
+        op_s = "++" if "++" in u_txt else ("--" if "--" in u_txt else "")
+        if not op_s:
+            continue
+        tgt_n = next((c for c in un.children if c.is_named), None)
+        if tgt_n is None:
+            continue
+        written_spans.add((tgt_n.start_byte, tgt_n.end_byte))
+        enc = _find_enclosing_node(nodes, un.start_byte)
+        if enc is None:
+            continue
+        enc_idx = enc.temp_idx
+        cls_idx = enc.parent_idx if enc.kind in ("method", "constructor") else (enc_idx if enc.kind in ("class", "mixin", "enum", "record") else None)
+        fname = ""
+        recv = ""
+        hint = ""
+        if tgt_n.type == "field_access":
+            obj_n = tgt_n.child_by_field_name("object")
+            fld_n = tgt_n.child_by_field_name("field")
+            if obj_n and fld_n:
+                recv = _clean_ws(_node_text(src, obj_n), 100)
+                fname = _node_text(src, fld_n).strip()
+                base = recv.split(".")[0].strip()
+                if base == "this" and "." in recv and cls_idx is not None:
+                    hint = class_field_types.get(cls_idx, {}).get(recv.split(".", 1)[1].split(".")[0], "")
+                elif base not in ("this", "super") and "(" not in recv and "." not in recv:
+                    hint = local_types.get(enc_idx, {}).get(base, "") or (class_field_types.get(cls_idx, {}).get(base, "") if cls_idx is not None else "")
+        elif tgt_n.type == "identifier":
+            cand = _node_text(src, tgt_n).strip()
+            if cls_idx is not None and cand in class_field_names.get(cls_idx, set()) and cand not in local_var_names.get(enc_idx, set()):
+                fname = cand
+                recv = "this"
+        if fname:
+            raw_edges.append(RawEdge(
+                src_node_idx=enc_idx,
+                kind="WRITES_FIELD",
+                raw_target=fname,
+                receiver=recv,
+                receiver_type_hint=hint,
+                line=un.start_point[0] + 1,
+                meta={"rhs_preview": op_s, "lhs": _clean_ws(_node_text(src, tgt_n), 120)},
+            ))
+
     # 5. Calls, constructors & method references
     for cn in all_caps["call"]:
         nm = cn.child_by_field_name("name")
@@ -1344,6 +1417,8 @@ def _extract_java(src: bytes, text: str, root: Any, matches: list[Any], nodes: l
         enc_idx = enc.temp_idx if enc else None
         cls_idx = enc.parent_idx if (enc and enc.kind in ("method", "constructor")) else enc_idx
         if recv and (callee in _COLLECTION_RESET_METHODS or callee in _COLLECTION_MUTATE_METHODS):
+            if obj is not None:
+                written_spans.add((obj.start_byte, obj.end_byte))
             _extract_collection_field_mutation(
                 callee, recv, enc_idx, cls_idx,
                 class_field_names.get(cls_idx, set()) if cls_idx is not None else set(),
@@ -1435,6 +1510,47 @@ def _extract_java(src: bytes, text: str, root: Any, matches: list[Any], nodes: l
                 line=mr.start_point[0] + 1,
                 meta={"ref_kind": "method_ref"},
             ))
+
+    # 5b. Selective AST READS_FIELD (explicit member accesses excluding LHS writes/updates/collection-mutates)
+    seen_reads: set[tuple[Optional[int], str, str, int]] = set()
+    for fa in all_caps["fld_acc"]:
+        if len(seen_reads) >= MAX_READS_FIELD_PER_FILE * 2:
+            break
+        if (fa.start_byte, fa.end_byte) in written_spans:
+            continue
+        obj_n = fa.child_by_field_name("object")
+        fld_n = fa.child_by_field_name("field")
+        if not obj_n or not fld_n:
+            continue
+        fname = _node_text(src, fld_n).strip()
+        recv = _clean_ws(_node_text(src, obj_n), 100)
+        if not fname or not recv or fname in ("length", "class") or recv in EXTERNAL_COMMON_RECEIVERS:
+            continue
+        enc = _find_enclosing_node(nodes, fa.start_byte)
+        if enc is None:
+            continue
+        enc_idx = enc.temp_idx
+        cls_idx = enc.parent_idx if enc.kind in ("method", "constructor") else (enc_idx if enc.kind in ("class", "mixin", "enum", "record") else None)
+        ln = fa.start_point[0] + 1
+        rk = (enc_idx, fname, recv, ln)
+        if rk in seen_reads:
+            continue
+        seen_reads.add(rk)
+        hint = ""
+        base = recv.split(".")[0].strip()
+        if base == "this" and "." in recv and cls_idx is not None:
+            hint = class_field_types.get(cls_idx, {}).get(recv.split(".", 1)[1].split(".")[0], "")
+        elif base not in ("this", "super") and "(" not in recv and "." not in recv:
+            hint = local_types.get(enc_idx, {}).get(base, "") or (class_field_types.get(cls_idx, {}).get(base, "") if cls_idx is not None else "")
+        raw_edges.append(RawEdge(
+            src_node_idx=enc_idx,
+            kind="READS_FIELD",
+            raw_target=fname,
+            receiver=recv,
+            receiver_type_hint=hint,
+            line=ln,
+            meta={"expr": f"{recv}.{fname}"[:120]},
+        ))
 
     _extract_shader_lit_refs(text, nodes, raw_edges)
     return pkg
@@ -1815,6 +1931,63 @@ def _extract_python(src: bytes, text: str, root: Any, matches: list[Any], nodes:
                             meta={"ref_kind": "dispatch"},
                         ))
 
+    # 7. Selective AST READS_FIELD (explicit member accesses excluding LHS writes, call targets, and collection mutates)
+    py_skip_spans: set[tuple[int, int]] = set()
+    for an in all_caps["assign"]:
+        l_n = an.child_by_field_name("left")
+        if l_n is not None:
+            py_skip_spans.add((l_n.start_byte, l_n.end_byte))
+    for cn in all_caps["call"]:
+        fn_n = cn.child_by_field_name("function")
+        if fn_n is not None:
+            py_skip_spans.add((fn_n.start_byte, fn_n.end_byte))
+            if fn_n.type == "attribute":
+                at_n = fn_n.child_by_field_name("attribute")
+                ob_n = fn_n.child_by_field_name("object")
+                if at_n and ob_n and _node_text(src, at_n) in (_COLLECTION_RESET_METHODS | _COLLECTION_MUTATE_METHODS):
+                    py_skip_spans.add((ob_n.start_byte, ob_n.end_byte))
+    seen_py_reads: set[tuple[Optional[int], str, str, int]] = set()
+    for fa in all_caps["fld_acc"]:
+        if len(seen_py_reads) >= MAX_READS_FIELD_PER_FILE * 2:
+            break
+        if (fa.start_byte, fa.end_byte) in py_skip_spans:
+            continue
+        p_t = fa.parent.type if fa.parent is not None else ""
+        if p_t in ("decorator", "type", "import_from_statement", "dotted_name"):
+            continue
+        obj_n = fa.child_by_field_name("object")
+        attr_n = fa.child_by_field_name("attribute")
+        if not obj_n or not attr_n:
+            continue
+        recv = _clean_ws(_node_text(src, obj_n), 100)
+        fname = _node_text(src, attr_n).strip()
+        if not fname or not recv or fname.startswith("__") or recv in EXTERNAL_COMMON_RECEIVERS or "(" in recv:
+            continue
+        enc = _find_enclosing_node(nodes, fa.start_byte)
+        if enc is None:
+            continue
+        enc_idx = enc.temp_idx
+        cls_idx = enc.parent_idx if enc.kind == "method" else (enc_idx if enc.kind == "class" else None)
+        ln = fa.start_point[0] + 1
+        rk = (enc_idx, fname, recv, ln)
+        if rk in seen_py_reads:
+            continue
+        seen_py_reads.add(rk)
+        hint = ""
+        if recv.startswith("self.") and recv.count(".") == 1 and cls_idx is not None:
+            hint = class_field_types.get(cls_idx, {}).get(recv.split(".", 1)[1], "")
+        elif "." not in recv and recv not in ("self", "cls", "super"):
+            hint = local_types.get(enc_idx, {}).get(recv, "")
+        raw_edges.append(RawEdge(
+            src_node_idx=enc_idx,
+            kind="READS_FIELD",
+            raw_target=fname,
+            receiver=recv,
+            receiver_type_hint=hint,
+            line=ln,
+            meta={"expr": f"{recv}.{fname}"[:120]},
+        ))
+
     _extract_shader_lit_refs(text, nodes, raw_edges)
     return ""
 
@@ -2191,6 +2364,98 @@ def _extract_c_cpp(src: bytes, text: str, lang: str, root: Any, matches: list[An
             receiver=recv,
             receiver_type_hint=hint,
             line=cn.start_point[0] + 1,
+        ))
+
+    # 6b. Unary ++ / -- field updates (WRITES_FIELD) + selective AST READS_FIELD
+    cpp_skip_spans: set[tuple[int, int]] = set()
+    for an in all_caps["assign"]:
+        ln_n = an.child_by_field_name("left")
+        if ln_n is not None:
+            cpp_skip_spans.add((ln_n.start_byte, ln_n.end_byte))
+    for cn in all_caps["call"]:
+        fn_n = cn.child_by_field_name("function")
+        if fn_n is not None:
+            cpp_skip_spans.add((fn_n.start_byte, fn_n.end_byte))
+            if fn_n.type == "field_expression":
+                fl_n = fn_n.child_by_field_name("field")
+                ar_n = fn_n.child_by_field_name("argument")
+                if fl_n and ar_n and _node_text(src, fl_n) in (_COLLECTION_RESET_METHODS | _COLLECTION_MUTATE_METHODS):
+                    cpp_skip_spans.add((ar_n.start_byte, ar_n.end_byte))
+    for un in all_caps["upd"]:
+        u_txt = _clean_ws(_node_text(src, un), 120)
+        op_s = "++" if "++" in u_txt else ("--" if "--" in u_txt else "")
+        tgt_n = un.child_by_field_name("argument") or next((c for c in un.children if c.is_named), None)
+        if not op_s or tgt_n is None:
+            continue
+        cpp_skip_spans.add((tgt_n.start_byte, tgt_n.end_byte))
+        enc = _find_enclosing_node(nodes, un.start_byte)
+        if enc is None:
+            continue
+        enc_idx = enc.temp_idx
+        cls_idx = enc.parent_idx if enc.kind == "method" else None
+        cls_nm = nodes[cls_idx].name if cls_idx is not None else (enc.qualname.rsplit("::", 1)[0].split("::")[-1] if "::" in enc.qualname else "")
+        fname = ""
+        recv = ""
+        hint = ""
+        if tgt_n.type == "field_expression":
+            arg_n = tgt_n.child_by_field_name("argument")
+            fld_n = tgt_n.child_by_field_name("field")
+            if arg_n and fld_n:
+                recv = _clean_ws(_node_text(src, arg_n), 100)
+                fname = _node_text(src, fld_n).strip()
+                base = re.split(r"(?:->|\.|::)", recv)[0].strip("*&() ")
+                if base not in ("this",) and "->" not in recv and "." not in recv and "::" not in recv:
+                    hint = local_types.get(enc_idx, {}).get(base, "") or (class_field_types.get(cls_idx, {}).get(base, "") if cls_idx is not None else "")
+        elif tgt_n.type == "identifier":
+            cand = _node_text(src, tgt_n).strip()
+            known_flds = class_field_names.get(cls_idx, set()) if cls_idx is not None else class_field_names_by_cls.get(cls_nm, set())
+            if cand in known_flds and cand not in local_var_names.get(enc_idx, set()):
+                fname, recv = cand, "this"
+                if cls_nm and cls_idx is None:
+                    hint = cls_nm
+        if fname:
+            raw_edges.append(RawEdge(
+                src_node_idx=enc_idx, kind="WRITES_FIELD", raw_target=fname,
+                receiver=recv, receiver_type_hint=hint, line=un.start_point[0] + 1,
+                meta={"rhs_preview": op_s, "lhs": _clean_ws(_node_text(src, tgt_n), 120)},
+            ))
+
+    seen_cpp_reads: set[tuple[Optional[int], str, str, int]] = set()
+    for fe in all_caps["fld_acc"]:
+        if len(seen_cpp_reads) >= MAX_READS_FIELD_PER_FILE * 2:
+            break
+        if (fe.start_byte, fe.end_byte) in cpp_skip_spans:
+            continue
+        arg_n = fe.child_by_field_name("argument")
+        fld_n = fe.child_by_field_name("field")
+        if not arg_n or not fld_n:
+            continue
+        recv = _clean_ws(_node_text(src, arg_n), 100)
+        fname = _node_text(src, fld_n).strip()
+        if not fname or not recv or recv in EXTERNAL_COMMON_RECEIVERS or "(" in recv:
+            continue
+        enc = _find_enclosing_node(nodes, fe.start_byte)
+        if enc is None:
+            continue
+        enc_idx = enc.temp_idx
+        cls_idx = enc.parent_idx if enc.kind == "method" else None
+        ln = fe.start_point[0] + 1
+        rk = (enc_idx, fname, recv, ln)
+        if rk in seen_cpp_reads:
+            continue
+        seen_cpp_reads.add(rk)
+        hint = ""
+        base = re.split(r"(?:->|\.|::)", recv)[0].strip("*&() ")
+        if base == "this" and ("->" in recv or "." in recv) and cls_idx is not None:
+            sub = re.split(r"(?:->|\.)", recv, maxsplit=1)[1]
+            if "->" not in sub and "." not in sub:
+                hint = class_field_types.get(cls_idx, {}).get(sub, "")
+        elif base not in ("this",) and "->" not in recv and "." not in recv and "::" not in recv:
+            hint = local_types.get(enc_idx, {}).get(base, "") or (class_field_types.get(cls_idx, {}).get(base, "") if cls_idx is not None else "")
+        raw_edges.append(RawEdge(
+            src_node_idx=enc_idx, kind="READS_FIELD", raw_target=fname,
+            receiver=recv, receiver_type_hint=hint, line=ln,
+            meta={"expr": f"{recv}.{fname}"[:120]},
         ))
 
     _extract_shader_lit_refs(text, nodes, raw_edges)
@@ -2887,6 +3152,83 @@ def _extract_ts_js(src: bytes, text: str, lang: str, root: Any, matches: list[An
                 enc = _find_enclosing_node(nodes, nc.start_byte)
                 raw_edges.append(RawEdge(enc.temp_idx if enc else None, "CALLS", tnm, "", "", nc.start_point[0] + 1, meta={"is_new": True}))
 
+    # 4b. Unary ++ / -- updates (WRITES_FIELD) + selective AST READS_FIELD
+    ts_skip_spans: set[tuple[int, int]] = set()
+    for an in all_caps["assign"]:
+        ln_n = an.child_by_field_name("left")
+        if ln_n is not None:
+            ts_skip_spans.add((ln_n.start_byte, ln_n.end_byte))
+    for cn in all_caps["call"]:
+        fn_n = cn.child_by_field_name("function")
+        if fn_n is not None:
+            ts_skip_spans.add((fn_n.start_byte, fn_n.end_byte))
+            if fn_n.type == "member_expression":
+                pr_n = fn_n.child_by_field_name("property")
+                ob_n = fn_n.child_by_field_name("object")
+                if pr_n and ob_n and _node_text(src, pr_n) in (_COLLECTION_RESET_METHODS | _COLLECTION_MUTATE_METHODS):
+                    ts_skip_spans.add((ob_n.start_byte, ob_n.end_byte))
+    for un in all_caps["upd"]:
+        u_txt = _clean_ws(_node_text(src, un), 120)
+        op_s = "++" if "++" in u_txt else ("--" if "--" in u_txt else "")
+        tgt_n = un.child_by_field_name("argument") or next((c for c in un.children if c.is_named), None)
+        if not op_s or tgt_n is None:
+            continue
+        ts_skip_spans.add((tgt_n.start_byte, tgt_n.end_byte))
+        if tgt_n.type == "member_expression":
+            ob_n = tgt_n.child_by_field_name("object")
+            pr_n = tgt_n.child_by_field_name("property")
+            if ob_n and pr_n:
+                enc = _find_enclosing_node(nodes, un.start_byte)
+                if enc is not None:
+                    enc_idx = enc.temp_idx
+                    cls_idx = enc.parent_idx if enc.kind == "method" else (enc_idx if enc.kind == "class" else None)
+                    recv = _clean_ws(_node_text(src, ob_n), 100)
+                    fname = _node_text(src, pr_n).strip()
+                    hint = ""
+                    if recv.startswith("this.") and recv.count(".") == 1 and cls_idx is not None:
+                        hint = class_field_types.get(cls_idx, {}).get(recv.split(".", 1)[1], "")
+                    elif "." not in recv and "(" not in recv and recv != "this":
+                        hint = local_types.get(enc_idx, {}).get(recv, "")
+                    if fname:
+                        raw_edges.append(RawEdge(
+                            enc_idx, "WRITES_FIELD", fname, recv, hint, un.start_point[0] + 1,
+                            meta={"rhs_preview": op_s, "lhs": _clean_ws(_node_text(src, tgt_n), 120)},
+                        ))
+
+    seen_ts_reads: set[tuple[Optional[int], str, str, int]] = set()
+    for me in all_caps["fld_acc"]:
+        if len(seen_ts_reads) >= MAX_READS_FIELD_PER_FILE * 2:
+            break
+        if (me.start_byte, me.end_byte) in ts_skip_spans:
+            continue
+        ob_n = me.child_by_field_name("object")
+        pr_n = me.child_by_field_name("property")
+        if not ob_n or not pr_n:
+            continue
+        recv = _clean_ws(_node_text(src, ob_n), 100)
+        fname = _node_text(src, pr_n).strip()
+        if not fname or not recv or fname in ("length", "prototype") or recv in EXTERNAL_COMMON_RECEIVERS or "(" in recv:
+            continue
+        enc = _find_enclosing_node(nodes, me.start_byte)
+        if enc is None:
+            continue
+        enc_idx = enc.temp_idx
+        cls_idx = enc.parent_idx if enc.kind == "method" else (enc_idx if enc.kind == "class" else None)
+        ln = me.start_point[0] + 1
+        rk = (enc_idx, fname, recv, ln)
+        if rk in seen_ts_reads:
+            continue
+        seen_ts_reads.add(rk)
+        hint = ""
+        if recv.startswith("this.") and recv.count(".") == 1 and cls_idx is not None:
+            hint = class_field_types.get(cls_idx, {}).get(recv.split(".", 1)[1], "")
+        elif "." not in recv and recv != "this":
+            hint = local_types.get(enc_idx, {}).get(recv, "")
+        raw_edges.append(RawEdge(
+            enc_idx, "READS_FIELD", fname, recv, hint, ln,
+            meta={"expr": f"{recv}.{fname}"[:120]},
+        ))
+
     _extract_shader_lit_refs(text, nodes, raw_edges)
     return ""
 
@@ -3546,6 +3888,99 @@ def _extract_generic_ts(src: bytes, text: str, lang: str, root: Any, matches: li
                 enc = _find_enclosing_node(nodes, nc.start_byte)
                 raw_edges.append(RawEdge(enc.temp_idx if enc else None, "CALLS", tnm, "", "", nc.start_point[0] + 1, meta={"is_new": True}))
 
+    # Unary ++ / -- updates (C# / Go WRITES_FIELD) + selective AST READS_FIELD (C# / Rust / Go)
+    if lang in ("c_sharp", "rust", "go"):
+        gen_skip_spans: set[tuple[int, int]] = set()
+        for an in all_caps["assign"]:
+            ln_n = an.child_by_field_name("left") or (an.children[0] if an.children else None)
+            if ln_n is not None:
+                gen_skip_spans.add((ln_n.start_byte, ln_n.end_byte))
+                if ln_n.type == "expression_list":
+                    for ch in ln_n.children:
+                        if ch.is_named:
+                            gen_skip_spans.add((ch.start_byte, ch.end_byte))
+        for cn in all_caps["call"]:
+            fn_n = cn.child_by_field_name("function") or cn.child_by_field_name("name") or (cn.children[0] if cn.children else None)
+            if fn_n is not None:
+                gen_skip_spans.add((fn_n.start_byte, fn_n.end_byte))
+                ftxt_c = _clean_ws(_node_text(src, fn_n), 120)
+                m_mut = re.match(r"^(.+?)\.([A-Za-z_][A-Za-z0-9_]*)$", ftxt_c)
+                if m_mut and m_mut.group(2) in (_COLLECTION_RESET_METHODS | _COLLECTION_MUTATE_METHODS):
+                    for ch in fn_n.children:
+                        if ch.is_named and ch.type in ("member_access_expression", "field_expression", "selector_expression"):
+                            gen_skip_spans.add((ch.start_byte, ch.end_byte))
+
+        for un in all_caps["upd"]:
+            u_txt = _clean_ws(_node_text(src, un), 120)
+            op_s = "++" if "++" in u_txt else ("--" if "--" in u_txt else "")
+            if not op_s:
+                continue
+            tgt_n = next((c for c in un.children if c.is_named), None)
+            if tgt_n is None:
+                continue
+            gen_skip_spans.add((tgt_n.start_byte, tgt_n.end_byte))
+            enc = _find_enclosing_node(nodes, un.start_byte)
+            if enc is None:
+                continue
+            enc_idx = enc.temp_idx
+            cls_idx = enc.parent_idx if enc.kind in ("method", "constructor") else (enc_idx if enc.kind in ("class", "struct", "record") else None)
+            cls_nm = nodes[cls_idx].name if cls_idx is not None else go_method_recv.get(enc_idx, ("", ""))[1]
+            t_txt = _clean_ws(_node_text(src, tgt_n), 120)
+            fname, recv, hint = "", "", ""
+            if re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)$", t_txt):
+                recv, fname = t_txt.split(".", 1)
+                if recv in ("this", "self") and cls_nm:
+                    hint = cls_nm
+                elif lang == "go" and enc_idx in go_method_recv and recv == go_method_recv[enc_idx][0]:
+                    hint = go_method_recv[enc_idx][1]
+                else:
+                    hint = local_types.get(enc_idx, {}).get(recv, "") or (class_field_types.get(cls_idx, {}).get(recv, "") if cls_idx is not None else "")
+            elif re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", t_txt):
+                known_flds = class_field_names.get(cls_idx, set()) if cls_idx is not None else class_field_names_by_cls.get(cls_nm, set())
+                if t_txt in known_flds and t_txt not in local_var_names.get(enc_idx, set()):
+                    fname, recv, hint = t_txt, "this", cls_nm
+            if fname:
+                raw_edges.append(RawEdge(
+                    enc_idx, "WRITES_FIELD", fname, recv, hint, un.start_point[0] + 1,
+                    meta={"rhs_preview": op_s, "lhs": t_txt},
+                ))
+
+        seen_gen_reads: set[tuple[Optional[int], str, str, int]] = set()
+        for fa in all_caps["fld_acc"]:
+            if len(seen_gen_reads) >= MAX_READS_FIELD_PER_FILE * 2:
+                break
+            if (fa.start_byte, fa.end_byte) in gen_skip_spans:
+                continue
+            ftxt = _clean_ws(_node_text(src, fa), 120)
+            m_fa = re.match(r"^([A-Za-z_][A-Za-z0-9_.]*)\.([A-Za-z_][A-Za-z0-9_]*)$", ftxt)
+            if not m_fa:
+                continue
+            recv, fname = m_fa.group(1).strip(), m_fa.group(2).strip()
+            if not fname or not recv or recv in EXTERNAL_COMMON_RECEIVERS or "(" in recv:
+                continue
+            enc = _find_enclosing_node(nodes, fa.start_byte)
+            if enc is None:
+                continue
+            enc_idx = enc.temp_idx
+            cls_idx = enc.parent_idx if enc.kind in ("method", "constructor", "function") else (enc_idx if enc.kind in ("class", "struct", "record") else None)
+            cls_nm = nodes[cls_idx].name if cls_idx is not None else go_method_recv.get(enc_idx, ("", ""))[1]
+            ln = fa.start_point[0] + 1
+            rk = (enc_idx, fname, recv, ln)
+            if rk in seen_gen_reads:
+                continue
+            seen_gen_reads.add(rk)
+            hint = ""
+            if recv in ("this", "self") and cls_nm:
+                hint = cls_nm
+            elif lang == "go" and enc_idx in go_method_recv and recv == go_method_recv[enc_idx][0]:
+                hint = go_method_recv[enc_idx][1]
+            elif "." not in recv:
+                hint = local_types.get(enc_idx, {}).get(recv, "") or (class_field_types.get(cls_idx, {}).get(recv, "") if cls_idx is not None else "")
+            raw_edges.append(RawEdge(
+                enc_idx, "READS_FIELD", fname, recv, hint, ln,
+                meta={"expr": ftxt},
+            ))
+
     return pkg
 
 
@@ -3635,6 +4070,8 @@ def _extract_python_stdlib_ast(
     class_field_types: dict[int, dict[str, str]] = {}
     class_field_nodes: dict[int, set[str]] = collections.defaultdict(set)
     ast_to_idx: dict[int, int] = {}
+    py_ast_skip_attr_ids: set[int] = set()
+    seen_py_ast_reads: set[tuple[Optional[int], str, str, int]] = set()
 
     # Pass 1: Collect imports, classes, functions/methods, constants, fields, and type hints
     def _collect_defs(stmts: list[ast.stmt], parent_idx: Optional[int], parent_qual: str, parent_kind: str) -> None:
@@ -3843,8 +4280,11 @@ def _extract_python_stdlib_ast(
             if isinstance(fn, ast.Name):
                 callee = fn.id
             elif isinstance(fn, ast.Attribute):
+                py_ast_skip_attr_ids.add(id(fn))
                 callee = fn.attr
                 recv = _clean_ws(_ast_unparse_safe(fn.value), 120)
+                if callee in (_COLLECTION_RESET_METHODS | _COLLECTION_MUTATE_METHODS) and isinstance(fn.value, ast.Attribute):
+                    py_ast_skip_attr_ids.add(id(fn.value))
             if callee:
                 if recv and (callee in _COLLECTION_RESET_METHODS or callee in _COLLECTION_MUTATE_METHODS):
                     _extract_collection_field_mutation(
@@ -3881,6 +4321,23 @@ def _extract_python_stdlib_ast(
                             elif "." not in a_recv and "(" not in a_recv and a_recv not in ("self", "cls", "super") and enc_idx is not None:
                                 a_hint = local_types.get(enc_idx, {}).get(a_recv, "")
                             raw_edges.append(RawEdge(enc_idx, "CALLS", a_nm, a_recv, a_hint, aex.lineno, meta={"ref_kind": "callback_ref"}))
+        elif isinstance(node, ast.Attribute) and isinstance(getattr(node, "ctx", None), ast.Load):
+            if id(node) not in py_ast_skip_attr_ids and enc_idx is not None:
+                r_txt = _clean_ws(_ast_unparse_safe(node.value), 100)
+                a_nm = node.attr
+                if r_txt and a_nm and not a_nm.startswith("__") and "(" not in r_txt and r_txt not in EXTERNAL_COMMON_RECEIVERS:
+                    rk = (enc_idx, a_nm, r_txt, int(getattr(node, "lineno", 0) or 0))
+                    if rk not in seen_py_ast_reads and len(seen_py_ast_reads) < MAX_READS_FIELD_PER_FILE * 2:
+                        seen_py_ast_reads.add(rk)
+                        hint = ""
+                        if r_txt.startswith("self.") and r_txt.count(".") == 1 and cls_idx is not None:
+                            hint = class_field_types.get(cls_idx, {}).get(r_txt.split(".", 1)[1], "")
+                        elif "." not in r_txt and r_txt not in ("self", "cls", "super"):
+                            hint = local_types.get(enc_idx, {}).get(r_txt, "")
+                        raw_edges.append(RawEdge(
+                            enc_idx, "READS_FIELD", a_nm, r_txt, hint, rk[3],
+                            meta={"expr": f"{r_txt}.{a_nm}"[:120]},
+                        ))
         elif isinstance(node, ast.Dict):
             lvars = local_var_names.get(enc_idx, set()) if enc_idx is not None else set()
             for val in node.values:
@@ -4553,6 +5010,51 @@ def _extract_file_fallback(abs_path: str, rel_path: str, norm_path: str, lang: s
                     if a_rhs not in _FALLBACK_CALL_KEYWORDS and a_rhs not in EXTERNAL_BUILTIN_FUNCS:
                         raw_edges.append(RawEdge(enc_idx, "CALLS", a_rhs, a_lhs, "", ln_no, meta={"ref_kind": "method_ref"}))
 
+        # 9d. Fallback WRITES_FIELD / RESETS_FIELD + selective READS_FIELD (when tree_sitter=None)
+        if enc is not None and enc.kind in ("method", "function", "constructor") and lang != "glsl":
+            fb_written_cols: set[tuple[int, int]] = set()
+            for m_w in re.finditer(
+                r"\b([A-Za-z_][A-Za-z0-9_]*)\s*(?:\.|->)\s*([A-Za-z_][A-Za-z0-9_]*)\s*"
+                r"(?:(\+\+|--)|([+\-*/%&|^]?=)(?![=>])\s*([^;,\n]+))",
+                cln,
+            ):
+                fb_recv, fb_fld = m_w.group(1), m_w.group(2)
+                if fb_recv in EXTERNAL_COMMON_RECEIVERS or fb_fld in _FALLBACK_CALL_KEYWORDS:
+                    continue
+                fb_written_cols.add((m_w.start(1), m_w.end(2)))
+                u_op, a_op, rhs_s = m_w.group(3) or "", m_w.group(4) or "", (m_w.group(5) or "").strip()
+                op_s = u_op or a_op
+                ek = "RESETS_FIELD" if (a_op == "=" and _is_reset_rhs(rhs_s, a_op)) else "WRITES_FIELD"
+                h_t = local_types.get(enc_idx, {}).get(fb_recv, "") if (enc_idx is not None and fb_recv not in ("this", "self")) else ""
+                raw_edges.append(RawEdge(
+                    enc_idx, ek, fb_fld, fb_recv, h_t, ln_no,
+                    meta={"rhs_preview": (u_op or rhs_s)[:120], "lhs": f"{fb_recv}.{fb_fld}"},
+                ))
+            for m_cm in re.finditer(
+                r"\b([A-Za-z_][A-Za-z0-9_]*)\s*(?:\.|->)\s*([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(",
+                cln,
+            ):
+                fb_recv, fb_fld, cm_fn = m_cm.group(1), m_cm.group(2), m_cm.group(3)
+                if cm_fn in (_COLLECTION_RESET_METHODS | _COLLECTION_MUTATE_METHODS):
+                    fb_written_cols.add((m_cm.start(1), m_cm.end(2)))
+                    ek = "RESETS_FIELD" if cm_fn in _COLLECTION_RESET_METHODS else "WRITES_FIELD"
+                    h_t = local_types.get(enc_idx, {}).get(fb_recv, "") if (enc_idx is not None and fb_recv not in ("this", "self")) else ""
+                    raw_edges.append(RawEdge(
+                        enc_idx, ek, fb_fld, fb_recv, h_t, ln_no,
+                        meta={"rhs_preview": f".{cm_fn}(...)", "lhs": f"{fb_recv}.{fb_fld}"},
+                    ))
+            for m_rd in re.finditer(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*(?:\.|->)\s*([A-Za-z_][A-Za-z0-9_]*)\b(?!\s*\()", cln):
+                if (m_rd.start(1), m_rd.end(2)) in fb_written_cols:
+                    continue
+                fb_recv, fb_fld = m_rd.group(1), m_rd.group(2)
+                if fb_recv in EXTERNAL_COMMON_RECEIVERS or fb_fld in _FALLBACK_CALL_KEYWORDS or fb_fld in ("length", "class", "prototype"):
+                    continue
+                h_t = local_types.get(enc_idx, {}).get(fb_recv, "") if (enc_idx is not None and fb_recv not in ("this", "self")) else ""
+                raw_edges.append(RawEdge(
+                    enc_idx, "READS_FIELD", fb_fld, fb_recv, h_t, ln_no,
+                    meta={"expr": f"{fb_recv}.{fb_fld}"[:120]},
+                ))
+
     _extract_shader_lit_refs(text, nodes, raw_edges)
     return ParsedFile(
         abs_path=abs_path,
@@ -4900,9 +5402,98 @@ class _ClangdBridge:
 _CLANGD_BRIDGE = _ClangdBridge()
 
 
+def _atexit_close_graph_engine(eng_ref: "weakref.ReferenceType[AceGraphEngine]") -> None:
+    eng = eng_ref()
+    if eng is not None:
+        try:
+            eng.close()
+        except Exception:
+            pass
+
+
+class _GraphRoPoolHandle:
+    """Thread-safe pooled thread-local RO SQLite handle stored in HotRepoCacheRegistry (SLOT_GRAPH_RO).
+
+    Every thread gets its own RO WAL connection protected by a per-conn RLock; dead threads are
+    pruned automatically when count > 32, and close() acquires each per-conn RLock before closing
+    (`0` cross-thread sqlite3_close SIGSEGV, `0 WinError 32` when evicted via ref-counted checkout).
+    """
+
+    def __init__(self, db_path: Path) -> None:
+        self.db_path = Path(db_path)
+        self._lock = threading.Lock()
+        self._conns: dict[int, tuple[sqlite3.Connection, threading.RLock]] = {}
+        self._closed = False
+
+    def _make_ro_conn(self) -> sqlite3.Connection:
+        uri = self.db_path.resolve().as_uri() + "?mode=ro"
+        con = sqlite3.connect(uri, uri=True, timeout=5.0, isolation_level=None, check_same_thread=False)
+        con.execute("PRAGMA busy_timeout=5000")
+        con.execute("PRAGMA query_only=ON")
+        con.execute("PRAGMA temp_store=MEMORY")
+        con.execute("PRAGMA mmap_size=33554432")
+        return con
+
+    def _prune_dead_locked(self) -> list[tuple[sqlite3.Connection, threading.RLock]]:
+        if len(self._conns) <= 32:
+            return []
+        live_tids = {t.ident for t in threading.enumerate() if t.ident is not None}
+        dead = [tid for tid in self._conns if tid not in live_tids]
+        out: list[tuple[sqlite3.Connection, threading.RLock]] = []
+        for tid in dead:
+            pair = self._conns.pop(tid, None)
+            if pair is not None:
+                out.append(pair)
+        return out
+
+    def acquire(self) -> tuple[sqlite3.Connection, threading.RLock] | None:
+        tid = threading.get_ident()
+        with self._lock:
+            if self._closed:
+                return None
+            existing = self._conns.get(tid)
+            if existing is not None:
+                return existing
+        con = self._make_ro_conn()
+        rlk = threading.RLock()
+        pair = (con, rlk)
+        to_close: list[tuple[sqlite3.Connection, threading.RLock]] = []
+        with self._lock:
+            if self._closed:
+                to_close.append(pair)
+                pair = None  # type: ignore[assignment]
+            else:
+                old = self._conns.get(tid)
+                if old is not None:
+                    to_close.append(old)
+                self._conns[tid] = pair
+                to_close.extend(self._prune_dead_locked())
+        for c, lk in to_close:
+            with lk:
+                try:
+                    c.close()
+                except Exception:
+                    pass
+        return pair
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            pairs = list(self._conns.values())
+            self._conns.clear()
+        for c, lk in pairs:
+            with lk:
+                try:
+                    c.close()
+                except Exception:
+                    pass
+
+
 # -------------------- Core Graph Engine --------------------
 class AceGraphEngine:
-    """Persistent Tree-sitter + SQLite WAL Semantic Code Graph Engine (AntiLimity v0.1.1)."""
+    """Persistent Tree-sitter + SQLite WAL Semantic Code Graph Engine 2.5 (AntiLimity v0.1.2)."""
 
     def __init__(
         self,
@@ -4911,8 +5502,20 @@ class AceGraphEngine:
     ) -> None:
         self._explicit_cache_dir: Path | None = Path(cache_dir) if cache_dir is not None else None
         self._explicit_state_db_path: Path | None = Path(state_db_path) if state_db_path is not None else None
-        self._mem_sync_meta: dict[str, dict[str, Any]] = {}
+        self._watch_lock = threading.Lock()
+        self._mem_watch_state: dict[str, dict[str, Any]] = {}
+        self._ro_lock = threading.Lock()
+        self._ro_conns: dict[tuple[str, int], tuple[sqlite3.Connection, threading.RLock]] = {}
+        self._registered_ro_slots: set[tuple[str, str]] = set()
+        self._field_read_lock = threading.Lock()
+        self._field_read_lru: collections.OrderedDict[tuple[Any, ...], list[dict[str, Any]]] = collections.OrderedDict()
+        self._ephemeral_sdb_cache: dict[str, tuple[tuple[int, int, int, int], dict[str, int]]] = {}
+        self._ephemeral_rk_empty_cache: dict[tuple[str, str], tuple[int, int, int, int]] = {}
+        self._repo_id_cache: dict[tuple[str, str], tuple[str, str, Path]] = {}
+        self._ephemeral_path_cache: dict[tuple[int, str], bool] = {}
         self._tls = threading.local()
+        self._closed = False
+        atexit.register(_atexit_close_graph_engine, weakref.ref(self))
 
     @property
     def cache_dir(self) -> Path:
@@ -4927,15 +5530,65 @@ class AceGraphEngine:
         return _active_state_db()
 
     def close(self) -> None:
-        self._mem_sync_meta.clear()
+        self._closed = True
+        with self._watch_lock:
+            self._mem_watch_state.clear()
+            self._repo_id_cache.clear()
+            self._ephemeral_path_cache.clear()
+        with self._field_read_lock:
+            self._field_read_lru.clear()
+        with self._ro_lock:
+            pairs = list(self._ro_conns.values())
+            self._ro_conns.clear()
+            reg_slots = list(self._registered_ro_slots)
+            self._registered_ro_slots.clear()
+        if reg_slots:
+            reg = ace_common.get_hot_repo_registry()
+            for rr, sl in reg_slots:
+                try:
+                    reg.invalidate(rr, slot=sl)
+                except Exception:
+                    pass
+        for c, rlk in pairs:
+            with rlk:
+                try:
+                    c.close()
+                except Exception:
+                    pass
+
+    def _is_ephemeral_fast(self, path: str | Path) -> bool:
+        """0-syscall memoized wrapper for ace_common.is_ephemeral_repo_path (respects test monkeypatching)."""
+        fn = ace_common.is_ephemeral_repo_path
+        key = (id(fn), ace_common.norm_path_key(path))
+        cached = self._ephemeral_path_cache.get(key)
+        if cached is not None:
+            return cached
+        val = bool(fn(path))
+        if len(self._ephemeral_path_cache) > 256:
+            self._ephemeral_path_cache.clear()
+        self._ephemeral_path_cache[key] = val
+        return val
 
     def db_path_for(self, root_dir: str | Path) -> tuple[str, str, Path]:
+        cdir = self.cache_dir
+        ck = (ace_common.norm_path_key(root_dir), ace_common.norm_path_key(cdir))
+        cached = self._repo_id_cache.get(ck)
+        if cached is not None:
+            return cached
         repo_id, canon_root = ace_common.ace_repo_id(str(root_dir))
-        return repo_id, canon_root, self.cache_dir / f"graph_{repo_id}.db"
+        res = (repo_id, canon_root, cdir / f"graph_{repo_id}.db")
+        if len(self._repo_id_cache) > 128:
+            self._repo_id_cache.clear()
+        self._repo_id_cache[ck] = res
+        return res
 
-    def _open_db(self, db_path: Path) -> sqlite3.Connection:
-        con = ace_common.open_sqlite_wal(db_path, init_wal=True, timeout=10.0)
+    def _open_db(self, db_path: Path, *, fast_existing: bool = False) -> sqlite3.Connection:
+        con = ace_common.open_sqlite_wal(db_path, init_wal=(not fast_existing), timeout=10.0)
         try:
+            con.execute("PRAGMA temp_store=MEMORY")
+            con.execute("PRAGMA cache_size=-4096")
+            if fast_existing:
+                return con
             con.execute("CREATE TABLE IF NOT EXISTS repo_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
             row = con.execute("SELECT value FROM repo_meta WHERE key='schema_version'").fetchone()
             grow = con.execute("SELECT value FROM repo_meta WHERE key='graph_schema_version'").fetchone()
@@ -4960,10 +5613,66 @@ class AceGraphEngine:
 
     def _open_db_ro(self, db_path: Path) -> sqlite3.Connection:
         uri = db_path.resolve().as_uri() + "?mode=ro"
-        con = sqlite3.connect(uri, uri=True, timeout=5.0)
+        con = sqlite3.connect(uri, uri=True, timeout=5.0, isolation_level=None, check_same_thread=False)
         con.execute("PRAGMA busy_timeout=5000")
         con.execute("PRAGMA query_only=ON")
+        con.execute("PRAGMA temp_store=MEMORY")
         return con
+
+    def _can_pool_ro(self, repo_root: str | Path, db_path: Path) -> bool:
+        return (
+            not self._is_ephemeral_fast(repo_root)
+            and not self._is_ephemeral_fast(db_path)
+        )
+
+    @contextlib.contextmanager
+    def _ro_session(self, repo_root: str | Path, db_path: Path) -> Iterator[sqlite3.Connection]:
+        """Yield a thread-safe RO SQLite connection (pooled via SLOT_GRAPH_RO + checkout for non-ephemeral repos,
+        strictly ephemeral open/close for temp/branch DBs -> 0 WinError 32, 0 cross-thread SIGSEGV).
+        """
+        if not self._closed and self._can_pool_ro(repo_root, db_path):
+            reg = ace_common.get_hot_repo_registry()
+            ro_slot = f"{ace_common.SLOT_GRAPH_RO}:{ace_common.norm_path_key(db_path)}"
+            reg.get_or_create(repo_root, ro_slot, lambda: _GraphRoPoolHandle(db_path))
+            rkey = (str(repo_root), ro_slot)
+            if rkey not in self._registered_ro_slots:
+                with self._ro_lock:
+                    self._registered_ro_slots.add(rkey)
+            with reg.checkout(repo_root, ro_slot) as handle:
+                if isinstance(handle, _GraphRoPoolHandle):
+                    pair = handle.acquire()
+                    if pair is not None:
+                        con, rlk = pair
+                        with rlk:
+                            if not handle._closed:
+                                yield con
+                                return
+        con = self._open_db_ro(db_path)
+        try:
+            yield con
+        finally:
+            try:
+                con.close()
+            except Exception:
+                pass
+
+    @staticmethod
+    def _db_stat_sig(db_path: Path) -> tuple[int, int, int, int]:
+        """Fast stat signature of (db mtime_ns, db size, wal mtime_ns, wal size) with 0 open handles."""
+        try:
+            st = os.stat(db_path)
+            dm, ds = int(st.st_mtime_ns), int(st.st_size)
+        except OSError:
+            return (0, -1, 0, -1)
+        wal_p = Path(str(db_path) + "-wal")
+        try:
+            wst = os.stat(wal_p)
+            wm, ws = int(wst.st_mtime_ns), int(wst.st_size)
+            if ws == 0:
+                wm = 0
+        except OSError:
+            wm, ws = 0, 0
+        return (dm, ds, wm, ws)
 
     @staticmethod
     def _create_schema(con: sqlite3.Connection) -> None:
@@ -5069,8 +5778,11 @@ class AceGraphEngine:
                 churn_30d INTEGER NOT NULL DEFAULT 0
             )""",
             "CREATE INDEX idx_nodes_name ON nodes(name)",
+            "CREATE INDEX idx_nodes_name_lower ON nodes(lower(name))",
             "CREATE INDEX idx_nodes_qualname ON nodes(qualname)",
+            "CREATE INDEX idx_nodes_qualname_lower ON nodes(lower(qualname))",
             "CREATE INDEX idx_nodes_file ON nodes(file_id)",
+            "CREATE INDEX idx_nodes_parent ON nodes(parent_node_id)",
             "CREATE INDEX idx_edges_src ON edges(src_node_id)",
             "CREATE INDEX idx_edges_src_file ON edges(src_file_id)",
             "CREATE INDEX idx_edges_dst_file ON edges(dst_file_id)",
@@ -5089,39 +5801,58 @@ class AceGraphEngine:
 
     # -------------------- Dirty Discovery & Scanning --------------------
     def _load_recent_mutations(self, since_ns: int, repo_root_norm: str) -> list[str]:
-        if not self.state_db_path.is_file():
+        sdb = self.state_db_path
+        if not sdb.is_file():
             return []
         prefix = repo_root_norm + os.sep
-        try:
-            uri = self.state_db_path.resolve().as_uri() + "?mode=ro"
-            con = sqlite3.connect(uri, uri=True, timeout=2.0)
+        since_i = int(since_ns)
+        # Fast lock-free BufferedAceStatePool snapshot for non-ephemeral state DBs (< 0.05 ms!)
+        if not ace_common.is_ephemeral_repo_path(sdb):
             try:
-                rows = con.execute(
-                    "SELECT norm_path FROM file_mutations WHERE mutated_at_ns > ?",
-                    (int(since_ns),),
-                ).fetchall()
+                muts = ace_common.get_state_pool(sdb).get_mutations_snapshot()
                 out: list[str] = []
-                for (np,) in rows:
-                    npl = ace_common.norm_path_key(np)
-                    if npl == repo_root_norm or npl.startswith(prefix):
-                        out.append(npl)
+                for np, ts_ns in muts.items():
+                    if int(ts_ns) > since_i:
+                        npl = ace_common.norm_path_key(np)
+                        if npl == repo_root_norm or npl.startswith(prefix):
+                            out.append(npl)
                 return out
-            finally:
-                con.close()
-        except Exception:
-            return []
+            except Exception:
+                pass
+        # Stat-signature cached read for ephemeral state_db_path (0 SQLite opens when unchanged, 0 held handles!)
+        sdb_key = ace_common.norm_path_key(sdb)
+        cur_sig = self._db_stat_sig(sdb)
+        cached = self._ephemeral_sdb_cache.get(sdb_key)
+        if cached is not None and cached[0] == cur_sig:
+            muts_map = cached[1]
+        else:
+            muts_map = {}
+            try:
+                uri = sdb.resolve().as_uri() + "?mode=ro"
+                con = sqlite3.connect(uri, uri=True, timeout=2.0)
+                try:
+                    for np, ts_ns in con.execute("SELECT norm_path, mutated_at_ns FROM file_mutations").fetchall():
+                        muts_map[ace_common.norm_path_key(np)] = int(ts_ns)
+                except sqlite3.OperationalError:
+                    muts_map = {}
+                finally:
+                    con.close()
+                self._ephemeral_sdb_cache[sdb_key] = (cur_sig, muts_map)
+            except Exception:
+                return []
+        return [npl for npl, ts_ns in muts_map.items() if ts_ns > since_i and (npl == repo_root_norm or npl.startswith(prefix))]
 
     @staticmethod
     def _scan_workspace_files(
         repo_root: str,
         walked_files: list[tuple[str, int, int]] | None = None,
     ) -> dict[str, tuple[str, str, str, int, int]]:
-        """Filtered os.scandir via ace_common.compute_repo_fingerprint (source-aware, junction/cycle-safe).
+        """Filtered workspace scan via ace_common.get_fast_repo_fingerprint (source-aware, junction/cycle-safe).
         Returns {norm_path: (abs_path, rel_path, lang, mtime_ns, size_bytes)}.
         """
         found: dict[str, tuple[str, str, str, int, int]] = {}
         if walked_files is None:
-            _, walked_files = ace_common.compute_repo_fingerprint(repo_root, skip_fn=_graph_skip_dir)
+            _, walked_files = ace_common.get_fast_repo_fingerprint(repo_root, skip_fn=ace_common.should_skip_dir)
         root_abs = os.path.abspath(repo_root)
         for rel_posix, mtime_ns, size_bytes in walked_files:
             lang = _should_index_file(rel_posix, size_bytes)
@@ -5169,7 +5900,7 @@ class AceGraphEngine:
 
     @staticmethod
     def _git_head_sha(repo_root: str) -> str:
-        return ace_common.read_git_head_fast(repo_root, short=False)
+        return ace_common.read_git_head_fast(repo_root, short=True)
 
     @staticmethod
     def _git_diff_files(repo_root: str, old_sha: str, new_sha: str) -> Optional[list[str]]:
@@ -6000,6 +6731,8 @@ class AceGraphEngine:
         unresolved_to_insert: list[tuple[int, str]] = []
 
         for fid, (pf, idx_to_nid) in parsed_by_fid.items():
+            reads_emitted_in_file = 0
+            seen_resolved_reads: set[tuple[Optional[int], int]] = set()
             imp_info = imp_info_by_fid[fid]
             resolved_fids: set[int] = imp_info["resolved_fids"]
             ext_names: set[str] = imp_info["external_names"]
@@ -6257,6 +6990,73 @@ class AceGraphEngine:
                         edges_to_insert.append((
                             snid, fid, None, fallback_dfid, kind, tgt, recv, hint,
                             re_e.line, 0.82, "ast_field_write_unlinked", meta_j,
+                        ))
+                    continue
+
+                if kind == "READS_FIELD":
+                    if reads_emitted_in_file >= MAX_READS_FIELD_PER_FILE:
+                        continue
+                    f_row = None
+                    own_recv = recv in ("this", "self", "cls", enclosing_cls_name)
+                    if own_recv and enclosing_cls_name:
+                        cand_r = _find_member_in_hierarchy(enclosing_cls_name, tgt, True, prefer_fids, pf.package_or_ns, prefer_field=True)
+                        if cand_r is not None and cand_r[2] in ("field", "constant"):
+                            f_row = cand_r
+                        elif enclosing_mixin_targets:
+                            for mt in enclosing_mixin_targets:
+                                cand_r = _find_member_in_hierarchy(mt, tgt, True, prefer_fids, pf.package_or_ns, prefer_field=True)
+                                if cand_r is not None and cand_r[2] in ("field", "constant"):
+                                    f_row = cand_r
+                                    break
+                    if f_row is None and hint and hint in ws_types:
+                        cand_r = _find_member_in_hierarchy(hint, tgt, True, prefer_fids, pf.package_or_ns, prefer_field=True)
+                        if cand_r is not None and cand_r[2] in ("field", "constant"):
+                            f_row = cand_r
+                    if f_row is None and recv and ("." in recv or "::" in recv) and "(" not in recv:
+                        fq_leaf, fq_fids, fq_pkg = _resolve_fqn_receiver_type(recv)
+                        if fq_leaf:
+                            exact_f = [
+                                r for r in members_by_cls.get((fq_leaf, tgt), [])
+                                if r[1] in fq_fids and r[2] in ("field", "constant") and not _is_shadow(r)
+                            ]
+                            if exact_f:
+                                f_row = _pick_best(exact_f, fq_fids, fq_pkg, prefer_field=True)
+                            else:
+                                cand_r = _find_member_in_hierarchy(fq_leaf, tgt, True, fq_fids | prefer_fids, fq_pkg, prefer_field=True)
+                                if cand_r is not None and cand_r[2] in ("field", "constant"):
+                                    f_row = cand_r
+                    if f_row is None and recv:
+                        clean_r = recv.split("::")[-1].strip()
+                        if clean_r in ws_types:
+                            cand_r = _find_member_in_hierarchy(clean_r, tgt, True, prefer_fids, pf.package_or_ns, prefer_field=True)
+                            if cand_r is not None and cand_r[2] in ("field", "constant"):
+                                f_row = cand_r
+                        elif clean_r in alias_to_fid:
+                            afid = alias_to_fid[clean_r]
+                            ahits = [r for r in nodes_by_name.get(tgt, []) if r[1] == afid and r[2] in ("field", "constant")]
+                            if ahits:
+                                f_row = _pick_best(ahits, prefer_fids, pf.package_or_ns, prefer_field=True)
+                    if f_row is None and recv:
+                        # Only fall back to workspace field lookup if unambiguous (< 5 defs) AND scoped to imported/same-pkg file
+                        fcands = [r for r in nodes_by_name.get(tgt, []) if r[2] in ("field", "constant") and not _is_shadow(r)]
+                        if 1 <= len(fcands) < 5:
+                            scoped = [r for r in fcands if r[1] in prefer_fids]
+                            if len(scoped) == 1:
+                                f_row = scoped[0]
+                    if f_row is not None and f_row[2] in ("field", "constant"):
+                        # Respect < 5 ambiguous definitions guard when not disambiguated by own_recv/typed receiver
+                        if not own_recv and not hint:
+                            all_fdefs = [r for r in nodes_by_name.get(tgt, []) if r[2] in ("field", "constant")]
+                            if len(all_fdefs) >= 5 and recv.split("::")[-1].strip() not in ws_types:
+                                continue
+                        rk_pair = (snid, int(f_row[0]))
+                        if rk_pair in seen_resolved_reads:
+                            continue
+                        seen_resolved_reads.add(rk_pair)
+                        reads_emitted_in_file += 1
+                        edges_to_insert.append((
+                            snid, fid, f_row[0], f_row[1], "READS_FIELD", tgt, recv, hint,
+                            re_e.line, 0.94, "ast_field_read", meta_j,
                         ))
                     continue
 
@@ -6880,17 +7680,81 @@ class AceGraphEngine:
             [(fid, round(pr[fid] * n, 4), in_deg[fid], len(adj[fid]), churn_by_rel.get(rel_by_fid.get(fid, ""), 0)) for fid in fids],
         )
 
-    def _record_hot_sync_slot(self, repo_root: str, db_path: Path, repo_fp: str, now_ts: float) -> None:
-        """Record warm pure-metadata sync state in HotRepoCacheRegistry (NEVER pins temp/branch repos or DBs)."""
-        db_key = str(db_path)
-        self._mem_sync_meta[db_key] = {"repo_fp": repo_fp, "last_sync_ts": now_ts}
-        if not ace_common.is_ephemeral_repo_path(repo_root) and not ace_common.is_ephemeral_repo_path(db_path):
-            slot_key = f"graph_meta:{ace_common.norm_path_key(db_path)}"
+    def _watch_slot_key(self, db_path: Path) -> str:
+        return f"{ace_common.SLOT_GRAPH_WATCH_PREFIX}:{ace_common.norm_path_key(db_path)}"
+
+    def _get_watch_state(self, repo_root: str, db_path: Path) -> dict[str, Any] | None:
+        db_key = ace_common.norm_path_key(db_path)
+        with self._watch_lock:
+            val = self._mem_watch_state.get(db_key)
+            if isinstance(val, dict):
+                return val
+        if not self._is_ephemeral_fast(repo_root):
+            slot_val = ace_common.get_hot_repo_registry().get(repo_root, self._watch_slot_key(db_path))
+            if isinstance(slot_val, dict):
+                with self._watch_lock:
+                    self._mem_watch_state[db_key] = slot_val
+                return slot_val
+        return None
+
+    def _record_hot_sync_slot(
+        self,
+        repo_root: str,
+        db_path: Path,
+        repo_fp: str,
+        now_ts: float,
+        *,
+        watch_gen: int = 0,
+        head_gen: int = 0,
+        last_sync_ns: int = 0,
+        cold_built: bool = True,
+        files_meta: dict[str, tuple[int, int]] | None = None,
+    ) -> None:
+        """Record pure-metadata watch sync state in HotRepoCacheRegistry (NEVER pins OS handles on temp paths)."""
+        db_key = ace_common.norm_path_key(db_path)
+        stat_sig = self._db_stat_sig(db_path)
+        db_data_ver = -1
+        ro_conn_id = 0
+        if not self._closed and self._can_pool_ro(repo_root, db_path) and db_path.is_file():
+            try:
+                with self._ro_session(repo_root, db_path) as ro_con:
+                    db_data_ver = int(ro_con.execute("PRAGMA data_version").fetchone()[0])
+                    ro_conn_id = id(ro_con)
+            except Exception:
+                db_data_ver = -1
+                ro_conn_id = 0
+
+        state_obj: dict[str, Any] = {
+            "watch_gen": int(watch_gen),
+            "head_gen": int(head_gen),
+            "repo_fp": str(repo_fp),
+            "last_sync_ns": int(last_sync_ns),
+            "last_sync_ts": float(now_ts),
+            "db_data_ver": db_data_ver,
+            "ro_conn_id": ro_conn_id,
+            "db_stat_sig": stat_sig,
+            "cold_built": bool(cold_built),
+            "schema_version": SCHEMA_VERSION,
+            "graph_schema_version": GRAPH_SCHEMA_VERSION,
+            "files_meta": files_meta if files_meta is not None else {},
+        }
+        with self._watch_lock:
+            self._mem_watch_state[db_key] = state_obj
+        if not ace_common.is_ephemeral_repo_path(repo_root):
             ace_common.get_hot_repo_registry().set(
                 repo_root,
-                slot_key,
-                {"repo_fp": repo_fp, "last_sync_ts": now_ts, "schema_version": SCHEMA_VERSION},
+                self._watch_slot_key(db_path),
+                state_obj,
             )
+
+    @staticmethod
+    def _hash_files_meta(files_meta: dict[str, tuple[int, int]]) -> str:
+        """Compute bit-exact SHA-1 matching ace_common.compute_repo_fingerprint without os.scandir."""
+        h = hashlib.sha1()
+        for rel in sorted(files_meta.keys()):
+            mt, sz = files_meta[rel]
+            h.update(f"{rel}\x00{mt}\x00{sz}\n".encode("utf-8", errors="replace"))
+        return h.hexdigest()
 
     def _upsert_repo_world_snapshot(
         self,
@@ -6902,38 +7766,25 @@ class AceGraphEngine:
         summary_md: str = "",
         top_hubs: list[dict[str, Any]] | None = None,
         recipes: list[str] | None = None,
+        tests_for: dict[str, list[str]] | None = None,
+        modules: list[dict[str, Any]] | None = None,
+        invariants: list[dict[str, Any]] | None = None,
+        source_action: str = "graph",
     ) -> bool:
-        """Atomically persist a compact self-validating Repo World Model snapshot in ace_state.db."""
-        if not summary_md:
-            return False
-        s_md = ace_common._truncate_utf8_head(summary_md, 2800, prefer_newline=True)
-        g_head = git_head or ace_common.read_git_head_fast(repo_root, short=False)
-        r_fp = repo_fp
-        if not r_fp:
-            r_fp, _ = ace_common.compute_repo_fingerprint(repo_root, skip_fn=_graph_skip_dir)
-        hubs_j = json.dumps(top_hubs or [], ensure_ascii=False, separators=(",", ":"))
-        rec_j = json.dumps(recipes or [], ensure_ascii=False, separators=(",", ":"))
-        now_ts = time.time()
-        sdb = self.state_db_path
-        try:
-            con = ace_common.open_sqlite_wal(sdb, init_wal=True, timeout=5.0)
-            try:
-                ace_common.ensure_ace_state_schema(con)
-                ace_common.sqlite_write_immediate(
-                    con,
-                    sdb,
-                    lambda: con.execute(
-                        "INSERT OR REPLACE INTO repo_world_snapshots"
-                        "(repo_id, repo_root, git_head, repo_fp, summary_md, top_hubs_json, recipes_json, updated_at) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                        (repo_id, repo_root, g_head, r_fp, s_md, hubs_j, rec_j, now_ts),
-                    ),
-                )
-                return True
-            finally:
-                con.close()
-        except Exception:
-            return False
+        """Canonical Repo World Model 2.0 upsert delegating to ace_common.upsert_repo_world_snapshot (Fixes B4)."""
+        return ace_common.upsert_repo_world_snapshot(
+            repo_root,
+            summary_md=summary_md,
+            top_hubs=top_hubs,
+            recipes=recipes,
+            tests_for=tests_for,
+            modules=modules,
+            invariants=invariants,
+            git_head=git_head,
+            repo_fp=repo_fp,
+            state_db_path=self.state_db_path,
+            source_action=source_action,
+        )
 
     def get_repo_world_snapshot(
         self,
@@ -6941,66 +7792,226 @@ class AceGraphEngine:
         *,
         validate: bool = True,
     ) -> dict[str, Any] | None:
-        """Read and optionally self-validate the persisted Repo World Model snapshot from ace_state.db."""
-        repo_id, repo_root, _ = self.db_path_for(root_dir)
-        sdb = self.state_db_path
-        if not sdb.is_file():
-            return None
-        try:
-            con = self._open_db_ro(sdb)
-        except Exception:
-            return None
-        try:
-            tbl = con.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='repo_world_snapshots'"
-            ).fetchone()
-            if not tbl:
-                return None
-            row = con.execute(
-                "SELECT repo_id, repo_root, git_head, repo_fp, summary_md, top_hubs_json, recipes_json, updated_at "
-                "FROM repo_world_snapshots WHERE repo_id=?",
-                (repo_id,),
-            ).fetchone()
-            if not row:
-                return None
-            stored_head = str(row[2] or "")
-            stored_fp = str(row[3] or "")
-            fresh = True
-            cur_head = stored_head
-            cur_fp = stored_fp
-            if validate:
-                cur_head = ace_common.read_git_head_fast(repo_root, short=False)
-                cur_fp, _ = ace_common.compute_repo_fingerprint(repo_root, skip_fn=_graph_skip_dir)
-                head_ok = (not cur_head) or (not stored_head) or (cur_head == stored_head)
-                fp_ok = bool(stored_fp) and (cur_fp == stored_fp)
-                fresh = head_ok and fp_ok
-            try:
-                top_hubs = json.loads(row[5] or "[]")
-            except Exception:
-                top_hubs = []
-            try:
-                recipes = json.loads(row[6] or "[]")
-            except Exception:
-                recipes = []
-            return {
-                "repo_id": str(row[0]),
-                "repo_root": str(row[1]),
-                "git_head": stored_head,
-                "repo_fp": stored_fp,
-                "current_git_head": cur_head,
-                "current_repo_fp": cur_fp,
-                "fresh": fresh,
-                "summary_md": str(row[4] or ""),
-                "top_hubs": top_hubs,
-                "recipes": recipes,
-                "updated_at": float(row[7] or 0.0),
-            }
-        except Exception:
-            return None
-        finally:
-            con.close()
+        """Read and optionally validate Repo World Model 2.0 snapshot via ace_common.query_world_model (Fixes B4)."""
+        return ace_common.get_repo_world_snapshot(
+            root_dir,
+            validate=validate,
+            state_db_path=self.state_db_path,
+        )
 
-    # -------------------- File-Level Fingerprint O(k) Incremental Sync --------------------
+    # -------------------- Watcher-Driven O(k) Incremental Sync --------------------
+    def _commit_delta_updates(
+        self,
+        con: sqlite3.Connection,
+        repo_root: str,
+        is_git: bool,
+        cur_repo_fp: str,
+        cur_head: str,
+        now_ts: float,
+        now_ns: int,
+        to_parse: list[tuple[str, str, str, str, int, int, Optional[int]]],
+        to_delete_fids: list[int],
+        *,
+        did_full_scan: bool,
+    ) -> tuple[int, int, int, int]:
+        """Parse changed/added files, revive/cascade bounded callers, remap incoming edges, and commit."""
+        parsed_updates: list[tuple[ParsedFile, Optional[int]]] = []
+        if len(to_parse) >= 16:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+                futs = [
+                    (ex.submit(parse_file_to_graph, ap, rp, np, lg, mt, sz), efid)
+                    for ap, rp, np, lg, mt, sz, efid in to_parse
+                ]
+                for fut, efid in futs:
+                    pf = fut.result()
+                    if pf is not None:
+                        parsed_updates.append((pf, efid))
+        else:
+            for ap, rp, np, lg, mt, sz, efid in to_parse:
+                pf = parse_file_to_graph(ap, rp, np, lg, mt, sz)
+                if pf is not None:
+                    parsed_updates.append((pf, efid))
+
+        # Snapshot old symbols & return_types BEFORE mutating DB (for Rules 2 & 3!)
+        changed_existing_fids = [efid for _, efid in parsed_updates if efid is not None]
+        old_names_by_fid: dict[int, set[str]] = collections.defaultdict(set)
+        old_rt_by_fid: dict[int, dict[str, tuple[int, str]]] = collections.defaultdict(dict)
+        if changed_existing_fids:
+            qm = ",".join("?" for _ in changed_existing_fids)
+            for nid, fid, nm, qnm, rtype in con.execute(
+                f"SELECT id, file_id, name, qualname, return_type FROM nodes WHERE file_id IN ({qm})",
+                changed_existing_fids,
+            ):
+                old_names_by_fid[fid].add(nm)
+                old_rt_by_fid[fid][qnm] = (nid, rtype)
+
+        # Compute added/renamed symbol names (Rule 2) & changed return_type node IDs (Rule 3)
+        added_or_renamed_names: set[str] = set()
+        changed_rt_nids: set[int] = set()
+        changed_pkgs: set[str] = set()
+        for pf, efid in parsed_updates:
+            if pf.package_or_ns:
+                changed_pkgs.add(pf.package_or_ns)
+            old_nms = old_names_by_fid.get(efid, set()) if efid is not None else set()
+            old_rts = old_rt_by_fid.get(efid, {}) if efid is not None else {}
+            for rn in pf.nodes:
+                if rn.name not in old_nms and len(rn.name) >= 3 and rn.name not in EXTERNAL_BUILTIN_FUNCS:
+                    added_or_renamed_names.add(rn.name)
+                if efid is not None and rn.qualname in old_rts:
+                    old_nid, old_rt = old_rts[rn.qualname]
+                    if old_rt != rn.return_type:
+                        changed_rt_nids.add(old_nid)
+
+        # Rule 2: Bounded unresolved_refs revival (<= 25 caller files, prioritizing same-pkg/importing)
+        revive_fids: list[int] = []
+        if added_or_renamed_names:
+            nm_list = list(added_or_renamed_names)[:200]
+            qm = ",".join("?" for _ in nm_list)
+            rev_rows = con.execute(
+                f"SELECT DISTINCT u.src_file_id, f.package_or_ns "
+                f"FROM unresolved_refs u JOIN files f ON f.id = u.src_file_id "
+                f"WHERE u.raw_target IN ({qm})",
+                nm_list,
+            ).fetchall()
+            rev_rows.sort(key=lambda r: (0 if r[1] in changed_pkgs else 1, r[0]))
+            skip_fids = set(changed_existing_fids) | set(to_delete_fids)
+            for sfid, _ in rev_rows:
+                if sfid not in skip_fids:
+                    revive_fids.append(sfid)
+                    if len(revive_fids) >= MAX_REVIVE_FILES:
+                        break
+
+        # Rule 3: Return-type diff cascade (<= 25 incoming caller files)
+        cascade_fids: list[int] = []
+        if changed_rt_nids:
+            nid_list = list(changed_rt_nids)[:200]
+            qm = ",".join("?" for _ in nid_list)
+            cas_rows = con.execute(
+                f"SELECT DISTINCT src_file_id FROM edges WHERE dst_node_id IN ({qm}) LIMIT {MAX_CASCADE_FILES * 2}",
+                nid_list,
+            ).fetchall()
+            skip_fids = set(changed_existing_fids) | set(to_delete_fids) | set(revive_fids)
+            for (sfid,) in cas_rows:
+                if sfid not in skip_fids:
+                    cascade_fids.append(sfid)
+                    if len(cascade_fids) >= MAX_CASCADE_FILES:
+                        break
+
+        extra_fids = revive_fids + cascade_fids
+        extra_parsed: list[tuple[ParsedFile, int]] = []
+        if extra_fids:
+            qm = ",".join("?" for _ in extra_fids)
+            for fid, rel, np, lg, mt, sz in con.execute(
+                f"SELECT id, rel_path, norm_path, lang, mtime_ns, size_bytes FROM files WHERE id IN ({qm})",
+                extra_fids,
+            ):
+                if os.path.isfile(np):
+                    pf = parse_file_to_graph(np, rel, np, lg, mt, sz)
+                    if pf is not None:
+                        extra_parsed.append((pf, fid))
+
+        con.execute("BEGIN IMMEDIATE")
+        try:
+            if to_delete_fids:
+                qm = ",".join("?" for _ in to_delete_fids)
+                con.execute(f"DELETE FROM files WHERE id IN ({qm})", to_delete_fids)
+
+            pre_edit_fids = [efid for _, efid in parsed_updates if efid is not None]
+            saved_incoming: dict[int, list[tuple[int, str, str, str]]] = collections.defaultdict(list)
+            if pre_edit_fids:
+                qm_e = ",".join("?" for _ in pre_edit_fids)
+                for eid, dfid, old_qn, old_kind, old_nm in con.execute(
+                    f"SELECT e.id, e.dst_file_id, n.qualname, n.kind, n.name "
+                    f"FROM edges e JOIN nodes n ON e.dst_node_id = n.id "
+                    f"WHERE e.dst_file_id IN ({qm_e})",
+                    pre_edit_fids,
+                ).fetchall():
+                    saved_incoming[int(dfid)].append((int(eid), str(old_qn or ""), str(old_kind or ""), str(old_nm or "")))
+
+            parsed_by_fid: dict[int, tuple[ParsedFile, dict[int, int]]] = {}
+            edited_fids: list[int] = []
+            for pf, efid in parsed_updates:
+                fid, idx_map = self._insert_parsed_file_rows(con, pf, now_ns, efid)
+                parsed_by_fid[fid] = (pf, idx_map)
+                if efid is not None:
+                    edited_fids.append(fid)
+            for pf, efid in extra_parsed:
+                fid, idx_map = self._insert_parsed_file_rows(con, pf, now_ns, efid)
+                parsed_by_fid[fid] = (pf, idx_map)
+
+            if edited_fids:
+                for efid in edited_fids:
+                    new_nodes = con.execute(
+                        "SELECT id, name, qualname, kind FROM nodes WHERE file_id=?", (efid,)
+                    ).fetchall()
+                    by_qn_kind: dict[tuple[str, str], list[int]] = collections.defaultdict(list)
+                    by_qn: dict[str, list[int]] = collections.defaultdict(list)
+                    by_nm: dict[str, list[int]] = collections.defaultdict(list)
+                    for nid, nm, qn, kd in new_nodes:
+                        by_nm[nm].append(nid)
+                        if qn:
+                            by_qn[qn].append(nid)
+                            by_qn_kind[(qn, kd)].append(nid)
+
+                    remap: list[tuple[int, int]] = []
+                    remapped_eids: set[int] = set()
+                    for eid, old_qn, old_kind, old_nm in saved_incoming.get(efid, ()):
+                        new_nid: Optional[int] = None
+                        if old_qn:
+                            c1 = by_qn_kind.get((old_qn, old_kind))
+                            if c1 and len(c1) == 1:
+                                new_nid = c1[0]
+                            else:
+                                c2 = by_qn.get(old_qn)
+                                if c2 and len(c2) == 1:
+                                    new_nid = c2[0]
+                        if new_nid is None and old_nm:
+                            c3 = by_nm.get(old_nm)
+                            if c3 and len(c3) == 1:
+                                new_nid = c3[0]
+                        if new_nid is not None:
+                            remap.append((new_nid, eid))
+                            remapped_eids.add(eid)
+
+                    orphan_in = con.execute(
+                        "SELECT id, raw_target FROM edges WHERE dst_file_id=? AND dst_node_id IS NULL",
+                        (efid,),
+                    ).fetchall()
+                    for eid, rtgt in orphan_in:
+                        if eid in remapped_eids:
+                            continue
+                        cands = by_qn.get(rtgt) or by_nm.get(rtgt)
+                        if cands and len(cands) == 1:
+                            remap.append((cands[0], eid))
+                    if remap:
+                        con.executemany("UPDATE edges SET dst_node_id=? WHERE id=?", remap)
+
+            fidx = self._build_file_lookup_indexes(con, repo_root=repo_root)
+            self._resolve_files_edges(con, parsed_by_fid, fidx)
+
+            if did_full_scan or len(parsed_updates) + len(to_delete_fids) >= 5:
+                self._compute_file_metrics(con, repo_root, is_git)
+
+            meta_updates = [("last_sync_ns", str(now_ns)), ("repo_fp", cur_repo_fp)]
+            if did_full_scan:
+                meta_updates.append(("last_full_scan_ts", str(now_ts)))
+            if is_git:
+                meta_updates.append(("last_git_check_ts", str(now_ts)))
+                if cur_head:
+                    meta_updates.append(("last_head_sha", cur_head))
+            con.executemany("INSERT OR REPLACE INTO repo_meta(key, value) VALUES (?, ?)", meta_updates)
+            con.execute("COMMIT")
+        except Exception:
+            try:
+                con.execute("ROLLBACK")
+            except Exception:
+                pass
+            raise
+
+        if to_delete_fids or len(changed_existing_fids) >= 5:
+            ace_common.maybe_incremental_vacuum(con, 200)
+        return len(parsed_updates), len(to_delete_fids), len(revive_fids), len(cascade_fids)
+
     def sync(self, root_dir: str | Path, force_sync: bool = False, focus_paths: list[str] | None = None) -> dict[str, Any]:
         t0 = time.perf_counter()
         repo_id, repo_root, db_path = self.db_path_for(root_dir)
@@ -7009,6 +8020,7 @@ class AceGraphEngine:
         if not force_sync and active_bundle_repo == repo_id and db_path.is_file():
             return {
                 "mode": "hot_noop",
+                "status": "hot_noop",
                 "files_parsed": 0,
                 "files_deleted": 0,
                 "revived": 0,
@@ -7017,24 +8029,199 @@ class AceGraphEngine:
                 "db_path": str(db_path),
             }
 
+        repo_root_norm = ace_common.norm_path_key(repo_root)
+        ws = self._get_watch_state(repo_root, db_path)
+
+        # ---- TIER 1 & TIER 2: Watcher Hot-Noop (< 0.3 ms) & O(k) Delta Sync (< 15 ms, ZERO os.scandir!) ----
+        if (
+            not force_sync
+            and ws is not None
+            and ws.get("cold_built")
+            and ws.get("schema_version") == SCHEMA_VERSION
+            and ws.get("graph_schema_version") == GRAPH_SCHEMA_VERSION
+            and db_path.is_file()
+        ):
+            prev_wgen = int(ws.get("watch_gen") or 0)
+            prev_hgen = int(ws.get("head_gen") or 0)
+            delta = ace_common.get_dirty_paths(repo_root, prev_wgen, prev_hgen, max_dirty=32)
+            if delta.watch_active:
+                prev_sync_ns = int(ws.get("last_sync_ns") or 0)
+                mutated = self._load_recent_mutations(prev_sync_ns, repo_root_norm)
+
+                # TIER 1: Exact watch hot-noop (0 os.scandir, 0 RW DB open!)
+                if delta.clean and not mutated:
+                    db_unchanged = (self._db_stat_sig(db_path) == ws.get("db_stat_sig"))
+                    if db_unchanged and self._can_pool_ro(repo_root, db_path) and ws.get("db_data_ver", -1) >= 0:
+                        try:
+                            with self._ro_session(repo_root, db_path) as ro_con:
+                                if id(ro_con) == ws.get("ro_conn_id"):
+                                    cur_dv = int(ro_con.execute("PRAGMA data_version").fetchone()[0])
+                                    if cur_dv != int(ws["db_data_ver"]):
+                                        db_unchanged = False
+                        except Exception:
+                            db_unchanged = False
+                    if db_unchanged:
+                        return {
+                            "mode": "watch_hot_noop",
+                            "status": "watch_hot_noop",
+                            "files_parsed": 0,
+                            "files_deleted": 0,
+                            "revived": 0,
+                            "cascaded": 0,
+                            "repo_fp": str(ws.get("repo_fp") or ""),
+                            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                            "db_path": str(db_path),
+                        }
+
+                # TIER 2: O(k) Dirty-Path Delta Sync (1 <= k <= 32, ZERO os.scandir, ZERO full `files` table scan!)
+                if not delta.needs_full_rescan:
+                    dirty_rel_set: set[str] = {str(r).replace("\\", "/").lstrip("./") for r in delta.dirty_rels if r}
+                    for m_np in mutated:
+                        try:
+                            rel_m = os.path.relpath(m_np, repo_root).replace("\\", "/")
+                            if rel_m and not rel_m.startswith(".."):
+                                dirty_rel_set.add(rel_m)
+                        except ValueError:
+                            pass
+                    files_meta_prev = ws.get("files_meta")
+                    if len(dirty_rel_set) <= 32 and isinstance(files_meta_prev, dict):
+                        watcher = ace_common.get_repo_watcher(repo_root)
+                        gen_snap, hgen_snap = watcher.current_gen() if watcher is not None else (delta.gen, delta.git_head_gen)
+                        is_git = ace_common.find_git_root_fast(repo_root) is not None
+                        cur_head = self._git_head_sha(repo_root) if is_git else ""
+                        files_meta_new = dict(files_meta_prev)
+                        cand_norm_paths: list[str] = []
+                        disk_delta: dict[str, tuple[str, str, str, int, int]] = {}
+                        root_abs = os.path.abspath(repo_root)
+
+                        for rel_p in sorted(dirty_rel_set):
+                            # Respect canonical directory skip filter
+                            segs = [s for s in rel_p.split("/") if s]
+                            if not segs:
+                                continue
+                            skip_hit = False
+                            anc_low: tuple[str, ...] = ()
+                            for seg in segs[:-1]:
+                                if ace_common.should_skip_dir(seg, anc_low):
+                                    skip_hit = True
+                                    break
+                                anc_low = anc_low + (seg.lower(),)
+                            if skip_hit:
+                                continue
+                            abs_p = os.path.join(root_abs, rel_p.replace("/", os.sep))
+                            np = ace_common.norm_path_key(abs_p)
+                            cand_norm_paths.append(np)
+                            try:
+                                if ace_common.is_reparse_or_link(abs_p):
+                                    files_meta_new.pop(rel_p, None)
+                                    continue
+                                st = os.stat(abs_p)
+                                if not os.path.isfile(abs_p):
+                                    files_meta_new.pop(rel_p, None)
+                                    continue
+                                mt_i, sz_i = int(st.st_mtime_ns), int(st.st_size)
+                                files_meta_new[rel_p] = (mt_i, sz_i)
+                                lg = _should_index_file(rel_p, sz_i)
+                                if lg:
+                                    disk_delta[np] = (abs_p, rel_p, lg, mt_i, sz_i)
+                            except OSError:
+                                files_meta_new.pop(rel_p, None)
+
+                        cur_repo_fp = self._hash_files_meta(files_meta_new)
+                        with _get_db_lock(db_path):
+                            delta_result: dict[str, Any]
+                            now_ts = time.time()
+                            now_ns = time.time_ns()
+                            con = self._open_db(db_path, fast_existing=True)
+                            try:
+                                db_sub: dict[str, tuple[int, int, int]] = {}
+                                if cand_norm_paths:
+                                    qm = ",".join("?" for _ in cand_norm_paths)
+                                    for fid, dnp, dmt, dsz in con.execute(
+                                        f"SELECT id, norm_path, mtime_ns, size_bytes FROM files WHERE norm_path IN ({qm})",
+                                        cand_norm_paths,
+                                    ).fetchall():
+                                        db_sub[str(dnp)] = (int(fid), int(dmt), int(dsz))
+                                to_parse_k: list[tuple[str, str, str, str, int, int, Optional[int]]] = []
+                                to_delete_k: list[int] = []
+                                mut_set_k = set(mutated)
+                                for np, (ap, rp, lg, mt, sz) in disk_delta.items():
+                                    prev = db_sub.get(np)
+                                    if prev is None:
+                                        to_parse_k.append((ap, rp, np, lg, mt, sz, None))
+                                    elif prev[1] != mt or prev[2] != sz or np in mut_set_k:
+                                        to_parse_k.append((ap, rp, np, lg, mt, sz, prev[0]))
+                                for np, (fid, _, _) in db_sub.items():
+                                    if np not in disk_delta:
+                                        to_delete_k.append(fid)
+
+                                if not to_parse_k and not to_delete_k:
+                                    meta_u = [("repo_fp", cur_repo_fp), ("last_sync_ns", str(now_ns))]
+                                    if is_git and cur_head:
+                                        meta_u.append(("last_head_sha", cur_head))
+                                    con.executemany("INSERT OR REPLACE INTO repo_meta(key, value) VALUES (?, ?)", meta_u)
+                                    delta_result = {
+                                        "mode": "watch_delta_noop",
+                                        "status": "watch_delta_noop",
+                                        "files_parsed": 0,
+                                        "files_deleted": 0,
+                                        "revived": 0,
+                                        "cascaded": 0,
+                                        "repo_fp": cur_repo_fp,
+                                    }
+                                else:
+                                    n_parsed, n_del, n_rev, n_cas = self._commit_delta_updates(
+                                        con, repo_root, is_git, cur_repo_fp, cur_head,
+                                        now_ts, now_ns, to_parse_k, to_delete_k, did_full_scan=False,
+                                    )
+                                    delta_result = {
+                                        "mode": "watch_delta_ok",
+                                        "status": "watch_delta_ok",
+                                        "files_parsed": n_parsed,
+                                        "files_deleted": n_del,
+                                        "revived": n_rev,
+                                        "cascaded": n_cas,
+                                        "repo_fp": cur_repo_fp,
+                                    }
+                            finally:
+                                con.close()
+                            # Record watch slot STRICTLY AFTER con.close() so db_stat_sig matches post-close WAL state (Fixes B5/2B!)
+                            self._record_hot_sync_slot(
+                                repo_root, db_path, cur_repo_fp, now_ts,
+                                watch_gen=gen_snap, head_gen=hgen_snap,
+                                last_sync_ns=now_ns, cold_built=True,
+                                files_meta=files_meta_new,
+                            )
+                            delta_result["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+                            delta_result["db_path"] = str(db_path)
+                            return delta_result
+
+        # ---- TIER 3: Full Fingerprint Sync / Cold Build (arms watcher BEFORE scanning!) ----
+        watcher = ace_common.get_repo_watcher(repo_root)
+        gen_before, hgen_before = watcher.current_gen() if watcher is not None else (0, 0)
         is_git = ace_common.find_git_root_fast(repo_root) is not None
-        # File-level os.scandir repo fingerprint (~10ms on 635 files; 0 blind burst windows; instant external-edit detection!)
-        cur_repo_fp, walked_files = ace_common.compute_repo_fingerprint(repo_root, skip_fn=_graph_skip_dir)
+        cur_repo_fp, walked_files = ace_common.get_fast_repo_fingerprint(repo_root, skip_fn=ace_common.should_skip_dir)
+        files_meta_all = {rel: (int(mt), int(sz)) for rel, mt, sz in walked_files}
 
         with _get_db_lock(db_path):
+            sync_result: dict[str, Any]
+            slot_sync_ns = 0
+            slot_now_ts = time.time()
+            did_cold_build = False
             con = self._open_db(db_path)
             try:
                 meta_map = dict(con.execute("SELECT key, value FROM repo_meta").fetchall())
                 cold_built = meta_map.get("cold_built") == "1"
                 now_ts = time.time()
                 now_ns = time.time_ns()
+                slot_now_ts = now_ts
+                slot_sync_ns = now_ns
 
                 if not cold_built:
                     # ---- COLD BUILD (4-thread GIL-releasing Tree-sitter QueryCursor!) ----
                     disk_files = self._scan_workspace_files(repo_root, walked_files=walked_files)
                     items = list(disk_files.values())
                     parsed: list[ParsedFile] = []
-                    # Pre-warm Tree-sitter on main thread before spawning worker pool (zero race!)
                     ace_common.load_venv_treesitter()
                     if len(items) >= 16:
                         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
@@ -7085,325 +8272,120 @@ class AceGraphEngine:
                             pass
                         raise
 
-                    self._record_hot_sync_slot(repo_root, db_path, cur_repo_fp, now_ts)
-                    ace_common.prune_repo_caches(cache_dir=self.cache_dir, protect_repo_ids={repo_id})
-                    return {
+                    did_cold_build = True
+                    sync_result = {
                         "mode": "cold_build",
+                        "status": "cold_build",
                         "files_parsed": len(parsed),
                         "files_deleted": 0,
                         "revived": 0,
                         "cascaded": 0,
                         "repo_fp": cur_repo_fp,
-                        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-                        "db_path": str(db_path),
                     }
-
-                # ---- HOT / INCREMENTAL O(k) SYNC (File-Level Repo Fingerprint Validated!) ----
-                stored_fp = meta_map.get("repo_fp", "")
-                last_sync_ns = int(meta_map.get("last_sync_ns", "0") or "0")
-                cur_head = self._git_head_sha(repo_root) if is_git else ""
-                stored_head = meta_map.get("last_head_sha", "")
-                mutated = self._load_recent_mutations(last_sync_ns, ace_common.norm_path_key(repo_root))
-
-                # Fast exact-fingerprint noop (zero SQL writes, zero git subprocesses, 100% honest!)
-                if not force_sync and stored_fp and stored_fp == cur_repo_fp and not mutated and (not is_git or cur_head == stored_head):
-                    self._record_hot_sync_slot(repo_root, db_path, cur_repo_fp, now_ts)
-                    return {
-                        "mode": "hot_noop",
-                        "files_parsed": 0,
-                        "files_deleted": 0,
-                        "revived": 0,
-                        "cascaded": 0,
-                        "repo_fp": cur_repo_fp,
-                        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-                        "db_path": str(db_path),
-                    }
-
-                full_disk_map = self._scan_workspace_files(repo_root, walked_files=walked_files)
-                did_full_scan = True
-                did_git_check = is_git
-                new_head_sha = cur_head
-
-                # Classify changed / added / deleted files strictly from file-level (mtime_ns, size_bytes)
-                to_parse: list[tuple[str, str, str, str, int, int, Optional[int]]] = []
-                to_delete_fids: list[int] = []
-                mutated_set = set(mutated)
-                db_files = {
-                    r[1]: (r[0], r[2], r[3])
-                    for r in con.execute("SELECT id, norm_path, mtime_ns, size_bytes FROM files").fetchall()
-                }
-                for np, (ap, rp, lg, mt, sz) in full_disk_map.items():
-                    prev = db_files.get(np)
-                    if prev is None:
-                        to_parse.append((ap, rp, np, lg, mt, sz, None))
-                    elif prev[1] != mt or prev[2] != sz or np in mutated_set or force_sync:
-                        to_parse.append((ap, rp, np, lg, mt, sz, prev[0]))
-                for np, (fid, _, _) in db_files.items():
-                    if np not in full_disk_map:
-                        to_delete_fids.append(fid)
-
-                # One-time backfill for legacy GLSL imports missing persisted delimiter alias ('quote'|'angle')
-                legacy_glsl = con.execute(
-                    "SELECT DISTINCT f.id, f.rel_path, f.norm_path, f.lang "
-                    "FROM imports i JOIN files f ON f.id = i.file_id "
-                    "WHERE f.lang='glsl' AND (i.alias IS NULL OR i.alias='')"
-                ).fetchall()
-                if legacy_glsl:
-                    queued_fids = {item[6] for item in to_parse if item[6] is not None} | set(to_delete_fids)
-                    for lfid, lrel, lnp, llg in legacy_glsl:
-                        fid_i = int(lfid)
-                        if fid_i in queued_fids:
-                            continue
-                        ap_cand = os.path.join(repo_root, str(lrel).replace("/", os.sep))
-                        if not os.path.isfile(ap_cand):
-                            continue
-                        try:
-                            lst = os.stat(ap_cand)
-                        except OSError:
-                            continue
-                        to_parse.append((ap_cand, str(lrel), str(lnp), str(llg), lst.st_mtime_ns, lst.st_size, fid_i))
-                        queued_fids.add(fid_i)
-
-                # Fast exit when nothing changed (<12 ms, updates stored repo_fp!)
-                if not to_parse and not to_delete_fids:
-                    con.execute("INSERT OR REPLACE INTO repo_meta(key, value) VALUES ('repo_fp', ?)", (cur_repo_fp,))
-                    con.execute("INSERT OR REPLACE INTO repo_meta(key, value) VALUES ('last_sync_ns', ?)", (str(now_ns),))
-                    if did_full_scan:
-                        con.execute("INSERT OR REPLACE INTO repo_meta(key, value) VALUES ('last_full_scan_ts', ?)", (str(now_ts),))
-                    if did_git_check:
-                        con.execute("INSERT OR REPLACE INTO repo_meta(key, value) VALUES ('last_git_check_ts', ?)", (str(now_ts),))
-                        if new_head_sha:
-                            con.execute("INSERT OR REPLACE INTO repo_meta(key, value) VALUES ('last_head_sha', ?)", (new_head_sha,))
-                    self._record_hot_sync_slot(repo_root, db_path, cur_repo_fp, now_ts)
-                    return {
-                        "mode": "hot_noop",
-                        "files_parsed": 0,
-                        "files_deleted": 0,
-                        "revived": 0,
-                        "cascaded": 0,
-                        "repo_fp": cur_repo_fp,
-                        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-                        "db_path": str(db_path),
-                    }
-
-                # Parse changed/added files (1 thread for small k, 4 threads for bulk edits)
-                parsed_updates: list[tuple[ParsedFile, Optional[int]]] = []
-                if len(to_parse) >= 16:
-                    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
-                        futs = [
-                            (ex.submit(parse_file_to_graph, ap, rp, np, lg, mt, sz), efid)
-                            for ap, rp, np, lg, mt, sz, efid in to_parse
-                        ]
-                        for fut, efid in futs:
-                            pf = fut.result()
-                            if pf is not None:
-                                parsed_updates.append((pf, efid))
                 else:
-                    for ap, rp, np, lg, mt, sz, efid in to_parse:
-                        pf = parse_file_to_graph(ap, rp, np, lg, mt, sz)
-                        if pf is not None:
-                            parsed_updates.append((pf, efid))
+                    stored_fp = meta_map.get("repo_fp", "")
+                    last_sync_ns = int(meta_map.get("last_sync_ns", "0") or "0")
+                    cur_head = self._git_head_sha(repo_root) if is_git else ""
+                    stored_head = str(meta_map.get("last_head_sha", "") or "")[:12].lower()
+                    mutated = self._load_recent_mutations(last_sync_ns, repo_root_norm)
 
-                # Snapshot old symbols & return_types BEFORE mutating DB (for Rules 2 & 3!)
-                changed_existing_fids = [efid for _, efid in parsed_updates if efid is not None]
-                old_names_by_fid: dict[int, set[str]] = collections.defaultdict(set)
-                old_rt_by_fid: dict[int, dict[str, tuple[int, str]]] = collections.defaultdict(dict)
-                if changed_existing_fids:
-                    qm = ",".join("?" for _ in changed_existing_fids)
-                    for nid, fid, nm, qnm, rtype in con.execute(
-                        f"SELECT id, file_id, name, qualname, return_type FROM nodes WHERE file_id IN ({qm})",
-                        changed_existing_fids,
-                    ):
-                        old_names_by_fid[fid].add(nm)
-                        old_rt_by_fid[fid][qnm] = (nid, rtype)
+                    if not force_sync and stored_fp and stored_fp == cur_repo_fp and not mutated and (not is_git or cur_head == stored_head):
+                        slot_sync_ns = last_sync_ns
+                        sync_result = {
+                            "mode": "hot_noop",
+                            "status": "hot_noop",
+                            "files_parsed": 0,
+                            "files_deleted": 0,
+                            "revived": 0,
+                            "cascaded": 0,
+                            "repo_fp": cur_repo_fp,
+                        }
+                    else:
+                        full_disk_map = self._scan_workspace_files(repo_root, walked_files=walked_files)
+                        to_parse: list[tuple[str, str, str, str, int, int, Optional[int]]] = []
+                        to_delete_fids: list[int] = []
+                        mutated_set = set(mutated)
+                        db_files = {
+                            r[1]: (r[0], r[2], r[3])
+                            for r in con.execute("SELECT id, norm_path, mtime_ns, size_bytes FROM files").fetchall()
+                        }
+                        for np, (ap, rp, lg, mt, sz) in full_disk_map.items():
+                            prev = db_files.get(np)
+                            if prev is None:
+                                to_parse.append((ap, rp, np, lg, mt, sz, None))
+                            elif prev[1] != mt or prev[2] != sz or np in mutated_set or force_sync:
+                                to_parse.append((ap, rp, np, lg, mt, sz, prev[0]))
+                        for np, (fid, _, _) in db_files.items():
+                            if np not in full_disk_map:
+                                to_delete_fids.append(fid)
 
-                # Compute added/renamed symbol names (Rule 2) & changed return_type node IDs (Rule 3)
-                added_or_renamed_names: set[str] = set()
-                changed_rt_nids: set[int] = set()
-                changed_pkgs: set[str] = set()
-                for pf, efid in parsed_updates:
-                    if pf.package_or_ns:
-                        changed_pkgs.add(pf.package_or_ns)
-                    old_nms = old_names_by_fid.get(efid, set()) if efid is not None else set()
-                    old_rts = old_rt_by_fid.get(efid, {}) if efid is not None else {}
-                    for rn in pf.nodes:
-                        if rn.name not in old_nms and len(rn.name) >= 3 and rn.name not in EXTERNAL_BUILTIN_FUNCS:
-                            added_or_renamed_names.add(rn.name)
-                        if efid is not None and rn.qualname in old_rts:
-                            old_nid, old_rt = old_rts[rn.qualname]
-                            if old_rt != rn.return_type:
-                                changed_rt_nids.add(old_nid)
-
-                # Rule 2: Bounded unresolved_refs revival (<= 25 caller files, prioritizing same-pkg/importing)
-                revive_fids: list[int] = []
-                if added_or_renamed_names:
-                    nm_list = list(added_or_renamed_names)[:200]
-                    qm = ",".join("?" for _ in nm_list)
-                    rev_rows = con.execute(
-                        f"SELECT DISTINCT u.src_file_id, f.package_or_ns "
-                        f"FROM unresolved_refs u JOIN files f ON f.id = u.src_file_id "
-                        f"WHERE u.raw_target IN ({qm})",
-                        nm_list,
-                    ).fetchall()
-                    # Prioritize same-package files first
-                    rev_rows.sort(key=lambda r: (0 if r[1] in changed_pkgs else 1, r[0]))
-                    skip_fids = set(changed_existing_fids) | set(to_delete_fids)
-                    for sfid, _ in rev_rows:
-                        if sfid not in skip_fids:
-                            revive_fids.append(sfid)
-                            if len(revive_fids) >= MAX_REVIVE_FILES:
-                                break
-
-                # Rule 3: Return-type diff cascade (<= 25 incoming caller files)
-                cascade_fids: list[int] = []
-                if changed_rt_nids:
-                    nid_list = list(changed_rt_nids)[:200]
-                    qm = ",".join("?" for _ in nid_list)
-                    cas_rows = con.execute(
-                        f"SELECT DISTINCT src_file_id FROM edges WHERE dst_node_id IN ({qm}) LIMIT {MAX_CASCADE_FILES * 2}",
-                        nid_list,
-                    ).fetchall()
-                    skip_fids = set(changed_existing_fids) | set(to_delete_fids) | set(revive_fids)
-                    for (sfid,) in cas_rows:
-                        if sfid not in skip_fids:
-                            cascade_fids.append(sfid)
-                            if len(cascade_fids) >= MAX_CASCADE_FILES:
-                                break
-
-                # Re-parse bounded revive + cascade caller files so their edges re-resolve accurately!
-                extra_fids = revive_fids + cascade_fids
-                extra_parsed: list[tuple[ParsedFile, int]] = []
-                if extra_fids:
-                    qm = ",".join("?" for _ in extra_fids)
-                    for fid, rel, np, lg, mt, sz in con.execute(
-                        f"SELECT id, rel_path, norm_path, lang, mtime_ns, size_bytes FROM files WHERE id IN ({qm})",
-                        extra_fids,
-                    ):
-                        if os.path.isfile(np):
-                            pf = parse_file_to_graph(np, rel, np, lg, mt, sz)
-                            if pf is not None:
-                                extra_parsed.append((pf, fid))
-
-                con.execute("BEGIN IMMEDIATE")
-                try:
-                    # Delete removed files (ON DELETE CASCADE cleans nodes/edges/imports/unresolved_refs/metrics; ON DELETE SET NULL cleans dangling dsts!)
-                    if to_delete_fids:
-                        qm = ",".join("?" for _ in to_delete_fids)
-                        con.execute(f"DELETE FROM files WHERE id IN ({qm})", to_delete_fids)
-
-                    # Snapshot incoming edge target identities BEFORE DELETE FROM nodes sets dst_node_id=NULL
-                    # (preserves callers on files with overloaded / same-short-name methods like Alpha.render & Beta.render!)
-                    pre_edit_fids = [efid for _, efid in parsed_updates if efid is not None]
-                    saved_incoming: dict[int, list[tuple[int, str, str, str]]] = collections.defaultdict(list)
-                    if pre_edit_fids:
-                        qm_e = ",".join("?" for _ in pre_edit_fids)
-                        for eid, dfid, old_qn, old_kind, old_nm in con.execute(
-                            f"SELECT e.id, e.dst_file_id, n.qualname, n.kind, n.name "
-                            f"FROM edges e JOIN nodes n ON e.dst_node_id = n.id "
-                            f"WHERE e.dst_file_id IN ({qm_e})",
-                            pre_edit_fids,
-                        ).fetchall():
-                            saved_incoming[int(dfid)].append((int(eid), str(old_qn or ""), str(old_kind or ""), str(old_nm or "")))
-
-                    parsed_by_fid: dict[int, tuple[ParsedFile, dict[int, int]]] = {}
-                    edited_fids: list[int] = []
-                    for pf, efid in parsed_updates:
-                        fid, idx_map = self._insert_parsed_file_rows(con, pf, now_ns, efid)
-                        parsed_by_fid[fid] = (pf, idx_map)
-                        if efid is not None:
-                            edited_fids.append(fid)
-                    for pf, efid in extra_parsed:
-                        fid, idx_map = self._insert_parsed_file_rows(con, pf, now_ns, efid)
-                        parsed_by_fid[fid] = (pf, idx_map)
-
-                    # Re-attach incoming edges on edited files using exact (qualname, kind) -> qualname -> unique short name!
-                    if edited_fids:
-                        for efid in edited_fids:
-                            new_nodes = con.execute(
-                                "SELECT id, name, qualname, kind FROM nodes WHERE file_id=?", (efid,)
-                            ).fetchall()
-                            by_qn_kind: dict[tuple[str, str], list[int]] = collections.defaultdict(list)
-                            by_qn: dict[str, list[int]] = collections.defaultdict(list)
-                            by_nm: dict[str, list[int]] = collections.defaultdict(list)
-                            for nid, nm, qn, kd in new_nodes:
-                                by_nm[nm].append(nid)
-                                if qn:
-                                    by_qn[qn].append(nid)
-                                    by_qn_kind[(qn, kd)].append(nid)
-
-                            remap: list[tuple[int, int]] = []
-                            remapped_eids: set[int] = set()
-                            for eid, old_qn, old_kind, old_nm in saved_incoming.get(efid, ()):
-                                new_nid: Optional[int] = None
-                                if old_qn:
-                                    c1 = by_qn_kind.get((old_qn, old_kind))
-                                    if c1 and len(c1) == 1:
-                                        new_nid = c1[0]
-                                    else:
-                                        c2 = by_qn.get(old_qn)
-                                        if c2 and len(c2) == 1:
-                                            new_nid = c2[0]
-                                if new_nid is None and old_nm:
-                                    c3 = by_nm.get(old_nm)
-                                    if c3 and len(c3) == 1:
-                                        new_nid = c3[0]
-                                if new_nid is not None:
-                                    remap.append((new_nid, eid))
-                                    remapped_eids.add(eid)
-
-                            orphan_in = con.execute(
-                                "SELECT id, raw_target FROM edges WHERE dst_file_id=? AND dst_node_id IS NULL",
-                                (efid,),
-                            ).fetchall()
-                            for eid, rtgt in orphan_in:
-                                if eid in remapped_eids:
+                        legacy_glsl = con.execute(
+                            "SELECT DISTINCT f.id, f.rel_path, f.norm_path, f.lang "
+                            "FROM imports i JOIN files f ON f.id = i.file_id "
+                            "WHERE f.lang='glsl' AND (i.alias IS NULL OR i.alias='')"
+                        ).fetchall()
+                        if legacy_glsl:
+                            queued_fids = {item[6] for item in to_parse if item[6] is not None} | set(to_delete_fids)
+                            for lfid, lrel, lnp, llg in legacy_glsl:
+                                fid_i = int(lfid)
+                                if fid_i in queued_fids:
                                     continue
-                                cands = by_qn.get(rtgt) or by_nm.get(rtgt)
-                                if cands and len(cands) == 1:
-                                    remap.append((cands[0], eid))
-                            if remap:
-                                con.executemany("UPDATE edges SET dst_node_id=? WHERE id=?", remap)
+                                ap_cand = os.path.join(repo_root, str(lrel).replace("/", os.sep))
+                                if not os.path.isfile(ap_cand):
+                                    continue
+                                try:
+                                    lst = os.stat(ap_cand)
+                                except OSError:
+                                    continue
+                                to_parse.append((ap_cand, str(lrel), str(lnp), str(llg), lst.st_mtime_ns, lst.st_size, fid_i))
+                                queued_fids.add(fid_i)
 
-                    fidx = self._build_file_lookup_indexes(con, repo_root=repo_root)
-                    self._resolve_files_edges(con, parsed_by_fid, fidx)
-
-                    # Recompute metrics cheaply on full scan or significant changes
-                    if did_full_scan or len(parsed_updates) + len(to_delete_fids) >= 5:
-                        self._compute_file_metrics(con, repo_root, is_git)
-
-                    meta_updates = [("last_sync_ns", str(now_ns)), ("repo_fp", cur_repo_fp)]
-                    if did_full_scan:
-                        meta_updates.append(("last_full_scan_ts", str(now_ts)))
-                    if did_git_check:
-                        meta_updates.append(("last_git_check_ts", str(now_ts)))
-                        if new_head_sha:
-                            meta_updates.append(("last_head_sha", new_head_sha))
-                    con.executemany("INSERT OR REPLACE INTO repo_meta(key, value) VALUES (?, ?)", meta_updates)
-                    con.execute("COMMIT")
-                except Exception:
-                    try:
-                        con.execute("ROLLBACK")
-                    except Exception:
-                        pass
-                    raise
-
-                # Rule 4: incremental vacuum after deletes
-                if to_delete_fids or changed_existing_fids:
-                    ace_common.maybe_incremental_vacuum(con, 200)
-
-                self._record_hot_sync_slot(repo_root, db_path, cur_repo_fp, now_ts)
-                return {
-                    "mode": "incremental_ok",
-                    "files_parsed": len(parsed_updates),
-                    "files_deleted": len(to_delete_fids),
-                    "revived": len(revive_fids),
-                    "cascaded": len(cascade_fids),
-                    "repo_fp": cur_repo_fp,
-                    "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-                    "db_path": str(db_path),
-                }
+                        if not to_parse and not to_delete_fids:
+                            con.execute("INSERT OR REPLACE INTO repo_meta(key, value) VALUES ('repo_fp', ?)", (cur_repo_fp,))
+                            con.execute("INSERT OR REPLACE INTO repo_meta(key, value) VALUES ('last_sync_ns', ?)", (str(now_ns),))
+                            con.execute("INSERT OR REPLACE INTO repo_meta(key, value) VALUES ('last_full_scan_ts', ?)", (str(now_ts),))
+                            if is_git:
+                                con.execute("INSERT OR REPLACE INTO repo_meta(key, value) VALUES ('last_git_check_ts', ?)", (str(now_ts),))
+                                if cur_head:
+                                    con.execute("INSERT OR REPLACE INTO repo_meta(key, value) VALUES ('last_head_sha', ?)", (cur_head,))
+                            sync_result = {
+                                "mode": "hot_noop",
+                                "status": "hot_noop",
+                                "files_parsed": 0,
+                                "files_deleted": 0,
+                                "revived": 0,
+                                "cascaded": 0,
+                                "repo_fp": cur_repo_fp,
+                            }
+                        else:
+                            n_parsed, n_del, n_rev, n_cas = self._commit_delta_updates(
+                                con, repo_root, is_git, cur_repo_fp, cur_head,
+                                now_ts, now_ns, to_parse, to_delete_fids, did_full_scan=True,
+                            )
+                            sync_result = {
+                                "mode": "incremental_ok",
+                                "status": "incremental_ok",
+                                "files_parsed": n_parsed,
+                                "files_deleted": n_del,
+                                "revived": n_rev,
+                                "cascaded": n_cas,
+                                "repo_fp": cur_repo_fp,
+                            }
             finally:
                 con.close()
+
+            # Record watch slot STRICTLY AFTER con.close() so db_stat_sig captures post-close WAL state (Fixes B5/2B!)
+            self._record_hot_sync_slot(
+                repo_root, db_path, cur_repo_fp, slot_now_ts,
+                watch_gen=gen_before, head_gen=hgen_before,
+                last_sync_ns=slot_sync_ns, cold_built=True,
+                files_meta=files_meta_all,
+            )
+            if did_cold_build:
+                ace_common.prune_repo_caches(cache_dir=self.cache_dir, protect_repo_ids={repo_id})
+            sync_result["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+            sync_result["db_path"] = str(db_path)
+            return sync_result
 
     # -------------------- Layer-2 Repo Knowledge Cross-Join --------------------
     def _query_repo_knowledge(
@@ -7416,10 +8398,23 @@ class AceGraphEngine:
         limit: int = 8,
     ) -> list[dict[str, Any]]:
         """Read fresh/stale Layer-2 anchored repo_knowledge from ace_state.db (strictly read-only!)."""
-        if not self.state_db_path.is_file():
+        sdb = self.state_db_path
+        if not sdb.is_file():
             return []
+        sdb_key = ace_common.norm_path_key(sdb)
+        rk_sig = self._db_stat_sig(sdb)
+        if self._ephemeral_rk_empty_cache.get((sdb_key, repo_id)) == rk_sig:
+            return []
+        # Fast lock-free short-circuit via BufferedAceStatePool when repo has no anchors on non-ephemeral state DB
+        if not ace_common.is_ephemeral_repo_path(sdb):
+            try:
+                snap_inv = ace_common.get_state_pool(sdb).get_repo_invariants_snapshot(repo_id, kinds=None)
+                if not snap_inv and not query:
+                    return []
+            except Exception:
+                pass
         try:
-            uri = self.state_db_path.resolve().as_uri() + "?mode=ro"
+            uri = sdb.resolve().as_uri() + "?mode=ro"
             con = sqlite3.connect(uri, uri=True, timeout=2.0)
         except Exception:
             return []
@@ -7428,6 +8423,7 @@ class AceGraphEngine:
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='repo_knowledge'"
             ).fetchone()
             if not tbl:
+                self._ephemeral_rk_empty_cache[(sdb_key, repo_id)] = rk_sig
                 return []
 
             rows = con.execute(
@@ -7435,6 +8431,7 @@ class AceGraphEngine:
                 (repo_id,),
             ).fetchall()
             if not rows:
+                self._ephemeral_rk_empty_cache[(sdb_key, repo_id)] = rk_sig
                 return []
 
             # Fetch anchors for matched entries
@@ -7574,52 +8571,94 @@ class AceGraphEngine:
             matched = [r for r in rows if r[12].lower() == p_rel_low or r[12].lower().endswith("/" + p_rel_low) or p_rel_low in r[12].lower()]
             return matched if matched else rows
 
-        # 1. Exact qualname
-        rows = con.execute(f"SELECT {cols} FROM nodes n JOIN files f ON f.id = n.file_id WHERE n.qualname = ? LIMIT 20", (t,)).fetchall()
-        if not rows:
-            rows = con.execute(f"SELECT {cols} FROM nodes n JOIN files f ON f.id = n.file_id WHERE lower(n.qualname) = lower(?) LIMIT 20", (t,)).fetchall()
-        if rows:
-            return _filter_path(rows), file_row
+        def _rank_fqn_rows(rows: list[tuple[Any, ...]], target_raw: str) -> list[tuple[Any, ...]]:
+            if len(rows) <= 1:
+                return rows
+            t_norm = re.sub(r"(?:::|\$|/)", ".", target_raw).strip(".").lower()
+            t_segs = [s for s in t_norm.split(".") if s]
 
-        # 2. Exact short name (or delimiter-bounded Class.method / Class::method suffix)
-        if "." in t or "::" in t:
-            short = re.split(r"(?:::|\.)", t)[-1]
-            t_colon = t.replace(".", "::")
-            t_dot = t.replace("::", ".")
-            rows = con.execute(
-                f"SELECT {cols} FROM nodes n JOIN files f ON f.id = n.file_id "
-                f"WHERE n.name = ? AND ("
-                f"lower(n.qualname) = lower(?) OR lower(n.qualname) = lower(?) "
-                f"OR lower(n.qualname) LIKE lower(?) OR lower(n.qualname) LIKE lower(?)"
-                f") LIMIT 20",
-                (short, t_dot, t_colon, "%." + t_dot, "%::" + t_colon),
+            def _score(r: tuple[Any, ...]) -> tuple[int, int, int, int, int]:
+                q_norm = re.sub(r"(?:::|\$|/)", ".", str(r[4] or "")).strip(".").lower()
+                is_exact = 0 if q_norm == t_norm else 1
+                is_suffix = 0 if (q_norm == t_norm or q_norm.endswith("." + t_norm)) else 1
+                is_shadow = 1 if '"shadow": true' in str(r[11] or "") else 0
+                is_decl = 1 if '"is_decl": true' in str(r[11] or "") else 0
+                q_segs = set(q_norm.split("."))
+                seg_miss = len(t_segs) - sum(1 for s in t_segs if s in q_segs)
+                return (is_exact, is_suffix, seg_miss, is_shadow + is_decl, len(q_norm))
+
+            return sorted(rows, key=_score)
+
+        # 1. Exact qualname (strictly indexed via idx_nodes_qualname -> ~0.04 ms; lower() via idx_nodes_qualname_lower!)
+        rows = con.execute(f"SELECT {cols} FROM nodes n JOIN files f ON f.id = n.file_id WHERE n.qualname = ? LIMIT 20", (t,)).fetchall()
+        if rows:
+            return _rank_fqn_rows(_filter_path(rows), t), file_row
+
+        # 2. Delimiter-normalized fuzzy FQN (indexed exact n.name = ? FIRST -> ~0.05 ms; ZERO full-table scans!)
+        if any(sep in t for sep in (".", "::", "$", "/")):
+            t_norm_dot = re.sub(r"(?:::|\$|/)", ".", t).strip(".")
+            t_segs = [s for s in t_norm_dot.split(".") if s]
+            short = t_segs[-1] if t_segs else t
+            t_dot_low = t_norm_dot.lower()
+            t_col_low = t_dot_low.replace(".", "::")
+            qual_segs = [s.lower() for s in t_segs[:-1] if s]
+
+            # Indexed exact leaf lookup first (0.05 ms via idx_nodes_name); fallback to indexed lower(name) ONLY on miss!
+            cand_leaf = con.execute(
+                f"SELECT {cols} FROM nodes n JOIN files f ON f.id = n.file_id WHERE n.name = ? LIMIT 60",
+                (short,),
             ).fetchall()
-            if not rows:
-                rows = con.execute(
-                    f"SELECT {cols} FROM nodes n JOIN files f ON f.id = n.file_id WHERE n.name = ? AND (lower(n.qualname) LIKE lower(?) OR lower(n.qualname) LIKE lower(?)) LIMIT 20",
-                    (short, "%" + t, "%" + t_colon),
+            if not cand_leaf:
+                cand_leaf = con.execute(
+                    f"SELECT {cols} FROM nodes n JOIN files f ON f.id = n.file_id WHERE lower(n.name) = lower(?) LIMIT 60",
+                    (short,),
                 ).fetchall()
-            if rows:
-                return _filter_path(rows), file_row
+            if cand_leaf:
+                exact_suffix: list[tuple[Any, ...]] = []
+                fuzzy_seg: list[tuple[Any, ...]] = []
+                for r in cand_leaf:
+                    ql = str(r[4] or "").lower()
+                    q_dot = re.sub(r"(?:::|\$|/)", ".", ql)
+                    if (
+                        ql == t_dot_low
+                        or ql == t_col_low
+                        or q_dot == t_dot_low
+                        or q_dot.endswith("." + t_dot_low)
+                        or ql.endswith("::" + t_col_low)
+                    ):
+                        exact_suffix.append(r)
+                    elif qual_segs:
+                        hay = q_dot + "." + str(r[12] or "").replace("/", ".").lower()
+                        if all(qs in hay for qs in qual_segs):
+                            fuzzy_seg.append(r)
+                if exact_suffix:
+                    return _rank_fqn_rows(_filter_path(exact_suffix), t), file_row
+                if fuzzy_seg:
+                    return _rank_fqn_rows(_filter_path(fuzzy_seg), t), file_row
+
+        # Case-insensitive exact qualname (indexed via idx_nodes_qualname_lower -> ~0.04 ms)
+        rows = con.execute(f"SELECT {cols} FROM nodes n JOIN files f ON f.id = n.file_id WHERE lower(n.qualname) = lower(?) LIMIT 20", (t,)).fetchall()
+        if rows:
+            return _rank_fqn_rows(_filter_path(rows), t), file_row
 
         rows = con.execute(f"SELECT {cols} FROM nodes n JOIN files f ON f.id = n.file_id WHERE n.name = ? LIMIT 30", (t,)).fetchall()
         if not rows:
             rows = con.execute(f"SELECT {cols} FROM nodes n JOIN files f ON f.id = n.file_id WHERE lower(n.name) = lower(?) LIMIT 30", (t,)).fetchall()
         if rows:
-            return _filter_path(rows), file_row
+            return _rank_fqn_rows(_filter_path(rows), t), file_row
 
-        # 3. FTS5 search fallback
+        # 3. FTS5 search fallback (ranked by FQN segment overlap)
         fts_toks = re.findall(r"[A-Za-z0-9_]+", t)
         if fts_toks:
             fts_q = " ".join(f'"{tok}"*' for tok in fts_toks[:5])
             try:
                 rows = con.execute(
                     f"SELECT {cols} FROM nodes_fts nf JOIN nodes n ON n.id = nf.rowid JOIN files f ON f.id = n.file_id "
-                    f"WHERE nodes_fts MATCH ? LIMIT 20",
+                    f"WHERE nodes_fts MATCH ? LIMIT 25",
                     (fts_q,),
                 ).fetchall()
                 if rows:
-                    return _filter_path(rows), file_row
+                    return _rank_fqn_rows(_filter_path(rows), t), file_row
             except sqlite3.OperationalError:
                 pass
         return [], file_row
@@ -7656,7 +8695,7 @@ class AceGraphEngine:
             primary = max(partners_by_id.values(), key=_rank_primary)
         return primary, list(partners_by_id.values())
 
-    # -------------------- ACTION 1: dossier --------------------
+    # -------------------- ACTION 1: dossier (depth=1..3 + Field State Mutations) --------------------
     def dossier(
         self,
         root_dir: str,
@@ -7665,15 +8704,16 @@ class AceGraphEngine:
         lsp: bool = False,
         limit: int = 25,
         force_sync: bool = False,
+        depth: int = 1,
     ) -> str:
         t0 = time.perf_counter()
         limit = max(1, min(int(limit), 50))
+        depth = max(1, min(int(depth or 1), 3))
         focus = [path] if path else None
         sync_stats = self.sync(root_dir, force_sync=force_sync, focus_paths=focus)
         repo_id, repo_root, db_path = self.db_path_for(root_dir)
 
-        con = self._open_db_ro(db_path)
-        try:
+        with self._ro_session(repo_root, db_path) as con:
             matched_nodes, file_row = self._resolve_target_nodes(con, target, path or "", repo_root)
 
             # File-level dossier when targeting a file directly
@@ -7760,31 +8800,100 @@ class AceGraphEngine:
             else:
                 parts.append(f"\n--- SIGNATURE ---\n{p_sig}")
 
-            # Incoming Callers + Mixin Hooks + Field Writers across ALL partner IDs
+            # Compact State Mutations section whenever target resolves to a field or constant
             qm_p = ",".join("?" for _ in partner_ids)
+            if p_kind in ("field", "constant"):
+                mut_rows = con.execute(
+                    f"SELECT DISTINCT e.kind, sf.rel_path, e.line, COALESCE(sn.qualname, '<file>'), e.meta_json "
+                    f"FROM edges e JOIN files sf ON sf.id = e.src_file_id LEFT JOIN nodes sn ON sn.id = e.src_node_id "
+                    f"WHERE e.dst_node_id IN ({qm_p}) AND e.kind IN ('WRITES_FIELD','RESETS_FIELD','READS_FIELD') "
+                    f"ORDER BY sf.rel_path, e.line LIMIT ?",
+                    partner_ids + [limit * 3],
+                ).fetchall()
+                fw = [r for r in mut_rows if r[0] == "WRITES_FIELD"]
+                fr = [r for r in mut_rows if r[0] == "RESETS_FIELD"]
+                fd = [r for r in mut_rows if r[0] == "READS_FIELD"]
+                parts.append(f"\n--- STATE MUTATIONS (writes={len(fw)}, resets={len(fr)}, reads={len(fd)}) ---")
+                for lbl, arr in (("WRITE", fw), ("RESET", fr), ("READ", fd)):
+                    for _ek, rel, ln, sq, mj in arr[: min(limit, 15)]:
+                        meta_d = self._parse_meta(mj)
+                        rhs = str(meta_d.get("rhs_preview") or "").strip()[:48]
+                        rhs_s = f" ({rhs})" if rhs else ""
+                        parts.append(f"  [{lbl}] {rel}:L{ln}  {sq}{rhs_s}")
+
+            # Incoming Callers + Mixin Hooks + Field Writers across ALL partner IDs
             callers = con.execute(
-                f"SELECT DISTINCT sf.rel_path, e.line, COALESCE(sn.qualname, '<file>'), e.kind, e.resolution_mode, e.confidence "
+                f"SELECT DISTINCT sf.rel_path, e.line, COALESCE(sn.qualname, '<file>'), e.kind, e.resolution_mode, e.confidence, e.src_node_id "
                 f"FROM edges e "
                 f"JOIN files sf ON sf.id = e.src_file_id "
                 f"LEFT JOIN nodes sn ON sn.id = e.src_node_id "
-                f"WHERE e.dst_node_id IN ({qm_p}) AND e.kind IN ('CALLS','MIXIN_TARGETS','MIXIN_REGISTERS','SHADER_BINDS','WRITES_FIELD','RESETS_FIELD') "
+                f"WHERE e.dst_node_id IN ({qm_p}) AND e.kind IN ('CALLS','MIXIN_TARGETS','MIXIN_REGISTERS','SHADER_BINDS','WRITES_FIELD','RESETS_FIELD','READS_FIELD') "
                 f"ORDER BY e.confidence DESC, sf.rel_path, e.line LIMIT ?",
                 partner_ids + [limit],
             ).fetchall()
-            # Also match external-style MIXIN_TARGETS targeting this symbol's class/method by raw_target
+            # Also match external-style MIXIN_TARGETS targeting this symbol via 2 indexed seeks (zero OR scan!)
             mixin_in = con.execute(
                 "SELECT DISTINCT sf.rel_path, e.line, COALESCE(sn.qualname, '<file>'), e.raw_target, e.receiver, e.meta_json "
                 "FROM edges e JOIN files sf ON sf.id = e.src_file_id LEFT JOIN nodes sn ON sn.id = e.src_node_id "
-                "WHERE e.kind = 'MIXIN_TARGETS' AND (e.dst_node_id IN (" + qm_p + ") OR e.raw_target = ? OR e.receiver = ?) LIMIT 20",
-                partner_ids + [p_name, p_name],
+                "WHERE e.dst_node_id IN (" + qm_p + ") AND e.kind = 'MIXIN_TARGETS' LIMIT 20",
+                partner_ids,
             ).fetchall()
+            if len(mixin_in) < 20:
+                mixin_by_raw = con.execute(
+                    "SELECT DISTINCT sf.rel_path, e.line, COALESCE(sn.qualname, '<file>'), e.raw_target, e.receiver, e.meta_json "
+                    "FROM edges e JOIN files sf ON sf.id = e.src_file_id LEFT JOIN nodes sn ON sn.id = e.src_node_id "
+                    "WHERE e.kind = 'MIXIN_TARGETS' AND e.raw_target = ? LIMIT 20",
+                    (p_name,),
+                ).fetchall()
+                seen_mx = set(mixin_in)
+                for mr in mixin_by_raw:
+                    if mr not in seen_mx and len(mixin_in) < 20:
+                        seen_mx.add(mr)
+                        mixin_in.append(mr)
 
             parts.append(f"\n--- CALLERS ({len(callers)}) ---")
             if callers:
-                for rel, ln, src_q, ek, emode, econf in callers:
+                for rel, ln, src_q, ek, emode, econf, _snid in callers:
                     parts.append(f"  {rel}:L{ln}  {src_q}  [{ek} {emode} conf={econf:.2f}]")
             else:
                 parts.append("  (none resolved in static AST graph)")
+
+            # Multi-hop Transitive Callers (depth=2..3, cycle-free & budget-ranked)
+            if depth >= 2 and callers:
+                seen_c_nids: set[int] = set(partner_ids)
+                c_frontier: list[int] = []
+                for _r, _l, _sq, _ek, _em, _ec, snid in callers:
+                    if snid is not None and int(snid) not in seen_c_nids:
+                        seen_c_nids.add(int(snid))
+                        c_frontier.append(int(snid))
+                trans_callers: list[str] = []
+                for hop_i in range(2, depth + 1):
+                    if not c_frontier or len(trans_callers) >= limit:
+                        break
+                    fl = c_frontier[:60]
+                    qm_fl = ",".join("?" for _ in fl)
+                    c2_rows = con.execute(
+                        f"SELECT DISTINCT e.src_node_id, sf.rel_path, e.line, COALESCE(sn.qualname, '<file>'), "
+                        f"COALESCE(dn.qualname, e.raw_target), e.kind, e.confidence "
+                        f"FROM edges e JOIN files sf ON sf.id = e.src_file_id "
+                        f"LEFT JOIN nodes sn ON sn.id = e.src_node_id LEFT JOIN nodes dn ON dn.id = e.dst_node_id "
+                        f"WHERE e.dst_node_id IN ({qm_fl}) AND e.kind IN ('CALLS','MIXIN_TARGETS','OVERRIDES','WRITES_FIELD','RESETS_FIELD') "
+                        f"ORDER BY e.confidence DESC, sf.rel_path, e.line LIMIT ?",
+                        fl + [limit],
+                    ).fetchall()
+                    next_fr: list[int] = []
+                    for snid2, rel2, ln2, sq2, dq2, ek2, conf2 in c2_rows:
+                        if snid2 is not None and int(snid2) in seen_c_nids:
+                            continue
+                        if len(trans_callers) < limit:
+                            trans_callers.append(f"  [hop={hop_i}] {rel2}:L{ln2}  {sq2} -> {dq2} [{ek2} conf={conf2:.2f}]")
+                        if snid2 is not None:
+                            seen_c_nids.add(int(snid2))
+                            next_fr.append(int(snid2))
+                    c_frontier = next_fr
+                if trans_callers:
+                    parts.append(f"\n--- TRANSITIVE CALLERS (hops 2..{depth}, {len(trans_callers)}) ---")
+                    parts.extend(trans_callers)
 
             # Method-level OVERRIDES & Polymorphic Callers
             ov_bases = con.execute(
@@ -7830,21 +8939,61 @@ class AceGraphEngine:
             callees = con.execute(
                 f"SELECT DISTINCT COALESCE(df.rel_path, '<external>'), COALESCE(dn.start_line, 0), "
                 f"COALESCE(dn.qualname, CASE WHEN e.receiver != '' THEN e.receiver || '.' || e.raw_target ELSE e.raw_target END), "
-                f"e.kind, e.resolution_mode, e.confidence, e.line "
+                f"e.kind, e.resolution_mode, e.confidence, e.line, e.dst_node_id "
                 f"FROM edges e "
                 f"LEFT JOIN nodes dn ON dn.id = e.dst_node_id "
                 f"LEFT JOIN files df ON df.id = e.dst_file_id "
-                f"WHERE e.src_node_id IN ({qm_p}) AND e.kind IN ('CALLS','MIXIN_TARGETS','SHADER_BINDS') "
+                f"WHERE e.src_node_id IN ({qm_p}) AND e.kind IN ('CALLS','MIXIN_TARGETS','SHADER_BINDS','WRITES_FIELD','RESETS_FIELD','READS_FIELD') "
                 f"ORDER BY e.confidence DESC, e.line LIMIT ?",
                 partner_ids + [limit],
             ).fetchall()
             parts.append(f"\n--- CALLEES ({len(callees)}) ---")
             if callees:
-                for drel, dln, dqual, ek, emode, econf, sln in callees:
+                for drel, dln, dqual, ek, emode, econf, sln, _dnid in callees:
                     loc = f"{drel}:L{dln}" if dln else drel
                     parts.append(f"  L{sln} -> {dqual}  ({loc}) [{ek} {emode} conf={econf:.2f}]")
             else:
                 parts.append("  (none)")
+
+            # Multi-hop Transitive Callees (depth=2..3, cycle-free & budget-ranked)
+            if depth >= 2 and callees:
+                seen_k_nids: set[int] = set(partner_ids)
+                k_frontier: list[int] = []
+                for _dr, _dl, _dq, _ek, _em, _ec, _sl, dnid in callees:
+                    if dnid is not None and int(dnid) not in seen_k_nids:
+                        seen_k_nids.add(int(dnid))
+                        k_frontier.append(int(dnid))
+                trans_callees: list[str] = []
+                for hop_i in range(2, depth + 1):
+                    if not k_frontier or len(trans_callees) >= limit:
+                        break
+                    fl = k_frontier[:60]
+                    qm_fl = ",".join("?" for _ in fl)
+                    k2_rows = con.execute(
+                        f"SELECT DISTINCT e.dst_node_id, COALESCE(sn.qualname, '<file>'), e.line, "
+                        f"COALESCE(df.rel_path, '<external>'), COALESCE(dn.start_line, 0), "
+                        f"COALESCE(dn.qualname, e.raw_target), e.kind, e.confidence "
+                        f"FROM edges e LEFT JOIN nodes sn ON sn.id = e.src_node_id "
+                        f"LEFT JOIN nodes dn ON dn.id = e.dst_node_id LEFT JOIN files df ON df.id = e.dst_file_id "
+                        f"WHERE e.src_node_id IN ({qm_fl}) AND e.dst_node_id IS NOT NULL "
+                        f"AND e.kind IN ('CALLS','MIXIN_TARGETS','WRITES_FIELD','RESETS_FIELD','READS_FIELD') "
+                        f"ORDER BY e.confidence DESC, e.line LIMIT ?",
+                        fl + [limit],
+                    ).fetchall()
+                    next_fr = []
+                    for dnid2, sq2, sln2, drel2, dln2, dq2, ek2, conf2 in k2_rows:
+                        if dnid2 is not None and int(dnid2) in seen_k_nids:
+                            continue
+                        if len(trans_callees) < limit:
+                            loc2 = f"{drel2}:L{dln2}" if dln2 else drel2
+                            trans_callees.append(f"  [hop={hop_i}] {sq2}:L{sln2} -> {dq2} ({loc2}) [{ek2} conf={conf2:.2f}]")
+                        if dnid2 is not None:
+                            seen_k_nids.add(int(dnid2))
+                            next_fr.append(int(dnid2))
+                    k_frontier = next_fr
+                if trans_callees:
+                    parts.append(f"\n--- TRANSITIVE CALLEES (hops 2..{depth}, {len(trans_callees)}) ---")
+                    parts.extend(trans_callees)
 
             # Hierarchy & Members
             parents_h = con.execute(
@@ -7928,8 +9077,6 @@ class AceGraphEngine:
             if len(out) > 10_000:
                 out = out[:9850] + "\n... [dossier output clamped at 10,000 chars; narrow with mcp_ace_read or query]"
             return out
-        finally:
-            con.close()
 
     def _build_file_dossier(
         self,
@@ -8021,8 +9168,7 @@ class AceGraphEngine:
         sync_stats = self.sync(root_dir, force_sync=force_sync, focus_paths=focus)
         _, repo_root, db_path = self.db_path_for(root_dir)
 
-        con = self._open_db_ro(db_path)
-        try:
+        with self._ro_session(repo_root, db_path) as con:
             matched_nodes, file_row = self._resolve_target_nodes(con, target, path or "", repo_root)
             seed_nids: set[int] = set()
             seed_fids: set[int] = set()
@@ -8124,15 +9270,15 @@ class AceGraphEngine:
                                 truncated = True
                                 break
 
-                # 2. Mixin hooks matched by raw target name (hop 1)
+                # 2. Mixin hooks matched by raw target name (hop 1 — strictly indexed via idx_edges_kind_raw!)
                 if hop == 1 and seed_names and not truncated:
                     snl = list(seed_names)[:20]
                     qm = ",".join("?" for _ in snl)
                     for snid, sfid, ln, sq, srel in con.execute(
                         f"SELECT e.src_node_id, e.src_file_id, e.line, COALESCE(sn.qualname, '<file>'), sf.rel_path "
                         f"FROM edges e JOIN files sf ON sf.id = e.src_file_id LEFT JOIN nodes sn ON sn.id = e.src_node_id "
-                        f"WHERE e.kind='MIXIN_TARGETS' AND (e.raw_target IN ({qm}) OR e.receiver IN ({qm})) LIMIT 40",
-                        snl + snl,
+                        f"WHERE e.kind='MIXIN_TARGETS' AND e.raw_target IN ({qm}) LIMIT 40",
+                        snl,
                     ):
                         if sfid not in seed_fids:
                             visited_files.setdefault(sfid, (hop, srel, set()))[2].add("MIXIN_TARGETS")
@@ -8215,8 +9361,6 @@ class AceGraphEngine:
             parts.append(f"\n[impact_ms={round((time.perf_counter() - t0) * 1000.0, 2)}]")
             out = "\n".join(parts)
             return out[:10_000]
-        finally:
-            con.close()
 
     # -------------------- ACTION 3: query (Sandboxed Read-Only Batch DSL) --------------------
     def query(
@@ -8234,53 +9378,52 @@ class AceGraphEngine:
         sync_stats = self.sync(root_dir, force_sync=force_sync)
         _, repo_root, db_path = self.db_path_for(root_dir)
 
-        con = self._open_db_ro(db_path)
-        batch_deadline = time.perf_counter() + QUERY_BATCH_TIMEOUT_SEC
-        op_deadline_ref = [batch_deadline]
+        with self._ro_session(repo_root, db_path) as con:
+            batch_deadline = time.perf_counter() + QUERY_BATCH_TIMEOUT_SEC
+            op_deadline_ref = [batch_deadline]
 
-        def _progress_cb() -> int:
-            now = time.perf_counter()
-            return 1 if (now > op_deadline_ref[0] or now > batch_deadline) else 0
+            def _progress_cb() -> int:
+                now = time.perf_counter()
+                return 1 if (now > op_deadline_ref[0] or now > batch_deadline) else 0
 
-        con.set_progress_handler(_progress_cb, 5000)
-        try:
-            parts = [
-                f"=== ACE GRAPH BATCH QUERY ({len(ops)} ops) ===",
-                f"repo={repo_root} sync={sync_stats['mode']}({sync_stats['elapsed_ms']}ms)",
-                f"resolution_mode=static_ast_only | {PROVENANCE_NOTE}",
-            ]
-            for idx, spec in enumerate(ops, 1):
-                if not isinstance(spec, dict):
-                    parts.append(f"\n[op {idx}] ERROR: op must be an object")
-                    continue
-                if time.perf_counter() > batch_deadline:
-                    parts.append(f"\n[op {idx}] TIMEOUT: batch budget ({QUERY_BATCH_TIMEOUT_SEC}s) exceeded")
-                    break
-                op_name = str(spec.get("op") or "").strip().lower()
-                tgt = str(spec.get("target") or spec.get("symbol") or "").strip()
-                to_tgt = str(spec.get("to") or "").strip()
-                kind_f = str(spec.get("kind") or "").strip()
-                path_f = str(spec.get("path") or "").strip()
-                lim = max(1, min(int(spec.get("limit") or 20), QUERY_MAX_ROWS_PER_OP))
-                op_deadline_ref[0] = min(batch_deadline, time.perf_counter() + QUERY_OP_TIMEOUT_SEC)
-                try:
-                    res_lines = self._exec_single_query_op(con, repo_root, op_name, tgt, to_tgt, kind_f, path_f, lim, op_deadline_ref[0])
-                    parts.append(f"\n--- OP {idx}: {op_name}({tgt or kind_f or '*'}) ---")
-                    parts.extend(res_lines)
-                except sqlite3.OperationalError as exc:
-                    if "interrupted" in str(exc).lower():
-                        parts.append(f"\n--- OP {idx}: {op_name} ---\n  TIMEOUT: interrupted by 500ms progress guard")
-                    else:
-                        parts.append(f"\n--- OP {idx}: {op_name} ---\n  ERROR: {exc}")
+            con.set_progress_handler(_progress_cb, 5000)
+            try:
+                parts = [
+                    f"=== ACE GRAPH BATCH QUERY ({len(ops)} ops) ===",
+                    f"repo={repo_root} sync={sync_stats['mode']}({sync_stats['elapsed_ms']}ms)",
+                    f"resolution_mode=static_ast_only | {PROVENANCE_NOTE}",
+                ]
+                for idx, spec in enumerate(ops, 1):
+                    if not isinstance(spec, dict):
+                        parts.append(f"\n[op {idx}] ERROR: op must be an object")
+                        continue
+                    if time.perf_counter() > batch_deadline:
+                        parts.append(f"\n[op {idx}] TIMEOUT: batch budget ({QUERY_BATCH_TIMEOUT_SEC}s) exceeded")
+                        break
+                    op_name = str(spec.get("op") or "").strip().lower()
+                    tgt = str(spec.get("target") or spec.get("symbol") or "").strip()
+                    to_tgt = str(spec.get("to") or "").strip()
+                    kind_f = str(spec.get("kind") or "").strip()
+                    path_f = str(spec.get("path") or "").strip()
+                    lim = max(1, min(int(spec.get("limit") or 20), QUERY_MAX_ROWS_PER_OP))
+                    op_deadline_ref[0] = min(batch_deadline, time.perf_counter() + QUERY_OP_TIMEOUT_SEC)
+                    try:
+                        res_lines = self._exec_single_query_op(con, repo_root, op_name, tgt, to_tgt, kind_f, path_f, lim, op_deadline_ref[0])
+                        parts.append(f"\n--- OP {idx}: {op_name}({tgt or kind_f or '*'}) ---")
+                        parts.extend(res_lines)
+                    except sqlite3.OperationalError as exc:
+                        if "interrupted" in str(exc).lower():
+                            parts.append(f"\n--- OP {idx}: {op_name} ---\n  TIMEOUT: interrupted by 500ms progress guard")
+                        else:
+                            parts.append(f"\n--- OP {idx}: {op_name} ---\n  ERROR: {exc}")
 
-            parts.append(f"\n[query_ms={round((time.perf_counter() - t0) * 1000.0, 2)}]")
-            out = "\n".join(parts)
-            if len(out) > QUERY_MAX_CHARS:
-                out = out[: QUERY_MAX_CHARS - 80] + f"\n... [clamped at max_chars={QUERY_MAX_CHARS}]"
-            return out
-        finally:
-            con.set_progress_handler(None, 0)
-            con.close()
+                parts.append(f"\n[query_ms={round((time.perf_counter() - t0) * 1000.0, 2)}]")
+                out = "\n".join(parts)
+                if len(out) > QUERY_MAX_CHARS:
+                    out = out[: QUERY_MAX_CHARS - 80] + f"\n... [clamped at max_chars={QUERY_MAX_CHARS}]"
+                return out
+            finally:
+                con.set_progress_handler(None, 0)
 
     def _exec_single_query_op(
         self,
@@ -8605,6 +9748,89 @@ class AceGraphEngine:
                 pass
         return recipes
 
+    @staticmethod
+    def _build_world_model_enrichment(
+        con: sqlite3.Connection,
+    ) -> tuple[dict[str, list[str]], list[dict[str, Any]]]:
+        """Extract structured `tests_for` and `modules` summaries for Repo World Model 2.0 seeding."""
+        tests_map_sets: dict[str, set[str]] = collections.defaultdict(set)
+        # 1. Explicit graph TESTS edges & edges from test files to source files
+        for trel, srel in con.execute(
+            "SELECT DISTINCT sf.rel_path, df.rel_path FROM edges e "
+            "JOIN files sf ON sf.id = e.src_file_id JOIN files df ON df.id = e.dst_file_id "
+            "WHERE e.dst_file_id IS NOT NULL AND df.is_test = 0 AND (e.kind = 'TESTS' OR sf.is_test = 1) LIMIT 400"
+        ):
+            tests_map_sets[str(srel)].add(str(trel))
+        # 2. Imports from test files to source files
+        for trel, srel in con.execute(
+            "SELECT DISTINCT sf.rel_path, df.rel_path FROM imports i "
+            "JOIN files sf ON sf.id = i.file_id JOIN files df ON df.id = i.resolved_file_id "
+            "WHERE i.resolved_file_id IS NOT NULL AND sf.is_test = 1 AND df.is_test = 0 LIMIT 400"
+        ):
+            tests_map_sets[str(srel)].add(str(trel))
+
+        # 3. Stem matching for test files without explicit import links
+        all_files = con.execute(
+            "SELECT f.id, f.rel_path, f.lang, f.is_test, COALESCE(m.pagerank, 0.0), COALESCE(m.in_deg, 0) "
+            "FROM files f LEFT JOIN file_metrics m ON m.file_id = f.id"
+        ).fetchall()
+        src_by_stem: dict[str, list[str]] = collections.defaultdict(list)
+        test_rels: list[str] = []
+        pr_by_rel: dict[str, float] = {}
+        for _fid, rel, _lg, is_t, pr, _ind in all_files:
+            rel_s = str(rel)
+            pr_by_rel[rel_s] = float(pr or 0.0)
+            if is_t:
+                test_rels.append(rel_s)
+            else:
+                stem = os.path.splitext(os.path.basename(rel_s))[0].lower()
+                if len(stem) >= 3:
+                    src_by_stem[stem].append(rel_s)
+        for trel in test_rels:
+            tstem = os.path.splitext(os.path.basename(trel))[0].lower()
+            cleaned = re.sub(r"^(?:test_|spec_)|(?:_test|_spec|test|tests|spec|it)$", "", tstem).strip("_.-")
+            if cleaned and cleaned in src_by_stem:
+                for srel in src_by_stem[cleaned][:3]:
+                    tests_map_sets[srel].add(trel)
+
+        sorted_tf = sorted(
+            tests_map_sets.items(),
+            key=lambda kv: (-pr_by_rel.get(kv[0], 0.0), kv[0]),
+        )[:40]
+        tests_for: dict[str, list[str]] = {k: sorted(v)[:5] for k, v in sorted_tf}
+
+        # 4. Module inventory grouped by logical directory prefix with top hubs & file counts
+        mod_buckets: dict[str, dict[str, Any]] = {}
+        for _fid, rel, lg, is_t, pr, ind in all_files:
+            if is_t:
+                continue
+            rel_s = str(rel)
+            segs = rel_s.split("/")
+            if len(segs) <= 1:
+                mname = "<root>"
+            elif len(segs) >= 5 and segs[0] == "src" and segs[1] in ("main", "client", "common"):
+                mname = "/".join(segs[:5])
+            elif len(segs) >= 3:
+                mname = "/".join(segs[:2])
+            else:
+                mname = segs[0]
+            bkt = mod_buckets.setdefault(mname, {"name": mname, "files": 0, "pr_sum": 0.0, "langs": collections.Counter(), "hubs": []})
+            bkt["files"] += 1
+            bkt["pr_sum"] += float(pr or 0.0)
+            bkt["langs"][str(lg)] += 1
+            bkt["hubs"].append((float(pr or 0.0), int(ind or 0), os.path.basename(rel_s)))
+
+        modules: list[dict[str, Any]] = []
+        for bkt in sorted(mod_buckets.values(), key=lambda b: (-b["pr_sum"], -b["files"], b["name"]))[:16]:
+            top_h = [nm for _p, _i, nm in sorted(bkt["hubs"], reverse=True)[:3]]
+            modules.append({
+                "name": bkt["name"],
+                "files": bkt["files"],
+                "langs": [lg for lg, _ in bkt["langs"].most_common(3)],
+                "top_hubs": top_h,
+            })
+        return tests_for, modules
+
     def repo_map(
         self,
         root_dir: str,
@@ -8618,8 +9844,7 @@ class AceGraphEngine:
         sync_stats = self.sync(root_dir, force_sync=force_sync)
         repo_id, repo_root, db_path = self.db_path_for(root_dir)
 
-        con = self._open_db_ro(db_path)
-        try:
+        with self._ro_session(repo_root, db_path) as con:
             meta = dict(con.execute("SELECT key, value FROM repo_meta").fetchall())
             lang_rows = con.execute(
                 "SELECT lang, COUNT(*), SUM(size_bytes), SUM(is_test) FROM files GROUP BY lang ORDER BY COUNT(*) DESC"
@@ -8735,8 +9960,9 @@ class AceGraphEngine:
 
             parts.append(f"\n[map_ms={round((time.perf_counter() - t0) * 1000.0, 2)}]")
             out = "\n".join(parts)
-            # Auto-seed self-validating Repo World Model snapshot (<= 2,800 B) in ace_state.db
+            # Auto-seed canonical Repo World Model 2.0 snapshot (<= 2,800 B, tests_for + modules + top_hubs)
             if not query:
+                tests_for_map, modules_list = self._build_world_model_enrichment(con)
                 self._upsert_repo_world_snapshot(
                     repo_id,
                     repo_root,
@@ -8745,20 +9971,20 @@ class AceGraphEngine:
                     summary_md=out,
                     top_hubs=top_hubs_struct[:10],
                     recipes=recipes[:6],
+                    tests_for=tests_for_map,
+                    modules=modules_list,
+                    source_action="map",
                 )
             if len(out) > max_chars:
                 out = out[: max_chars - 50] + f"\n... [capped at {max_tokens} tok / {max_chars} chars]"
             return out
-        finally:
-            con.close()
 
     # -------------------- ACTION 5: status --------------------
     def status(self, root_dir: str, force_sync: bool = False) -> str:
         t0 = time.perf_counter()
         sync_stats = self.sync(root_dir, force_sync=force_sync)
         repo_id, repo_root, db_path = self.db_path_for(root_dir)
-        con = self._open_db_ro(db_path)
-        try:
+        with self._ro_session(repo_root, db_path) as con:
             meta = dict(con.execute("SELECT key, value FROM repo_meta").fetchall())
             n_files = int(con.execute("SELECT COUNT(*) FROM files").fetchone()[0])
             n_nodes = int(con.execute("SELECT COUNT(*) FROM nodes").fetchone()[0])
@@ -8769,8 +9995,6 @@ class AceGraphEngine:
             lg_rows = con.execute("SELECT lang, COUNT(*) FROM files GROUP BY lang ORDER BY COUNT(*) DESC").fetchall()
             av = int(con.execute("PRAGMA auto_vacuum").fetchone()[0])
             jm = str(con.execute("PRAGMA journal_mode").fetchone()[0])
-        finally:
-            con.close()
 
         db_bytes = 0
         for ext in ("", "-wal", "-shm"):
@@ -8940,10 +10164,19 @@ class AceGraphEngine:
 
     @staticmethod
     def _line_has_field_read(stripped_line: str, field_rx: re.Pattern[str]) -> bool:
-        """Return True if at least one occurrence of field_name on stripped_line is a read (not pure LHS write or .clear())."""
+        """Return True if at least one occurrence of field_name on stripped_line is a read
+        (excluding pure LHS assignments `=`, compound `+=`/`-=`, unary `++`/`--`, and collection mutates).
+        """
         n = len(stripped_line)
+        mut_methods = _COLLECTION_RESET_METHODS | _COLLECTION_MUTATE_METHODS
         for m in field_rx.finditer(stripped_line):
-            end = m.end()
+            start, end = m.start(), m.end()
+            # Prefix ++/-- check (`++field`, `--field`)
+            k = start - 1
+            while k >= 0 and stripped_line[k] in (" ", "\t"):
+                k -= 1
+            if k >= 1 and stripped_line[k - 1 : k + 1] in ("++", "--"):
+                continue
             # Skip horizontal whitespace after identifier
             j = end
             while j < n and stripped_line[j] in (" ", "\t"):
@@ -8951,37 +10184,47 @@ class AceGraphEngine:
             if j < n:
                 ch = stripped_line[j]
                 nxt = stripped_line[j + 1] if j + 1 < n else ""
+                two = stripped_line[j : j + 2]
+                three = stripped_line[j : j + 3]
                 # Plain assignment LHS: `field = rhs` (NOT `==` and NOT `=>`)
                 if ch == "=" and nxt not in ("=", ">"):
                     continue
-                # Collection reset/mutate call on field: `field.clear()`
+                # Compound assignment LHS (`+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=`, `>>=`)
+                if two in ("+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "++", "--") or three in ("<<=", ">>="):
+                    continue
+                # Collection reset/mutate call on field: `field.clear()`, `field.put(...)`, `field.remove(...)`
                 if ch == ".":
                     m_call = re.match(r"\.\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(", stripped_line[j:])
-                    if m_call and m_call.group(1) in _COLLECTION_RESET_METHODS:
+                    if m_call and m_call.group(1) in mut_methods:
                         continue
             return True
         return False
 
-    def field_refs(
+    def query_field_access(
         self,
-        root_dir: str,
+        root_dir: str | Path,
         target: str,
         kind: str = "all",
         limit: int = 100,
+        force_sync: bool = False,
     ) -> dict[str, Any]:
-        """Return materialized WRITES_FIELD/RESETS_FIELD edges + lazy on-demand field reads (<15ms, zero DB bloat)."""
+        """Graph 2.5 Field Read/Write/Reset Audit: combines materialized AST WRITES_FIELD/RESETS_FIELD/READS_FIELD
+        with Tree-sitter-filtered lazy fallback & watch-gen LRU cache for ambiguous/unqualified fields.
+        """
         t0 = time.perf_counter()
         kind_l = (kind or "all").strip().lower()
         limit = max(1, min(int(limit), 500))
         t_clean = (target or "").strip()
         if not t_clean:
-            return {"target": "", "field_name": "", "field_nodes": [], "writes": [], "resets": [], "reads": [], "counts": {"writes": 0, "resets": 0, "reads": 0}, "elapsed_ms": 0.0}
+            return {
+                "target": "", "field_name": "", "field_nodes": [],
+                "reads": [], "writes": [], "resets": [],
+                "counts": {"reads": 0, "writes": 0, "resets": 0}, "elapsed_ms": 0.0,
+            }
 
-        sync_stats = self.sync(root_dir)
+        sync_stats = self.sync(root_dir, force_sync=force_sync)
         _, repo_root, db_path = self.db_path_for(root_dir)
-        con = self._open_db_ro(db_path)
-        try:
-            # Fast indexed field resolution (via idx_nodes_name -> avoid full-table lower(qualname) scan!)
+        with self._ro_session(repo_root, db_path) as con:
             cols = "n.id, n.file_id, n.kind, n.name, n.qualname, n.signature, n.return_type, n.modifiers, n.start_line, n.end_line, n.body_sha1, n.meta_json, f.rel_path, f.norm_path, f.lang"
             parts_t = re.split(r"(?:::|\.)", t_clean)
             leaf = parts_t[-1]
@@ -9008,7 +10251,7 @@ class AceGraphEngine:
                     ).fetchall()
 
             field_name = field_rows[0][3] if field_rows else re.split(r"(?:::|\.)", t_clean)[-1]
-            field_nids = [r[0] for r in field_rows]
+            field_nids = [int(r[0]) for r in field_rows]
             field_nodes_out = [
                 {
                     "id": int(r[0]),
@@ -9026,11 +10269,17 @@ class AceGraphEngine:
 
             writes: list[dict[str, Any]] = []
             resets: list[dict[str, Any]] = []
+            reads: list[dict[str, Any]] = []
+            seen_read_keys: set[tuple[str, int, str]] = set()
+            write_line_keys: set[tuple[str, int]] = set()
+
             want_kinds: list[str] = []
             if kind_l in ("all", "write", "writes"):
                 want_kinds.append("WRITES_FIELD")
             if kind_l in ("all", "reset", "resets"):
                 want_kinds.append("RESETS_FIELD")
+            if kind_l in ("all", "read", "reads"):
+                want_kinds.append("READS_FIELD")
 
             if want_kinds:
                 qm_k = ",".join("?" for _ in want_kinds)
@@ -9038,7 +10287,6 @@ class AceGraphEngine:
                     qm_n = ",".join("?" for _ in field_nids)
                     decl_fids = list({r[1] for r in field_rows})
                     qm_f = ",".join("?" for _ in decl_fids)
-                    # Two separate index-backed seeks (idx_edges_dst_node_conf + idx_edges_kind_raw) -> <0.3ms!
                     rows_linked = con.execute(
                         f"SELECT DISTINCT e.kind, sf.rel_path, e.line, COALESCE(sn.qualname, '<file>'), "
                         f"COALESCE(dn.qualname, e.raw_target), e.confidence, e.meta_json "
@@ -9048,19 +10296,23 @@ class AceGraphEngine:
                         f"LEFT JOIN nodes dn ON dn.id = e.dst_node_id "
                         f"WHERE e.dst_node_id IN ({qm_n}) AND e.kind IN ({qm_k}) "
                         f"ORDER BY sf.rel_path, e.line LIMIT ?",
-                        field_nids + want_kinds + [limit * 2],
+                        field_nids + want_kinds + [limit * 3],
                     ).fetchall()
-                    rows_unlinked = con.execute(
-                        f"SELECT DISTINCT e.kind, sf.rel_path, e.line, COALESCE(sn.qualname, '<file>'), "
-                        f"e.raw_target, e.confidence, e.meta_json "
-                        f"FROM edges e "
-                        f"JOIN files sf ON sf.id = e.src_file_id "
-                        f"LEFT JOIN nodes sn ON sn.id = e.src_node_id "
-                        f"WHERE e.kind IN ({qm_k}) AND e.raw_target = ? AND e.dst_node_id IS NULL "
-                        f"AND e.src_file_id IN ({qm_f}) "
-                        f"ORDER BY sf.rel_path, e.line LIMIT ?",
-                        want_kinds + [field_name] + decl_fids + [limit * 2],
-                    ).fetchall()
+                    wr_only = [k for k in want_kinds if k in ("WRITES_FIELD", "RESETS_FIELD")]
+                    rows_unlinked: list[tuple[Any, ...]] = []
+                    if wr_only:
+                        qm_wr = ",".join("?" for _ in wr_only)
+                        rows_unlinked = con.execute(
+                            f"SELECT DISTINCT e.kind, sf.rel_path, e.line, COALESCE(sn.qualname, '<file>'), "
+                            f"e.raw_target, e.confidence, e.meta_json "
+                            f"FROM edges e "
+                            f"JOIN files sf ON sf.id = e.src_file_id "
+                            f"LEFT JOIN nodes sn ON sn.id = e.src_node_id "
+                            f"WHERE e.kind IN ({qm_wr}) AND e.raw_target = ? AND e.dst_node_id IS NULL "
+                            f"AND e.src_file_id IN ({qm_f}) "
+                            f"ORDER BY sf.rel_path, e.line LIMIT ?",
+                            wr_only + [field_name] + decl_fids + [limit * 2],
+                        ).fetchall()
                     seen_e: set[tuple[str, str, int, str]] = set()
                     edge_rows = []
                     for r in rows_linked + rows_unlinked:
@@ -9079,11 +10331,26 @@ class AceGraphEngine:
                         f"LEFT JOIN nodes dn ON dn.id = e.dst_node_id "
                         f"WHERE e.kind IN ({qm_k}) AND e.raw_target = ? "
                         f"ORDER BY sf.rel_path, e.line LIMIT ?",
-                        want_kinds + [field_name, limit * 2],
+                        want_kinds + [field_name, limit * 3],
                     ).fetchall()
 
                 for ek, rel, ln, sym, fld_q, conf, mj in edge_rows:
                     meta = self._parse_meta(mj)
+                    if ek == "READS_FIELD":
+                        rk = (str(rel), int(ln), str(sym))
+                        if rk not in seen_read_keys and len(reads) < limit:
+                            seen_read_keys.add(rk)
+                            reads.append({
+                                "kind": "READS_FIELD",
+                                "file": str(rel),
+                                "line": int(ln),
+                                "symbol": str(sym),
+                                "field": str(fld_q),
+                                "snippet": str(meta.get("expr", ""))[:180],
+                                "confidence": float(conf),
+                            })
+                        continue
+                    write_line_keys.add((str(rel).replace("\\", "/").lower(), int(ln)))
                     item = {
                         "kind": str(ek),
                         "file": str(rel),
@@ -9101,88 +10368,446 @@ class AceGraphEngine:
                         if len(writes) < limit:
                             writes.append(item)
 
-            reads: list[dict[str, Any]] = []
-            if kind_l in ("all", "read", "reads") and field_name:
-                # Private-field fast path (<2ms): private fields in Java/C#/TS/Kotlin can only be read in declaring file(s)!
-                all_private = bool(field_rows) and all(
-                    (r[14] in ("java", "c_sharp", "typescript", "tsx", "kotlin"))
-                    and bool(re.search(r"\bprivate\b", str(r[5])))
-                    for r in field_rows
-                )
-                candidates: list[tuple[str, str]] = []
-                if all_private:
-                    seen_p: set[str] = set()
-                    for r in field_rows:
-                        rel_p, norm_p = str(r[12]), str(r[13])
-                        if rel_p in seen_p:
-                            continue
-                        seen_p.add(rel_p)
-                        abs_p = norm_p if os.path.isabs(norm_p) else os.path.join(repo_root, rel_p)
-                        if os.path.isfile(abs_p):
-                            try:
-                                candidates.append((rel_p, _decode_bytes(Path(abs_p).read_bytes())))
-                            except OSError:
-                                pass
-                else:
-                    need_fts_sync = (sync_stats.get("files_parsed", 0) > 0 or sync_stats.get("files_deleted", 0) > 0)
-                    candidates = self._query_fts_candidates(repo_root, field_name, force_fts_sync=need_fts_sync)
+            # Lazy fallback read scan (when no materialized READS_FIELD edges OR unqualified/ambiguous field)
+            if kind_l in ("all", "read", "reads") and field_name and len(reads) < limit:
+                need_lazy = (not reads) or (not field_nids) or len(field_nids) >= 5
+                if need_lazy:
+                    ws = self._get_watch_state(repo_root, db_path)
+                    wgen_tok = (
+                        int(ws.get("watch_gen") or 0)
+                        if (ws and ws.get("watch_gen"))
+                        else str(sync_stats.get("repo_fp") or "")
+                    )
+                    lru_key = (ace_common.norm_path_key(db_path), wgen_tok, tuple(field_nids), field_name, limit)
+                    cached_lazy: list[dict[str, Any]] | None = None
+                    with self._field_read_lock:
+                        hit = self._field_read_lru.get(lru_key)
+                        if hit is not None:
+                            self._field_read_lru.move_to_end(lru_key)
+                            cached_lazy = [dict(x) for x in hit]
 
-                decl_spans_by_file: dict[str, list[tuple[int, int]]] = collections.defaultdict(list)
-                for r in field_rows:
-                    decl_spans_by_file[str(r[12]).replace("\\", "/").lower()].append((int(r[8]), int(r[9])))
+                    if cached_lazy is None:
+                        all_private = bool(field_rows) and all(
+                            (r[14] in ("java", "c_sharp", "typescript", "tsx", "kotlin"))
+                            and bool(re.search(r"\bprivate\b", str(r[5])))
+                            for r in field_rows
+                        )
+                        candidates: list[tuple[str, str]] = []
+                        if all_private:
+                            seen_p: set[str] = set()
+                            for r in field_rows:
+                                rel_p, norm_p = str(r[12]), str(r[13])
+                                if rel_p in seen_p:
+                                    continue
+                                seen_p.add(rel_p)
+                                abs_p = norm_p if os.path.isabs(norm_p) else os.path.join(repo_root, rel_p)
+                                if os.path.isfile(abs_p):
+                                    try:
+                                        candidates.append((rel_p, _decode_bytes(Path(abs_p).read_bytes())))
+                                    except OSError:
+                                        pass
+                        else:
+                            need_fts_sync = (sync_stats.get("files_parsed", 0) > 0 or sync_stats.get("files_deleted", 0) > 0)
+                            candidates = self._query_fts_candidates(repo_root, field_name, force_fts_sync=need_fts_sync)
 
-                field_rx = re.compile(r"(?<![A-Za-z0-9_])" + re.escape(field_name) + r"(?![A-Za-z0-9_])")
-                cand_rels = {rel for rel, _ in candidates}
-                spans_map = self._load_file_nodes_index(con, cand_rels)
+                        decl_spans_by_file: dict[str, list[tuple[int, int]]] = collections.defaultdict(list)
+                        for r in field_rows:
+                            decl_spans_by_file[str(r[12]).replace("\\", "/").lower()].append((int(r[8]), int(r[9])))
 
-                for rel, content in sorted(candidates, key=lambda x: x[0]):
-                    if len(reads) >= limit:
-                        break
-                    rel_low = rel.replace("\\", "/").lower()
-                    ext = os.path.splitext(rel)[1].lower()
-                    if ext not in EXT_TO_LANG or ext == ".json":
-                        continue
-                    stripped = _strip_comments_and_strings_preserve_lines(content, ext, keep_strings=False)
-                    orig_lines = content.splitlines()
-                    str_lines = stripped.splitlines()
-                    decl_spans = decl_spans_by_file.get(rel_low, ())
-                    file_node_spans = spans_map.get(rel_low, [])
-                    for idx_l, s_ln in enumerate(str_lines):
-                        if field_name not in s_ln:
-                            continue
-                        ln_no = idx_l + 1
-                        if any(ds <= ln_no <= de for ds, de in decl_spans):
-                            continue
-                        if not self._line_has_field_read(s_ln, field_rx):
-                            continue
-                        orig_txt = orig_lines[idx_l].strip()[:180] if idx_l < len(orig_lines) else s_ln.strip()[:180]
-                        reads.append({
-                            "kind": "READS_FIELD",
-                            "file": rel,
-                            "line": ln_no,
-                            "symbol": self._enclosing_from_spans(file_node_spans, ln_no),
-                            "field": field_rows[0][4] if len(field_rows) == 1 else field_name,
-                            "snippet": orig_txt,
-                        })
-                        if len(reads) >= limit:
-                            break
+                        field_rx = re.compile(r"(?<![A-Za-z0-9_])" + re.escape(field_name) + r"(?![A-Za-z0-9_])")
+                        cand_rels = {rel for rel, _ in candidates}
+                        spans_map = self._load_file_nodes_index(con, cand_rels)
+                        lazy_reads: list[dict[str, Any]] = []
+
+                        for rel, content in sorted(candidates, key=lambda x: x[0]):
+                            if len(lazy_reads) >= limit:
+                                break
+                            rel_low = rel.replace("\\", "/").lower()
+                            ext = os.path.splitext(rel)[1].lower()
+                            if ext not in EXT_TO_LANG or ext == ".json":
+                                continue
+                            stripped = _strip_comments_and_strings_preserve_lines(content, ext, keep_strings=False)
+                            orig_lines = content.splitlines()
+                            str_lines = stripped.splitlines()
+                            decl_spans = decl_spans_by_file.get(rel_low, ())
+                            file_node_spans = spans_map.get(rel_low, [])
+                            for idx_l, s_ln in enumerate(str_lines):
+                                if field_name not in s_ln:
+                                    continue
+                                ln_no = idx_l + 1
+                                if any(ds <= ln_no <= de for ds, de in decl_spans):
+                                    continue
+                                # Skip lines that are pure shadowed local-var/parameter declarations
+                                if re.match(
+                                    rf"^\s*(?:final\s+|const\s+|let\s+|var\s+|auto\s+|mut\s+)*"
+                                    rf"(?:[A-Za-z_][A-Za-z0-9_<>\[\].:*&]*\s+)+{re.escape(field_name)}\s*(?:=|;|,|\))",
+                                    s_ln,
+                                ):
+                                    continue
+                                if not self._line_has_field_read(s_ln, field_rx):
+                                    continue
+                                # Avoid double-counting pure write lines already captured in WRITES_FIELD/RESETS_FIELD
+                                if (rel_low, ln_no) in write_line_keys and len(list(field_rx.finditer(s_ln))) <= 1:
+                                    continue
+                                orig_txt = orig_lines[idx_l].strip()[:180] if idx_l < len(orig_lines) else s_ln.strip()[:180]
+                                lazy_reads.append({
+                                    "kind": "READS_FIELD",
+                                    "file": rel,
+                                    "line": ln_no,
+                                    "symbol": self._enclosing_from_spans(file_node_spans, ln_no),
+                                    "field": field_rows[0][4] if len(field_rows) == 1 else field_name,
+                                    "snippet": orig_txt,
+                                })
+                                if len(lazy_reads) >= limit:
+                                    break
+
+                        with self._field_read_lock:
+                            self._field_read_lru[lru_key] = [dict(x) for x in lazy_reads]
+                            self._field_read_lru.move_to_end(lru_key)
+                            while len(self._field_read_lru) > 128:
+                                self._field_read_lru.popitem(last=False)
+                        cached_lazy = lazy_reads
+
+                    for item in cached_lazy:
+                        rk = (str(item["file"]), int(item["line"]), str(item["symbol"]))
+                        if rk not in seen_read_keys and len(reads) < limit:
+                            seen_read_keys.add(rk)
+                            reads.append(item)
 
             return {
                 "target": t_clean,
                 "field_name": field_name,
                 "field_nodes": field_nodes_out,
+                "reads": reads,
                 "writes": writes,
                 "resets": resets,
-                "reads": reads,
                 "counts": {
+                    "reads": len(reads),
                     "writes": len(writes),
                     "resets": len(resets),
-                    "reads": len(reads),
                 },
                 "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
             }
-        finally:
-            con.close()
+
+    def field_refs(
+        self,
+        root_dir: str,
+        target: str,
+        kind: str = "all",
+        limit: int = 100,
+    ) -> dict[str, Any]:
+        """Backward-compatible alias delegating to query_field_access()."""
+        return self.query_field_access(root_dir, target, kind=kind, limit=limit, force_sync=False)
+
+    # -------------------- Graph 2.5: Bidirectional Shortest Call-Path (query_path) --------------------
+    def query_path(
+        self,
+        root_dir: str | Path,
+        src: str,
+        dst: str,
+        *,
+        max_depth: int = 6,
+        kinds: list[str] | tuple[str, ...] | None = None,
+        max_paths: int = 3,
+        force_sync: bool = False,
+    ) -> dict[str, Any]:
+        """Bidirectional BFS over graph `edges` finding exact shortest call chain(s) (`< 5 ms` warm).
+
+        Clamped depth 1..8, visited cap 2,000. Supports polymorphic OVERRIDES dispatch traversal.
+        """
+        t0 = time.perf_counter()
+        src_s = str(src or "").strip()
+        dst_s = str(dst or "").strip()
+        eff_depth = max(1, min(int(max_depth or 6), MAX_PATH_DEPTH))
+        eff_max_paths = max(1, min(int(max_paths or 3), 10))
+        eff_kinds = tuple(
+            str(k).strip().upper() for k in (
+                kinds if kinds else ("CALLS", "OVERRIDES", "MIXIN_TARGETS", "WRITES_FIELD", "READS_FIELD", "RESETS_FIELD")
+            ) if str(k).strip()
+        )
+        if not src_s or not dst_s or not eff_kinds:
+            return {
+                "src": src_s,
+                "dst": dst_s,
+                "found": False,
+                "depth_searched": 0,
+                "paths": [],
+                "rendered": f"=== ACE GRAPH PATH: {src_s} -> {dst_s} (found=false) ===\nERROR: both src and dst are required.",
+            }
+
+        sync_stats = self.sync(root_dir, force_sync=force_sync)
+        _, repo_root, db_path = self.db_path_for(root_dir)
+
+        with self._ro_session(repo_root, db_path) as con:
+            src_rows, _ = self._resolve_target_nodes(con, src_s, "", repo_root)
+            dst_rows, _ = self._resolve_target_nodes(con, dst_s, "", repo_root)
+            if not src_rows or not dst_rows:
+                miss_msg = []
+                if not src_rows:
+                    miss_msg.append(f"src='{src_s}' not found")
+                if not dst_rows:
+                    miss_msg.append(f"dst='{dst_s}' not found")
+                dur = round((time.perf_counter() - t0) * 1000.0, 2)
+                return {
+                    "src": src_s,
+                    "dst": dst_s,
+                    "found": False,
+                    "depth_searched": 0,
+                    "paths": [],
+                    "rendered": (
+                        f"=== ACE GRAPH PATH: {src_s} -> {dst_s} (found=false, ms={dur}) ===\n"
+                        f"Unresolved endpoints: {', '.join(miss_msg)} (sync={sync_stats['mode']}({sync_stats['elapsed_ms']}ms))."
+                    ),
+                }
+
+            _, src_partners = self._expand_cpp_decl_def_partners(con, src_rows[:4])
+            _, dst_partners = self._expand_cpp_decl_def_partners(con, dst_rows[:4])
+            src_ids: set[int] = {int(r[0]) for r in src_partners}
+            dst_ids: set[int] = {int(r[0]) for r in dst_partners}
+
+            def _load_node_meta(nids: set[int]) -> dict[int, tuple[str, str, int]]:
+                info: dict[int, tuple[str, str, int]] = {}
+                nl = list(nids)
+                for i0 in range(0, len(nl), 400):
+                    ch = nl[i0 : i0 + 400]
+                    qm = ",".join("?" for _ in ch)
+                    for nid, qn, rel, sl in con.execute(
+                        f"SELECT n.id, n.qualname, f.rel_path, n.start_line FROM nodes n JOIN files f ON f.id = n.file_id WHERE n.id IN ({qm})",
+                        ch,
+                    ):
+                        info[int(nid)] = (str(qn), str(rel), int(sl))
+                return info
+
+            overlap = src_ids & dst_ids
+            if overlap:
+                nid0 = sorted(overlap)[0]
+                ninfo = _load_node_meta({nid0})
+                qn, rel, sl = ninfo.get(nid0, (src_s, "", 0))
+                step0 = [{"node_id": nid0, "qualname": qn, "rel_path": rel, "line": sl, "edge_kind": ""}]
+                dur = round((time.perf_counter() - t0) * 1000.0, 2)
+                return {
+                    "src": src_s,
+                    "dst": dst_s,
+                    "found": True,
+                    "depth_searched": 0,
+                    "paths": [step0],
+                    "rendered": (
+                        f"=== ACE GRAPH PATH: {src_s} -> {dst_s} (found=true, shortest_hops=0, paths=1, ms={dur}) ===\n"
+                        f"Path 1 (0 hops): {qn} ({rel}:L{sl})"
+                    ),
+                }
+
+            use_overrides = "OVERRIDES" in eff_kinds
+            qm_k = ",".join("?" for _ in eff_kinds)
+            fwd_dist: dict[int, int] = {nid: 0 for nid in src_ids}
+            bwd_dist: dict[int, int] = {nid: 0 for nid in dst_ids}
+            fwd_parent: dict[int, list[tuple[int, str, int]]] = {}  # node -> [(prev, kind, edge_line)]
+            bwd_child: dict[int, list[tuple[int, str, int]]] = {}   # node -> [(next, kind, edge_line)]
+            fwd_frontier: set[int] = set(src_ids)
+            bwd_frontier: set[int] = set(dst_ids)
+
+            best_len: Optional[int] = None
+            meetings: set[int] = set()
+            depth_searched = 0
+
+            while fwd_frontier and bwd_frontier:
+                if (len(fwd_dist) + len(bwd_dist)) >= MAX_PATH_VISITED:
+                    break
+                cur_fwd_d = min(fwd_dist[x] for x in fwd_frontier)
+                cur_bwd_d = min(bwd_dist[x] for x in bwd_frontier)
+                if cur_fwd_d + cur_bwd_d >= eff_depth:
+                    break
+                if best_len is not None and (cur_fwd_d + cur_bwd_d) >= best_len:
+                    break
+
+                expand_fwd = len(fwd_frontier) <= len(bwd_frontier)
+                depth_searched = max(depth_searched, cur_fwd_d + cur_bwd_d + 1)
+
+                if expand_fwd:
+                    fl = list(fwd_frontier)[:250]
+                    qm_f = ",".join("?" for _ in fl)
+                    edge_rows = con.execute(
+                        f"SELECT DISTINCT src_node_id, dst_node_id, kind, line FROM edges "
+                        f"WHERE src_node_id IN ({qm_f}) AND dst_node_id IS NOT NULL AND kind IN ({qm_k}) LIMIT 1500",
+                        fl + list(eff_kinds),
+                    ).fetchall()
+                    if use_overrides:
+                        ov_rows = con.execute(
+                            f"SELECT DISTINCT dst_node_id, src_node_id, 'OVERRIDES', line FROM edges "
+                            f"WHERE dst_node_id IN ({qm_f}) AND src_node_id IS NOT NULL AND kind = 'OVERRIDES' LIMIT 400",
+                            fl,
+                        ).fetchall()
+                        edge_rows = list(edge_rows) + list(ov_rows)
+
+                    next_f: set[int] = set()
+                    for u_raw, v_raw, ek, ln in edge_rows:
+                        u, v = int(u_raw), int(v_raw)
+                        if u == v:
+                            continue
+                        nd = fwd_dist[u] + 1
+                        if best_len is not None and nd > best_len:
+                            continue
+                        prev_d = fwd_dist.get(v)
+                        if prev_d is None:
+                            if (len(fwd_dist) + len(bwd_dist)) >= MAX_PATH_VISITED:
+                                continue
+                            fwd_dist[v] = nd
+                            fwd_parent[v] = [(u, str(ek), int(ln or 0))]
+                            next_f.add(v)
+                        elif prev_d == nd and len(fwd_parent.get(v, ())) < 4:
+                            fwd_parent.setdefault(v, []).append((u, str(ek), int(ln or 0)))
+                        if v in bwd_dist:
+                            tot_l = fwd_dist[v] + bwd_dist[v]
+                            if tot_l <= eff_depth:
+                                if best_len is None or tot_l < best_len:
+                                    best_len = tot_l
+                                    meetings = {v}
+                                elif tot_l == best_len:
+                                    meetings.add(v)
+                    fwd_frontier = next_f
+                else:
+                    bl = list(bwd_frontier)[:250]
+                    qm_b = ",".join("?" for _ in bl)
+                    edge_rows = con.execute(
+                        f"SELECT DISTINCT src_node_id, dst_node_id, kind, line FROM edges "
+                        f"WHERE dst_node_id IN ({qm_b}) AND src_node_id IS NOT NULL AND kind IN ({qm_k}) LIMIT 1500",
+                        bl + list(eff_kinds),
+                    ).fetchall()
+                    if use_overrides:
+                        ov_rows = con.execute(
+                            f"SELECT DISTINCT dst_node_id, src_node_id, 'OVERRIDES', line FROM edges "
+                            f"WHERE src_node_id IN ({qm_b}) AND dst_node_id IS NOT NULL AND kind = 'OVERRIDES' LIMIT 400",
+                            bl,
+                        ).fetchall()
+                        edge_rows = list(edge_rows) + list(ov_rows)
+
+                    next_b: set[int] = set()
+                    for u_raw, v_raw, ek, ln in edge_rows:
+                        u, v = int(u_raw), int(v_raw)
+                        if u == v:
+                            continue
+                        nd = bwd_dist[v] + 1
+                        if best_len is not None and nd > best_len:
+                            continue
+                        prev_d = bwd_dist.get(u)
+                        if prev_d is None:
+                            if (len(fwd_dist) + len(bwd_dist)) >= MAX_PATH_VISITED:
+                                continue
+                            bwd_dist[u] = nd
+                            bwd_child[u] = [(v, str(ek), int(ln or 0))]
+                            next_b.add(u)
+                        elif prev_d == nd and len(bwd_child.get(u, ())) < 4:
+                            bwd_child.setdefault(u, []).append((v, str(ek), int(ln or 0)))
+                        if u in fwd_dist:
+                            tot_l = fwd_dist[u] + bwd_dist[u]
+                            if tot_l <= eff_depth:
+                                if best_len is None or tot_l < best_len:
+                                    best_len = tot_l
+                                    meetings = {u}
+                                elif tot_l == best_len:
+                                    meetings.add(u)
+                    bwd_frontier = next_b
+
+            # Reconstruct up to eff_max_paths shortest simple paths
+            raw_paths: list[list[tuple[int, str, int]]] = []  # [(node_id, incoming_edge_kind, incoming_edge_line)]
+            seen_seq: set[tuple[int, ...]] = set()
+
+            def _build_fwd_chains(node: int) -> list[list[tuple[int, str, int]]]:
+                if node in src_ids:
+                    return [[(node, "", 0)]]
+                res_c: list[list[tuple[int, str, int]]] = []
+                for prev_n, ek, eln in fwd_parent.get(node, ())[:3]:
+                    for chain in _build_fwd_chains(prev_n):
+                        if any(x[0] == node for x in chain):
+                            continue
+                        res_c.append(chain + [(node, ek, eln)])
+                        if len(res_c) >= eff_max_paths:
+                            return res_c
+                return res_c
+
+            def _build_bwd_chains(node: int) -> list[list[tuple[int, str, int]]]:
+                if node in dst_ids:
+                    return [[]]
+                res_c: list[list[tuple[int, str, int]]] = []
+                for nxt_n, ek, eln in bwd_child.get(node, ())[:3]:
+                    for tail in _build_bwd_chains(nxt_n):
+                        if any(x[0] == nxt_n for x in tail):
+                            continue
+                        res_c.append([(nxt_n, ek, eln)] + tail)
+                        if len(res_c) >= eff_max_paths:
+                            return res_c
+                return res_c
+
+            for mid in sorted(meetings):
+                if len(raw_paths) >= eff_max_paths:
+                    break
+                for fch in _build_fwd_chains(mid):
+                    if len(raw_paths) >= eff_max_paths:
+                        break
+                    f_nids = {x[0] for x in fch}
+                    for bch in _build_bwd_chains(mid):
+                        if any(x[0] in f_nids for x in bch):
+                            continue
+                        full_p = fch + bch
+                        seq_k = tuple(x[0] for x in full_p)
+                        if seq_k not in seen_seq:
+                            seen_seq.add(seq_k)
+                            raw_paths.append(full_p)
+                            if len(raw_paths) >= eff_max_paths:
+                                break
+
+            all_path_nids = {nid for p in raw_paths for nid, _, _ in p}
+            nmeta = _load_node_meta(all_path_nids) if all_path_nids else {}
+            paths_out: list[list[dict[str, Any]]] = []
+            for rp in raw_paths:
+                steps: list[dict[str, Any]] = []
+                for nid, ek, eln in rp:
+                    qn, rel, sl = nmeta.get(nid, ("<unknown>", "", 0))
+                    steps.append({
+                        "node_id": nid,
+                        "qualname": qn,
+                        "rel_path": rel,
+                        "line": sl,
+                        "edge_kind": ek,
+                        "edge_line": eln,
+                    })
+                paths_out.append(steps)
+
+            dur_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            found = bool(paths_out)
+            if found:
+                hops = max(0, len(paths_out[0]) - 1)
+                rlines = [
+                    f"=== ACE GRAPH PATH: {src_s} -> {dst_s} (found=true, shortest_hops={hops}, paths={len(paths_out)}, ms={dur_ms}) ===",
+                    f"sync={sync_stats['mode']}({sync_stats['elapsed_ms']}ms) | resolution_mode=static_ast_only",
+                ]
+                for idx_p, steps in enumerate(paths_out, 1):
+                    segs: list[str] = []
+                    for i_s, st in enumerate(steps):
+                        loc_s = f"{st['rel_path']}:L{st['line']}" if st["rel_path"] else f"L{st['line']}"
+                        node_lbl = f"{st['qualname']} ({loc_s})"
+                        if i_s == 0:
+                            segs.append(node_lbl)
+                        else:
+                            el_s = f"@L{st['edge_line']}" if st.get("edge_line") else ""
+                            segs.append(f"-[{st['edge_kind']}{el_s}]-> {node_lbl}")
+                    rlines.append(f"Path {idx_p} ({max(0, len(steps) - 1)} hops): " + " ".join(segs))
+                rendered = "\n".join(rlines)
+            else:
+                rendered = (
+                    f"=== ACE GRAPH PATH: {src_s} -> {dst_s} (found=false, depth_searched={depth_searched}, ms={dur_ms}) ===\n"
+                    f"No directed path found within {eff_depth} hops (src_nodes={len(src_ids)}, dst_nodes={len(dst_ids)}, "
+                    f"visited={len(fwd_dist) + len(bwd_dist)}, sync={sync_stats['mode']}({sync_stats['elapsed_ms']}ms))."
+                )
+
+            return {
+                "src": src_s,
+                "dst": dst_s,
+                "found": found,
+                "depth_searched": depth_searched if not found else max(0, len(paths_out[0]) - 1),
+                "paths": paths_out,
+                "rendered": rendered,
+            }
 
     def verify_exhaustive(
         self,
@@ -9499,7 +11124,8 @@ class AceGraphEngine:
     ) -> list[dict[str, Any]] | None:
         """Frozen Section 4.5 non-blocking warm caller lookup for contract/symbol read enrichment.
 
-        Strictly checks `db_path.is_file()` + `_open_db_ro` (NEVER creates, migrates, or builds a DB!).
+        Strictly checks `db_path.is_file()` + pooled RO session (NEVER creates, migrates, or builds a DB!).
+        Uses watcher hot-noop fast check + get_fast_repo_fingerprint (`< 2 ms` warm).
         Returns `None` if DB is absent, unbuilt, wrong schema, or stale vs live file-level `repo_fp`;
         otherwise returns `[{"caller": str, "file": str, "line": int, "resolution_mode": str}, ...]`.
         """
@@ -9511,90 +11137,100 @@ class AceGraphEngine:
             _repo_id, repo_root, db_path = self.db_path_for(root_dir)
             if not db_path.is_file():
                 return None
-            con = self._open_db_ro(db_path)
-        except Exception:
-            return None
-        try:
-            meta = dict(con.execute("SELECT key, value FROM repo_meta").fetchall())
+            # Fast watcher validation avoiding redundant repo_meta + fingerprint work when watch is clean
+            watch_verified = False
+            ws = self._get_watch_state(repo_root, db_path)
             if (
-                meta.get("cold_built") != "1"
-                or meta.get("schema_version") != SCHEMA_VERSION
-                or meta.get("graph_schema_version") != GRAPH_SCHEMA_VERSION
+                ws is not None
+                and ws.get("cold_built")
+                and ws.get("schema_version") == SCHEMA_VERSION
+                and ws.get("graph_schema_version") == GRAPH_SCHEMA_VERSION
             ):
-                return None
-            stored_fp = meta.get("repo_fp", "")
-            if not stored_fp:
-                return None
-            cur_fp, _ = ace_common.compute_repo_fingerprint(repo_root, skip_fn=_graph_skip_dir)
-            if cur_fp != stored_fp:
-                return None
-            if meta.get("is_git") == "1":
-                stored_head = meta.get("last_head_sha", "")
-                cur_head = ace_common.read_git_head_fast(repo_root, short=False)
-                if stored_head and cur_head and cur_head != stored_head:
-                    return None
+                delta = ace_common.get_dirty_paths(repo_root, int(ws.get("watch_gen") or 0), int(ws.get("head_gen") or 0), max_dirty=8)
+                if delta.watch_active and delta.clean and self._db_stat_sig(db_path) == ws.get("db_stat_sig"):
+                    muts = self._load_recent_mutations(int(ws.get("last_sync_ns") or 0), ace_common.norm_path_key(repo_root))
+                    if not muts:
+                        watch_verified = True
 
-            matched, _ = self._resolve_target_nodes(con, sym, "", repo_root)
-            if not matched:
-                return []
-            _, partners = self._expand_cpp_decl_def_partners(con, matched)
-            pids = [int(r[0]) for r in partners]
-            if not pids:
-                return []
-            qm = ",".join("?" for _ in pids)
-            rows = con.execute(
-                f"SELECT DISTINCT COALESCE(sn.qualname, '<file>'), sf.rel_path, e.line, e.resolution_mode, e.confidence "
-                f"FROM edges e JOIN files sf ON sf.id = e.src_file_id LEFT JOIN nodes sn ON sn.id = e.src_node_id "
-                f"WHERE e.dst_node_id IN ({qm}) "
-                f"AND e.kind IN ('CALLS','MIXIN_TARGETS','MIXIN_REGISTERS','WRITES_FIELD','RESETS_FIELD') "
-                f"ORDER BY e.confidence DESC, sf.rel_path, e.line LIMIT ?",
-                pids + [limit],
-            ).fetchall()
-            out: list[dict[str, Any]] = []
-            seen: set[tuple[str, str, int]] = set()
-            for caller_q, frel, ln, rmode, _conf in rows:
-                k = (str(caller_q), str(frel), int(ln))
-                if k in seen:
-                    continue
-                seen.add(k)
-                out.append({
-                    "caller": str(caller_q),
-                    "file": str(frel),
-                    "line": int(ln),
-                    "resolution_mode": str(rmode),
-                })
+            with self._ro_session(repo_root, db_path) as con:
+                if not watch_verified:
+                    meta = dict(con.execute("SELECT key, value FROM repo_meta").fetchall())
+                    if (
+                        meta.get("cold_built") != "1"
+                        or meta.get("schema_version") != SCHEMA_VERSION
+                        or meta.get("graph_schema_version") != GRAPH_SCHEMA_VERSION
+                    ):
+                        return None
+                    stored_fp = meta.get("repo_fp", "")
+                    if not stored_fp:
+                        return None
+                    cur_fp, _ = ace_common.get_fast_repo_fingerprint(repo_root, skip_fn=ace_common.should_skip_dir)
+                    if cur_fp != stored_fp:
+                        return None
+                    if meta.get("is_git") == "1":
+                        stored_head = str(meta.get("last_head_sha", "") or "")[:12].lower()
+                        cur_head = ace_common.read_git_head_fast(repo_root, short=True)
+                        if stored_head and cur_head and cur_head != stored_head:
+                            return None
 
-            # Append polymorphic callers via OVERRIDES base method(s) if budget remains
-            if len(out) < limit:
-                base_rows = con.execute(
-                    f"SELECT DISTINCT dst_node_id FROM edges WHERE src_node_id IN ({qm}) AND kind='OVERRIDES' AND dst_node_id IS NOT NULL LIMIT 10",
-                    pids,
+                matched, _ = self._resolve_target_nodes(con, sym, "", repo_root)
+                if not matched:
+                    return []
+                _, partners = self._expand_cpp_decl_def_partners(con, matched)
+                pids = [int(r[0]) for r in partners]
+                if not pids:
+                    return []
+                qm = ",".join("?" for _ in pids)
+                rows = con.execute(
+                    f"SELECT DISTINCT COALESCE(sn.qualname, '<file>'), sf.rel_path, e.line, e.resolution_mode, e.confidence "
+                    f"FROM edges e JOIN files sf ON sf.id = e.src_file_id LEFT JOIN nodes sn ON sn.id = e.src_node_id "
+                    f"WHERE e.dst_node_id IN ({qm}) "
+                    f"AND e.kind IN ('CALLS','MIXIN_TARGETS','MIXIN_REGISTERS','WRITES_FIELD','RESETS_FIELD') "
+                    f"ORDER BY e.confidence DESC, sf.rel_path, e.line LIMIT ?",
+                    pids + [limit],
                 ).fetchall()
-                base_ids = [int(r[0]) for r in base_rows if int(r[0]) not in set(pids)]
-                if base_ids:
-                    qm_b = ",".join("?" for _ in base_ids)
-                    p_rows = con.execute(
-                        f"SELECT DISTINCT COALESCE(sn.qualname, '<file>'), sf.rel_path, e.line "
-                        f"FROM edges e JOIN files sf ON sf.id = e.src_file_id LEFT JOIN nodes sn ON sn.id = e.src_node_id "
-                        f"WHERE e.dst_node_id IN ({qm_b}) AND e.kind = 'CALLS' "
-                        f"ORDER BY e.confidence DESC, sf.rel_path, e.line LIMIT ?",
-                        base_ids + [limit - len(out)],
+                out: list[dict[str, Any]] = []
+                seen: set[tuple[str, str, int]] = set()
+                for caller_q, frel, ln, rmode, _conf in rows:
+                    k = (str(caller_q), str(frel), int(ln))
+                    if k in seen:
+                        continue
+                    seen.add(k)
+                    out.append({
+                        "caller": str(caller_q),
+                        "file": str(frel),
+                        "line": int(ln),
+                        "resolution_mode": str(rmode),
+                    })
+
+                if len(out) < limit:
+                    base_rows = con.execute(
+                        f"SELECT DISTINCT dst_node_id FROM edges WHERE src_node_id IN ({qm}) AND kind='OVERRIDES' AND dst_node_id IS NOT NULL LIMIT 10",
+                        pids,
                     ).fetchall()
-                    for caller_q, frel, ln in p_rows:
-                        k = (str(caller_q), str(frel), int(ln))
-                        if k not in seen and len(out) < limit:
-                            seen.add(k)
-                            out.append({
-                                "caller": str(caller_q),
-                                "file": str(frel),
-                                "line": int(ln),
-                                "resolution_mode": "ast_polymorphic",
-                            })
-            return out
+                    base_ids = [int(r[0]) for r in base_rows if int(r[0]) not in set(pids)]
+                    if base_ids:
+                        qm_b = ",".join("?" for _ in base_ids)
+                        p_rows = con.execute(
+                            f"SELECT DISTINCT COALESCE(sn.qualname, '<file>'), sf.rel_path, e.line "
+                            f"FROM edges e JOIN files sf ON sf.id = e.src_file_id LEFT JOIN nodes sn ON sn.id = e.src_node_id "
+                            f"WHERE e.dst_node_id IN ({qm_b}) AND e.kind = 'CALLS' "
+                            f"ORDER BY e.confidence DESC, sf.rel_path, e.line LIMIT ?",
+                            base_ids + [limit - len(out)],
+                        ).fetchall()
+                        for caller_q, frel, ln in p_rows:
+                            k = (str(caller_q), str(frel), int(ln))
+                            if k not in seen and len(out) < limit:
+                                seen.add(k)
+                                out.append({
+                                    "caller": str(caller_q),
+                                    "file": str(frel),
+                                    "line": int(ln),
+                                    "resolution_mode": "ast_polymorphic",
+                                })
+                return out
         except Exception:
             return None
-        finally:
-            con.close()
 
     def query_overrides(
         self,
@@ -9617,8 +11253,7 @@ class AceGraphEngine:
             return {"symbol": sym, "overrides": [], "implemented_by": []}
         self.sync(root_dir)
         _, repo_root, db_path = self.db_path_for(root_dir)
-        con = self._open_db_ro(db_path)
-        try:
+        with self._ro_session(repo_root, db_path) as con:
             matched, _ = self._resolve_target_nodes(con, sym, "", repo_root)
             if not matched:
                 return {"symbol": sym, "overrides": [], "implemented_by": []}
@@ -9654,8 +11289,6 @@ class AceGraphEngine:
                     for r in impl_rows
                 ],
             }
-        finally:
-            con.close()
 
     def query_callers(
         self,
@@ -9669,8 +11302,7 @@ class AceGraphEngine:
         limit = max(1, min(int(limit), 500))
         self.sync(root_dir)
         _, repo_root, db_path = self.db_path_for(root_dir)
-        con = self._open_db_ro(db_path)
-        try:
+        with self._ro_session(repo_root, db_path) as con:
             matched, file_row = self._resolve_target_nodes(con, target, "", repo_root)
             resolved_out: list[dict[str, Any]] = []
             frontier_nids: set[int] = set()
@@ -9828,8 +11460,6 @@ class AceGraphEngine:
                 "truncated": truncated,
                 "resolution_mode": "static_ast_only",
             }
-        finally:
-            con.close()
 
     def query_callees(
         self,
@@ -9843,8 +11473,7 @@ class AceGraphEngine:
         limit = max(1, min(int(limit), 500))
         self.sync(root_dir)
         _, repo_root, db_path = self.db_path_for(root_dir)
-        con = self._open_db_ro(db_path)
-        try:
+        with self._ro_session(repo_root, db_path) as con:
             matched, file_row = self._resolve_target_nodes(con, target, "", repo_root)
             resolved_out: list[dict[str, Any]] = []
             frontier_nids: set[int] = set()
@@ -9947,8 +11576,6 @@ class AceGraphEngine:
                 "truncated": truncated,
                 "resolution_mode": "static_ast_only",
             }
-        finally:
-            con.close()
 
     def query_impact(
         self,
@@ -10622,7 +12249,7 @@ class AceGraphEngine:
             con.close()
 
 
-    # -------------------- ACTION 6: Declarative Compound Bundle (AntiLimity v0.1.1 — Adaptive Inline Budget <= 9,200 B!) --------------------
+    # -------------------- ACTION 6: Declarative Compound Bundle (AntiLimity v0.1.2 — Adaptive Inline Budget <= 9,200 B!) --------------------
     def bundle(
         self,
         root_dir: str,
@@ -10756,9 +12383,9 @@ class AceGraphEngine:
                             lines.append(f"    L{cln} -> {tq} ({tf}:L{tln}) [{ke.get('kind','CALLS')}]")
                     out_parts.append("\n".join(lines))
 
-                elif op == "field_refs":
-                    fr = self.field_refs(root_dir, tgt, kind=str(sp.get("kind") or "all"), limit=lim)
-                    lines = [f"### [{idx+1}] field_refs: {tgt}"]
+                elif op in ("field_refs", "field_access"):
+                    fr = self.query_field_access(root_dir, tgt, kind=str(sp.get("kind") or "all"), limit=lim)
+                    lines = [f"### [{idx+1}] {op}: {tgt}"]
                     for fn_nd in (fr.get("field_nodes") or [])[:4]:
                         lines.append(f"  DECL {fn_nd.get('file')}:L{fn_nd.get('start_line')} {fn_nd.get('qualname')} | {str(fn_nd.get('signature') or '')[:80]}")
                     for bkt in ("writes", "resets", "reads"):
@@ -10773,6 +12400,31 @@ class AceGraphEngine:
                             lines.extend(_wrap_items(f"  {bkt.upper()}({len(arr)}): ", items, sep="; "))
                     if len(lines) == 1:
                         lines.append("  (none)")
+                    out_parts.append("\n".join(lines))
+
+                elif op == "path":
+                    p_src = str(sp.get("src") or "").strip()
+                    p_dst = str(sp.get("dst") or "").strip()
+                    if (not p_src or not p_dst) and tgt:
+                        if "->" in tgt:
+                            p_src, p_dst = [x.strip() for x in tgt.split("->", 1)]
+                        elif "," in tgt:
+                            p_src, p_dst = [x.strip() for x in tgt.split(",", 1)]
+                    m_dep = int(sp.get("max_depth") if sp.get("max_depth") is not None else (sp.get("depth") if sp.get("depth") is not None else 6))
+                    k_list = sp.get("kinds") if isinstance(sp.get("kinds"), (list, tuple)) else None
+                    pr = self.query_path(root_dir, p_src, p_dst, max_depth=m_dep, kinds=k_list, max_paths=min(lim, 5))
+                    lines = [f"### [{idx+1}] path: {p_src} -> {p_dst} (found={str(pr.get('found')).lower()})"]
+                    for p_idx, steps in enumerate(pr.get("paths") or [], 1):
+                        segs = []
+                        for s_i, st in enumerate(steps):
+                            lbl = f"{st.get('qualname')}({st.get('rel_path')}:L{st.get('line')})"
+                            if s_i == 0:
+                                segs.append(lbl)
+                            else:
+                                segs.append(f"-[{st.get('edge_kind')}]-> {lbl}")
+                        lines.append(f"  P{p_idx}({max(0, len(steps)-1)}h): " + " ".join(segs))
+                    if not pr.get("paths"):
+                        lines.append(f"  (no path within depth={m_dep})")
                     out_parts.append("\n".join(lines))
 
                 elif op == "verify_exhaustive":
@@ -10935,11 +12587,8 @@ class AceGraphEngine:
                 elif op == "files":
                     import fnmatch as _fnm
                     _, _, db_path = self.db_path_for(root_dir)
-                    con = self._open_db_ro(db_path)
-                    try:
+                    with self._ro_session(repo_root, db_path) as con:
                         rows = con.execute("SELECT rel_path, lang, size_bytes FROM files ORDER BY rel_path").fetchall()
-                    finally:
-                        con.close()
                     pat = str(sp.get("glob") or tgt or "*").strip()
                     matched = [
                         (r[0], r[1], r[2]) for r in rows
@@ -11089,7 +12738,7 @@ def _resolve_tool_root_and_path(args: dict[str, Any], meta: dict[str, Any]) -> t
 
 
 def handle_graph_tool(args: dict[str, Any], meta: dict[str, Any]) -> str:
-    """Top-level MCP tool dispatcher for mcp_ace_graph (actions: dossier|impact|query|map|status)."""
+    """Top-level MCP tool dispatcher for mcp_ace_graph (actions: dossier|impact|path|query|bundle|manifest|ext_type|verify|map|status)."""
     action = str(args.get("action") or "status").strip().lower()
     root_dir, focus_path = _resolve_tool_root_and_path(args, meta)
     target = str(args.get("target") or args.get("symbol") or "").strip()
@@ -11106,6 +12755,7 @@ def handle_graph_tool(args: dict[str, Any], meta: dict[str, Any]) -> str:
             lsp=bool(args.get("lsp", False)),
             limit=int(args.get("limit") or 25),
             force_sync=force_sync,
+            depth=int(args.get("depth") if args.get("depth") is not None else 1),
         )
     if action == "impact":
         if not target and not focus_path:
@@ -11117,6 +12767,25 @@ def handle_graph_tool(args: dict[str, Any], meta: dict[str, Any]) -> str:
             depth=int(args.get("depth") if args.get("depth") is not None else 2),
             force_sync=force_sync,
         )
+    if action == "path":
+        src_t = str(args.get("src") or "").strip()
+        dst_t = str(args.get("dst") or "").strip()
+        if (not src_t or not dst_t) and target:
+            if "->" in target:
+                src_t, dst_t = [x.strip() for x in target.split("->", 1)]
+            elif "," in target:
+                src_t, dst_t = [x.strip() for x in target.split(",", 1)]
+        if not src_t or not dst_t:
+            return "ERROR: path requires 'target' as 'src -> dst' (or 'src,dst'), or explicit 'src' and 'dst'."
+        max_d = int(args.get("depth") if args.get("depth") is not None else 6)
+        res = engine.query_path(
+            root_dir=root_dir,
+            src=src_t,
+            dst=dst_t,
+            max_depth=max_d,
+            force_sync=force_sync,
+        )
+        return res["rendered"]
     if action == "query":
         ops = args.get("ops") if isinstance(args.get("ops"), list) else args.get("specs")
         if not isinstance(ops, list):
@@ -11147,23 +12816,23 @@ def handle_graph_tool(args: dict[str, Any], meta: dict[str, Any]) -> str:
         mb = int(args.get("max_bytes") or ace_contracts.DEFAULT_MANIFEST_MAX_BYTES)
         rendered = ace_contracts.render_manifest_markdown(mdata, max_bytes=min(mb, 4500))
         try:
-            rid, rroot, _ = engine.db_path_for(root_dir)
+            _rid, rroot, _ = engine.db_path_for(root_dir)
             m_fp = str(mdata.get("repo_fp") or "") if isinstance(mdata, dict) else ""
             m_recipes = engine._detect_recipes(rroot)
-            engine._upsert_repo_world_snapshot(
-                rid,
+            ace_common.upsert_repo_world_snapshot(
                 rroot,
-                repo_fp=m_fp,
                 summary_md=rendered,
-                top_hubs=[],
                 recipes=m_recipes[:6],
+                repo_fp=m_fp,
+                state_db_path=engine.state_db_path,
+                source_action="manifest",
             )
         except Exception:
             pass
         return rendered
     if action == "ext_type":
         if not target:
-            return "ERROR: ext_type requires 'target' (FQCN or simple class name, e.g. org.joml.Matrix4f)."
+            return "ERROR: ext_type requires 'target' (FQCN, simple name, py:<mod.Sym>, or ts:<pkg.Sym>)."
         import ace_ext_oracle
         res = ace_ext_oracle.resolve_ext_type(target, repo_root=root_dir)
         return ace_ext_oracle.format_ext_type_result(res, target)
@@ -11191,7 +12860,7 @@ def handle_graph_tool(args: dict[str, Any], meta: dict[str, Any]) -> str:
         return engine.status(root_dir=root_dir, force_sync=force_sync)
     return (
         f"ERROR: unknown graph action '{action}' "
-        "(supported: dossier, impact, query, bundle, manifest, ext_type, verify, map, status)."
+        "(supported: dossier, impact, path, query, bundle, manifest, ext_type, verify, map, status)."
     )
 
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-AntiLimity v0.1.1 — Reproducible Windows Release Packager.
+AntiLimity v0.1.2 — Reproducible Windows Release Packager.
 
 Builds:
   - dist/AntiLimity-v<VERSION>-win64.zip
@@ -10,8 +10,10 @@ Resolves quota_guard_fast.exe & vendor_py312/ from:
   1. --prebuilt-dir <dir> (if supplied), or
   2. <repo>/build/prebuilt/, or
   3. <USERPROFILE>/.gemini/config/scripts/ (auto-detected).
-If quota_guard_fast.exe is not found in any prebuilt directory, compiles it directly from
-payload/scripts/src/quota_guard_fast.cpp via payload/scripts/src/build_fast.bat.
+Every prebuilt quota_guard_fast.exe candidate MUST pass BOTH exact 3-DLL PE32+ purity
+(zero .pdb leaks, zero private strings) AND `self_check` version == VERSION; stale or
+impure binaries are refused and quota_guard_fast.cpp is compiled fresh via
+payload/scripts/src/build_fast.bat using ANTILIMITY_BUILD_OUT.
 
 Generates a deterministic sorted `vendor_py312/MANIFEST.sha256` inside the release bundle
 (and updates `<repo>/build/prebuilt/vendor_py312/MANIFEST.sha256` when packaging from build/),
@@ -22,12 +24,19 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import os
 import subprocess
 import sys
 import tempfile
 import zipfile
 from pathlib import Path
+
+_SCRIPT_DIR = Path(__file__).resolve().parent
+if str(_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_DIR))
+
+import check_repo_hygiene  # noqa: E402
 
 ROOT_INSTALL_BAT = (
     "@echo off\r\n"
@@ -71,18 +80,74 @@ SKIP_VENDOR_EXTS = {".pyc", ".pyo", ".pdb", ".tmp"}
 SKIP_VENDOR_FILES = {"pyvenv.cfg", "MANIFEST.sha256"}
 
 
-def resolve_prebuilt_exe(repo: Path, prebuilt_dirs: list[Path], tmp_dir: Path) -> Path:
+def _probe_exe_version(exe_path: Path) -> tuple[bool, str, str]:
+    """Run `exe self_check --fast` (falling back to `self_check`) and return (ok, version, err)."""
+    last_err = ""
+    for args in ([str(exe_path), "self_check", "--fast"], [str(exe_path), "self_check"]):
+        try:
+            res = subprocess.run(
+                args,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=15,
+            )
+        except Exception as exc:
+            last_err = str(exc)
+            continue
+        if res.returncode == 0:
+            try:
+                data = json.loads(res.stdout.strip())
+                ver = str(data.get("version") or "").strip()
+                if ver:
+                    return True, ver, ""
+                last_err = f"missing version key in self_check output: {res.stdout[:200]!r}"
+            except Exception as exc:
+                last_err = f"invalid JSON from self_check: {exc}"
+        else:
+            last_err = f"rc={res.returncode} stderr={res.stderr.strip()[:200]!r}"
+    return False, "", last_err
+
+
+def verify_exe_candidate(cand: Path, expected_ver: str) -> tuple[bool, str]:
+    """Verify PE32+ exact 3-DLL / 0-PDB purity AND exact self_check version == expected_ver."""
+    if not cand.is_file():
+        return False, "file not found"
+    pe_errs = check_repo_hygiene.audit_exe_bytes(str(cand), cand.read_bytes())
+    if pe_errs:
+        return False, "PE32+ purity failed: " + "; ".join(pe_errs[:3])
+    if os.name == "nt":
+        ok_v, got_ver, err_v = _probe_exe_version(cand)
+        if not ok_v:
+            return False, f"self_check failed: {err_v}"
+        if got_ver != expected_ver:
+            return False, f"stale version {got_ver!r} != expected {expected_ver!r}"
+    return True, ""
+
+
+def resolve_prebuilt_exe(repo: Path, prebuilt_dirs: list[Path], tmp_dir: Path, expected_ver: str) -> Path:
     for d in prebuilt_dirs:
         cand = d / "quota_guard_fast.exe"
-        if cand.is_file():
+        if not cand.is_file():
+            continue
+        ok, reason = verify_exe_candidate(cand, expected_ver)
+        if ok:
+            print(f"[build_release] Verified prebuilt {cand} (v{expected_ver}, 3-DLL PE32+ pure)")
             return cand
+        print(f"[build_release] Refusing candidate {cand}: {reason}")
+
     build_bat = repo / "payload" / "scripts" / "src" / "build_fast.bat"
     if not build_bat.is_file():
         raise FileNotFoundError(f"Missing build script: {build_bat}")
     out_exe = tmp_dir / "quota_guard_fast.exe"
-    print(f"[build_release] Compiling quota_guard_fast.exe via {build_bat.name}...")
+    print(f"[build_release] Compiling fresh v{expected_ver} quota_guard_fast.exe via {build_bat.name}...")
+    build_env = dict(os.environ)
+    build_env["ANTILIMITY_BUILD_OUT"] = str(out_exe)
     res = subprocess.run(
-        ["cmd.exe", "/d", "/c", f'"{build_bat}" "{out_exe}"'],
+        ["cmd.exe", "/d", "/c", "build_fast.bat"],
+        cwd=str(build_bat.parent),
+        env=build_env,
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -91,6 +156,9 @@ def resolve_prebuilt_exe(repo: Path, prebuilt_dirs: list[Path], tmp_dir: Path) -
     )
     if res.returncode != 0 or not out_exe.is_file():
         raise RuntimeError(f"MSVC build failed (rc={res.returncode}):\n{res.stdout}\n{res.stderr}")
+    ok, reason = verify_exe_candidate(out_exe, expected_ver)
+    if not ok:
+        raise RuntimeError(f"Freshly compiled quota_guard_fast.exe failed verification: {reason}")
     return out_exe
 
 
@@ -119,7 +187,13 @@ def add_bytes_to_zip(zf: zipfile.ZipFile, data: bytes, arcname: str) -> None:
     zf.writestr(zi, data, compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
 
 
-def build_release(repo: Path, prebuilt_dir: str, output_dir: Path, run_hygiene: bool) -> int:
+def build_release(
+    repo: Path,
+    prebuilt_dir: str,
+    output_dir: Path,
+    run_hygiene: bool,
+    skip_release_docs: bool = False,
+) -> int:
     ver = (repo / "VERSION").read_text(encoding="utf-8").strip()
     archive_stem = f"AntiLimity-v{ver}-win64"
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -134,7 +208,7 @@ def build_release(repo: Path, prebuilt_dir: str, output_dir: Path, run_hygiene: 
 
     with tempfile.TemporaryDirectory(prefix="antilimity_rel_") as td:
         tmp_dir = Path(td)
-        exe_path = resolve_prebuilt_exe(repo, prebuilt_dirs, tmp_dir)
+        exe_path = resolve_prebuilt_exe(repo, prebuilt_dirs, tmp_dir, expected_ver=ver)
         vendor_dir = resolve_prebuilt_vendor(prebuilt_dirs)
 
         file_count = 0
@@ -220,8 +294,11 @@ def build_release(repo: Path, prebuilt_dir: str, output_dir: Path, run_hygiene: 
 
     if run_hygiene:
         hygiene = repo / "scripts" / "check_repo_hygiene.py"
+        h_cmd = [sys.executable, "-B", str(hygiene), "--repo", str(repo), "--check-zip", str(zip_path)]
+        if skip_release_docs:
+            h_cmd.append("--skip-release-docs")
         res = subprocess.run(
-            [sys.executable, "-B", str(hygiene), "--repo", str(repo), "--check-zip", str(zip_path)],
+            h_cmd,
             timeout=60,
         )
         if res.returncode != 0:
@@ -235,11 +312,18 @@ def main() -> int:
     ap.add_argument("--prebuilt-dir", default="", help="Directory containing quota_guard_fast.exe & vendor_py312/")
     ap.add_argument("--output-dir", default="", help="Output directory (defaults to <repo>/dist)")
     ap.add_argument("--skip-hygiene", action="store_true", help="Skip automatic hygiene verification")
+    ap.add_argument("--skip-release-docs", action="store_true", help="Forward --skip-release-docs to hygiene audit")
     args = ap.parse_args()
 
     repo = Path(args.repo).resolve()
     out_dir = Path(args.output_dir).resolve() if args.output_dir else (repo / "dist")
-    return build_release(repo, args.prebuilt_dir, out_dir, run_hygiene=not args.skip_hygiene)
+    return build_release(
+        repo,
+        args.prebuilt_dir,
+        out_dir,
+        run_hygiene=not args.skip_hygiene,
+        skip_release_docs=args.skip_release_docs,
+    )
 
 
 if __name__ == "__main__":

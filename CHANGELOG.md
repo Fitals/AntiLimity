@@ -4,6 +4,44 @@ All notable changes to **AntiLimity** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.2] - 2026-12-13
+
+Extreme-scale performance, zero-drift World Model 2.0, zero-spawn multi-format Tier-0 native C++20 diagnostics, pure-Python 3-way CoW merge, and hardened transactional operations release preserving `100%` full flagship model intelligence (`3,294 B <= 3,316 B` eager MCP wire schema, `-22 B` net, `MAX_MCP_UTF8_BYTES = 9,600`, zero IDE binary patching, zero network calls).
+
+### Added
+
+- **Win32 `ReadDirectoryChangesW` Watcher & `< 5 ms` Monorepo Warm SLA (`ace_common.py`, `ace_graph.py`, `ace_fts.py`, `ace_contracts.py`):**
+  - Pure-stdlib ctypes `Win32RepoWatcher` / `RepoWatchManager` / `WatchDelta` with overlapped I/O, zero-startup-race readiness barrier, canonical `.git` ref/HEAD tracking, `should_skip_dir` filtering, overflow/dir-rename fallback, strict ephemeral-path exclusion, and guaranteed `CancelIoEx` + `GetOverlappedResult` + `CloseHandle` teardown (`0 WinError 32`).
+  - Watch-driven `get_fast_repo_fingerprint()` (`0` `os.scandir` on clean watch) and `O(k)` dirty-path incremental delta sync in `AceGraphEngine` and `AceFtsEngine` for 5,000+ file polyglot monorepos.
+- **Native C++20 WAL v10, `O(delta)` Transcript Cursor, 4-Format Zero-Spawn Tier-0 Validators & Semantic Anti-Thrash (`quota_guard_fast.cpp`, `quota_guard.py`, `quota_guard_config.json`):**
+  - SQLite `user_version = 10` schema (concurrent zero-loss `v8/v9 -> v10` migration, 15 `conv_state` cursor/velocity columns, `semantic_events`, `tool_waste_stats`, covering indexes `idx_ped_ns` and `idx_fm_ns`, 1-in-16 PID checkpoint leader election, zero-write clean Tier-0 skip).
+  - Three-tier `O(delta)` transcript reader (Tier-0 `0 B` unchanged steady turn via `GetFileAttributesExW`, Tier-1 `SetFilePointerEx` delta fold, Tier-2 auto tail re-anchor).
+  - Pure stdlib C++20 Tier-0 syntax validators (`<= 512 KiB`, `0` Python spawns, strictly 3 OS DLLs) across **`.json`**, **`.toml`**, **`.xml`/`.svg`**, and **`.yaml`/`.yml`**.
+  - Non-blocking semantic anti-thrash advisories (`read_file` A<->B ping-pong, `edit_file` flip-flop, failing `run_command` streak), calibrated `est_turns_to_200k` projection, `tool_waste_stats` attribution, and 8 newly-native C++20 routing ports (incl. native PowerShell 5.1 `&&` rewriter, `Start-Sleep` guard, `define_subagent`, `mcp_ace_memory`, and `self_check --fast`).
+- **Graph 2.5, Structural FTS5 2.5 & Multi-Ecosystem External-Type Oracle 2.0 (`ace_graph.py`, `ace_fts.py`, `ace_ext_oracle.py`, `ace_mcp.py`):**
+  - Bidirectional shortest call-path (`graph(action="path", target="Src->Dst")`, `bundle op="path"`), selective AST `READS_FIELD` edges & `query_field_access()`, and multi-hop `dossier(depth=1..3)`.
+  - FTS5 structural query filters (`def:`, `call:`, `code:`, `comment:`, `path:`, `ext:`), top-level regex `|` alternation FTS5 `OR` pushdown, and BM25 + code-tier hybrid ranking.
+  - Polyglot External-Type Oracle 2.0 covering JVM `.class`/`.jar`/`.jmod` (annotations, `Record`, `InnerClasses`, ForgeGradle/NeoGradle caches), Python `.whl`/`.pyi`/`.py` (`ast.parse` only, `0` imports), and TypeScript `.d.ts` (`node_modules/@types`), hardened against zip-bombs, archive path traversal, and malformed bytecode.
+- **AST-Boundary-Snapped Truncation, De-Hardcoded Manifest 2.5 & Verifier 2.5 (`ace_contracts.py`, `ace_outliner.py`, `ace_verify.py`):**
+  - Shared `snap_lines_to_ast_boundary()` eliminating mid-method cuts and emitting compact `[remaining symbols: ...]` trailers + `<= 220 B` capped batch breadcrumb headers.
+  - Generic AST `IMixinConfigPlugin` property-prefix extractor, per-mixin exact annotation counts (`@Shadow`, `@Overwrite`, `@Inject`, `@Redirect`, distinct from Java `@Override`), `tools/` validator discovery, generic shader include DAG, and polyglot workspace edges.
+  - Verifier 2.5 adding backtick path + `{a,b,c}` brace-glob expansion checks, prose comment-only symbol detection, inverted `@Shadow` & Mixin hook count verification, and `@Override`-vs-`@Overwrite` mismatch diagnosis.
+- **Pure-Python 3-Way CoW Merge, Gate 1.5 AST Validation, 4-Worker Warm VM Pool & PCSC v2.2 SHA-256 (`ace_branch.py`, `ace_vm.py`, `ace_pcsc.py`):**
+  - Zero-subprocess pure-Python 3-way line-level CoW merge (`_py_merge_3way_lines`, structured conflict hunks, optional conflict markers) + Gate 1.5 pre-merge AST syntax check before mutating primary disk.
+  - Bounded 4-worker parallel warm VM pool (`BoundedSemaphore(4)`, 192 MiB RSS worker recycle) with `G.path()`, `G.field_access()`, `G.callees(depth=1..4)`, `G.mixin_map()`, `S.ast_slice()`, and `S.diff()`.
+  - PCSC v2.2 per-symbol `body_sha256` continuity capsules (`<= 8,400 B` inline, `0` spills, v2.0/v2.1 backward compatible) and Repo World Model 2.0 (`query_world_model` relevance ranking + per-symbol SHA-256 invariant freshness).
+- **15-Point `--doctor --deep`, `--gc-cache`, WAL v10 `--tools`/`--compare` & 10-Gate Endurance Suite (`agy_quota_audit.py`, `tests/test_v012_endurance_and_gates.py`):**
+  - Deep diagnostics (`win32_watcher_health`, `sqlite_wal_deep_integrity`, `cache_disk_breakdown`, `hook_latency_deep_bench`, `vendor_manifest_sha256`), cache garbage collector (`--gc-cache`), and `E1–E10` extreme endurance suite (5,000-file monorepo, 32-way/500-op WAL v10 contention, 100-call stdio MCP leak audit, 85+ `SEC-1..SEC-10` vectors).
+
+### Fixed
+
+- **Concurrency & Handle Safety (`B1–B12`):** Ref-counted `HotRepoCacheRegistry.checkout()` with deferred cross-thread close + per-connection `RLock` in `ContractCache`, `BufferedAceStatePool`, `AceGraphEngine`, and `AceFtsEngine` (eliminating cross-thread `sqlite3_close()` crashes and dead-thread RO conn leaks); canonical git-root `_repo_key()`; typed non-colliding slot constants (`SLOT_MANIFEST_DATA`/`SLOT_MANIFEST_MD`); single canonical 12-char `git_head` + `should_skip_dir` World Model snapshot eliminating false `[WORLD_DRIFT]`; fixed UTF-8 byte-length accounting in `ace_fts.py`, `ace_verify.py` self-repo prefix skip (`B10`), and lazy `branch.dry_run` schema (`B12`).
+- **Installer & Packaging Reliability (`INS-1..INS-5`, `PKG-1..PKG-2`):** Transactional mid-install / self-test automatic rollback in `installer/install.ps1`; persistent `_antilimity_preinstall_backup.txt` preserved across multi-hop upgrades (`v0.1.0 -> v0.1.1 -> v0.1.2`) plus `uninstall.ps1 -RollbackLastUpgrade`; `ReadOnly` attribute clearing & atomic file swaps; hash-tracked `.antilimity_profile_files.json` cleanup when switching `engineer -> clean` while preserving user edits; exact `CommandLineToArgvW` quoting + `ANTILIMITY_BUILD_OUT` special-char safety + UTF-8 `doctor.bat` (`--doctor --deep` & `--gc-cache` forwarding); preserved sibling top-level keys in `uninstall.ps1` `mcp_config.json`; dynamic prior-patch version audit in `scripts/check_repo_hygiene.py`; strict `self_check` version + 3-DLL PE32+ verification in `scripts/build_release.py`.
+
+### Security
+
+- **SEC-6..SEC-10:** Shared fail-closed `ace_common` path validators rejecting tilde prefixes (`~`, `~/`, `~\`, `~user/`), Win32 device/extended prefixes (`\\?\`, `\\.\`), NTFS ADS, and reserved Win32 names uniformly across `cow`, `git_worktree`, `patch_verify`, `ace_vm`, and C++20 `quota_guard_fast.cpp`; expanded jailed shell escape blocks (`${env:...}`, bare `~`, `git -c`, `subst`, `reg`, `schtasks`, `netsh`, `sc.exe`, `tar -C`, PowerShell dot-sourcing, inline `python -c`/`node -e`); `patch_verify` build-manifest edit smuggling protection inside branch jails; leading-`-` path hardening and `QUOTA_GUARD_STATE_DB`-anchored `SHEETS_DIR` in `quota_media_sheets.py`; strictly preserved 3-DLL PE32+ import surface (`winsqlite3.dll`, `bcrypt.dll`, `KERNEL32.dll`, `0` `.pdb` paths).
+
 ## [0.1.1] - 2026-12-13
 
 Major reliability, precision, polyglot, and native performance release upgrading **AntiLimity** across all 7 architectural pillars while preserving `100%` full flagship model intelligence (`0 B` eager MCP wire schema growth, strictly `<= 3,316 B` across 6 eager tools, `MAX_MCP_UTF8_BYTES = 9,600`, zero IDE binary patching, zero network calls).
@@ -111,5 +149,6 @@ Initial public release of **AntiLimity** (`ACE` + `QuotaGuard`): local semantic 
 - Verified full portability on Windows paths containing spaces and Unicode/Cyrillic characters, plus zero-crash stdlib fallback on Python 3.11 / 3.13 / 3.14 and dynamic Visual Studio discovery in `payload/scripts/src/build_fast.bat`.
 - Added per-path SQLite WAL initialization and `BEGIN IMMEDIATE` backoff wrappers (`connect_sqlite_wal`, `sqlite_write_immediate`) across `ace_common.py`, `ace_contracts.py`, and `ace_ext_oracle.py`, eliminating concurrent `SQLITE_BUSY` races under parallel MCP worker threads.
 
+[0.1.2]: https://github.com/Fitals/AntiLimity/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/Fitals/AntiLimity/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/Fitals/AntiLimity/releases/tag/v0.1.0

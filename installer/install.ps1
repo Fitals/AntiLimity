@@ -13,7 +13,7 @@ $ErrorActionPreference = "Stop"
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $OutputEncoding = [System.Text.Encoding]::UTF8
 
-$AntiLimityVersion = "0.1.1"
+$AntiLimityVersion = "0.1.2"
 $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $PackRoot  = Split-Path -Parent $ScriptDir
@@ -22,7 +22,9 @@ $Payload   = Join-Path $PackRoot "payload"
 if ([string]::IsNullOrWhiteSpace($TargetHome)) {
     $TargetHome = $env:USERPROFILE
 }
-$TargetHome = $TargetHome.TrimEnd('\')
+if ($TargetHome.Length -gt 3) {
+    $TargetHome = $TargetHome.TrimEnd('\')
+}
 
 $GeminiDir    = Join-Path $TargetHome ".gemini"
 $ConfigDir    = Join-Path $GeminiDir  "config"
@@ -45,22 +47,143 @@ function Show-Popup([string]$title, [string]$body, [string]$icon = "Information"
     } catch {}
 }
 
+function Clear-ReadOnlyAttr([string]$path) {
+    if (-not (Test-Path -LiteralPath $path)) { return }
+    try {
+        $item = Get-Item -LiteralPath $path -Force -ErrorAction Stop
+        if (($item.Attributes -band [System.IO.FileAttributes]::ReadOnly) -ne 0) {
+            $item.Attributes = $item.Attributes -band (-bnot [System.IO.FileAttributes]::ReadOnly)
+        }
+    } catch {}
+}
+
+function Clear-ReadOnlyTree([string]$dirPath) {
+    if (-not (Test-Path -LiteralPath $dirPath)) { return }
+    Clear-ReadOnlyAttr $dirPath
+    try {
+        foreach ($it in @(Get-ChildItem -LiteralPath $dirPath -Recurse -Force -ErrorAction SilentlyContinue)) {
+            if (($it.Attributes -band [System.IO.FileAttributes]::ReadOnly) -ne 0) {
+                try { $it.Attributes = $it.Attributes -band (-bnot [System.IO.FileAttributes]::ReadOnly) } catch {}
+            }
+        }
+    } catch {}
+}
+
+function Get-FileSha256Hex([string]$path) {
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $fs = [System.IO.File]::OpenRead($path)
+        try {
+            $bytes = $sha.ComputeHash($fs)
+        } finally {
+            $fs.Dispose()
+        }
+        return ([System.BitConverter]::ToString($bytes) -replace "-", "").ToLowerInvariant()
+    } finally {
+        $sha.Dispose()
+    }
+}
+
 function Write-Utf8NoBom([string]$path, [string]$content) {
     $dir = Split-Path -Parent $path
     if (-not (Test-Path -LiteralPath $dir)) {
         New-Item -ItemType Directory -Path $dir -Force | Out-Null
     }
-    [System.IO.File]::WriteAllText($path, $content, $Utf8NoBom)
+    $tmp = "$path.tmp.$PID." + [guid]::NewGuid().ToString("N").Substring(0, 8)
+    try {
+        [System.IO.File]::WriteAllText($tmp, $content, $Utf8NoBom)
+        if (Test-Path -LiteralPath $path -PathType Leaf) {
+            Clear-ReadOnlyAttr $path
+            [System.IO.File]::Replace($tmp, $path, $null)
+        } else {
+            Move-Item -LiteralPath $tmp -Destination $path -Force
+        }
+    } catch {
+        Clear-ReadOnlyAttr $path
+        if (Test-Path -LiteralPath $tmp -PathType Leaf) {
+            Copy-Item -LiteralPath $tmp -Destination $path -Force
+            Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+        } else {
+            [System.IO.File]::WriteAllText($path, $content, $Utf8NoBom)
+        }
+    } finally {
+        if (Test-Path -LiteralPath $tmp -PathType Leaf) {
+            Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+function Copy-FileSafe([string]$srcFile, [string]$dstFile) {
+    $dir = Split-Path -Parent $dstFile
+    if (-not (Test-Path -LiteralPath $dir)) {
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    }
+    $tmp = "$dstFile.tmp.$PID." + [guid]::NewGuid().ToString("N").Substring(0, 8)
+    try {
+        Copy-Item -LiteralPath $srcFile -Destination $tmp -Force
+        Clear-ReadOnlyAttr $tmp
+        if (Test-Path -LiteralPath $dstFile -PathType Leaf) {
+            Clear-ReadOnlyAttr $dstFile
+            [System.IO.File]::Replace($tmp, $dstFile, $null)
+        } else {
+            Move-Item -LiteralPath $tmp -Destination $dstFile -Force
+        }
+    } catch {
+        Clear-ReadOnlyAttr $dstFile
+        Copy-Item -LiteralPath $srcFile -Destination $dstFile -Force
+        Clear-ReadOnlyAttr $dstFile
+    } finally {
+        if (Test-Path -LiteralPath $tmp -PathType Leaf) {
+            Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+function Copy-TreeMerge([string]$src, [string]$dst) {
+    if (-not (Test-Path -LiteralPath $dst)) {
+        New-Item -ItemType Directory -Path $dst -Force | Out-Null
+    }
+    foreach ($entry in @(Get-ChildItem -LiteralPath $src -Force)) {
+        $target = Join-Path $dst $entry.Name
+        if ($entry.PSIsContainer) {
+            Copy-TreeMerge $entry.FullName $target
+        } else {
+            Copy-FileSafe $entry.FullName $target
+        }
+    }
 }
 
 function Format-WinArg([string]$s) {
-    if ($null -eq $s) { return '""' }
-    if ($s.Length -eq 0) { return '""' }
-    $clean = $s.TrimEnd('\')
-    if ($clean -match '[\s"]') {
-        return '"' + ($clean -replace '"', '\"') + '"'
+    if ($null -eq $s -or $s.Length -eq 0) { return '""' }
+    if ($s -notmatch '[\s"&|<>^%]') {
+        return $s
     }
-    return $clean
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.Append('"')
+    $bsCount = 0
+    for ($i = 0; $i -lt $s.Length; $i++) {
+        $ch = $s[$i]
+        if ($ch -eq '\') {
+            $bsCount++
+        } elseif ($ch -eq '"') {
+            if ($bsCount -gt 0) {
+                [void]$sb.Append(('\' * ($bsCount * 2)))
+                $bsCount = 0
+            }
+            [void]$sb.Append('\"')
+        } else {
+            if ($bsCount -gt 0) {
+                [void]$sb.Append(('\' * $bsCount))
+                $bsCount = 0
+            }
+            [void]$sb.Append($ch)
+        }
+    }
+    if ($bsCount -gt 0) {
+        [void]$sb.Append(('\' * ($bsCount * 2)))
+    }
+    [void]$sb.Append('"')
+    return $sb.ToString()
 }
 
 function ConvertTo-OrderedMap([object]$obj) {
@@ -112,6 +235,7 @@ function Remove-StaleSwapItems([string]$parentDir, [string]$baseName) {
     foreach ($pattern in @("$baseName.old*", "$baseName.new*")) {
         $stale = @(Get-ChildItem -LiteralPath $parentDir -Filter $pattern -Force -ErrorAction SilentlyContinue)
         foreach ($item in $stale) {
+            Clear-ReadOnlyTree $item.FullName
             Remove-Item -LiteralPath $item.FullName -Recurse -Force -ErrorAction SilentlyContinue
         }
     }
@@ -126,9 +250,12 @@ function Install-AtomicBinary([string]$srcFile, [string]$dstFile) {
     Remove-StaleSwapItems $parentDir $leafName
     $tmpNew = "$dstFile.new.$PID"
     Copy-Item -LiteralPath $srcFile -Destination $tmpNew -Force
+    Clear-ReadOnlyAttr $tmpNew
     if (Test-Path -LiteralPath $dstFile -PathType Leaf) {
+        Clear-ReadOnlyAttr $dstFile
         $oldBak = "$dstFile.old"
         if (Test-Path -LiteralPath $oldBak) {
+            Clear-ReadOnlyAttr $oldBak
             Remove-Item -LiteralPath $oldBak -Force -ErrorAction SilentlyContinue
             if (Test-Path -LiteralPath $oldBak) {
                 $oldBak = "$dstFile.old." + [guid]::NewGuid().ToString("N").Substring(0, 8)
@@ -146,6 +273,7 @@ function Install-AtomicBinary([string]$srcFile, [string]$dstFile) {
         }
         for ($attempt = 0; $attempt -lt 3; $attempt++) {
             if (-not (Test-Path -LiteralPath $oldBak)) { break }
+            Clear-ReadOnlyAttr $oldBak
             Remove-Item -LiteralPath $oldBak -Force -ErrorAction SilentlyContinue
             if (Test-Path -LiteralPath $oldBak) { Start-Sleep -Milliseconds 50 }
         }
@@ -156,6 +284,7 @@ function Install-AtomicBinary([string]$srcFile, [string]$dstFile) {
 
 function Remove-FileSafe([string]$targetFile) {
     if (-not (Test-Path -LiteralPath $targetFile -PathType Leaf)) { return }
+    Clear-ReadOnlyAttr $targetFile
     try {
         Remove-Item -LiteralPath $targetFile -Force -ErrorAction Stop
     } catch {
@@ -187,11 +316,14 @@ function Install-AtomicVendorDir([string]$srcVendor, [string]$dstVendor) {
 
     $tmpNew = Join-Path $parentDir ("$leafName.new." + $PID)
     if (Test-Path -LiteralPath $tmpNew) {
+        Clear-ReadOnlyTree $tmpNew
         Remove-Item -LiteralPath $tmpNew -Recurse -Force -ErrorAction SilentlyContinue
     }
     Copy-Item -LiteralPath $srcVendor -Destination $tmpNew -Recurse -Force
+    Clear-ReadOnlyTree $tmpNew
 
     if (Test-Path -LiteralPath $dstVendor -PathType Container) {
+        Clear-ReadOnlyTree $dstVendor
         $oldDir = Join-Path $parentDir ("$leafName.old." + [guid]::NewGuid().ToString("N").Substring(0, 8))
         $swappedDir = $false
         try {
@@ -331,10 +463,13 @@ function Find-AntigravityExe {
     return ""
 }
 
-function Invoke-ProcessStdin([string]$exe, [string[]]$argList, [string]$stdinText, [int]$timeoutMs = 15000, [hashtable]$extraEnv = $null) {
+function Invoke-ProcessStdin([string]$exe, [string[]]$argList, [string]$stdinText, [int]$timeoutMs = 15000, [hashtable]$extraEnv = $null, [string]$workingDir = "") {
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $exe
     $psi.Arguments = ($argList -join " ")
+    if (-not [string]::IsNullOrWhiteSpace($workingDir)) {
+        $psi.WorkingDirectory = $workingDir
+    }
     $psi.UseShellExecute = $false
     $psi.CreateNoWindow = $true
     $psi.RedirectStandardInput = $true
@@ -458,6 +593,10 @@ Write-Info "[3/8] Creating timestamped backup of current configuration..."
 if (-not (Test-Path -LiteralPath $ConfigDir)) {
     New-Item -ItemType Directory -Path $ConfigDir -Force | Out-Null
 }
+$hadPriorAntiLimity = (Test-Path -LiteralPath (Join-Path $ConfigDir "quota_guard_config.json") -PathType Leaf) `
+    -or (Test-Path -LiteralPath (Join-Path $ScriptsDir "ace_mcp.py") -PathType Leaf)
+$hadVendorBefore = Test-Path -LiteralPath (Join-Path $ScriptsDir "vendor_py312") -PathType Container
+
 $Stamp = Get-Date -Format "yyyy-MM-dd_HH-mm-ss_fff"
 $BackupDir = Join-Path $GeminiDir "_config_backup_${Stamp}_before_antilimity"
 $suffixIdx = 1
@@ -468,17 +607,17 @@ while (Test-Path -LiteralPath $BackupDir) {
 New-Item -ItemType Directory -Path $BackupDir -Force | Out-Null
 
 $backedUp = 0
-foreach ($fname in @("AGENTS.md", "config.json", "hooks.json", "mcp_config.json", "quota_guard_config.json")) {
+foreach ($fname in @("AGENTS.md", "config.json", "hooks.json", "mcp_config.json", "quota_guard_config.json", ".antilimity_profile_files.json")) {
     $srcF = Join-Path $ConfigDir $fname
     if (Test-Path -LiteralPath $srcF -PathType Leaf) {
-        Copy-Item -LiteralPath $srcF -Destination (Join-Path $BackupDir $fname) -Force
+        Copy-FileSafe $srcF (Join-Path $BackupDir $fname)
         $backedUp++
     }
 }
 foreach ($dname in @("rules", "skills", "workflows")) {
     $srcD = Join-Path $ConfigDir $dname
     if (Test-Path -LiteralPath $srcD -PathType Container) {
-        Copy-Item -LiteralPath $srcD -Destination (Join-Path $BackupDir $dname) -Recurse -Force
+        Copy-TreeMerge $srcD (Join-Path $BackupDir $dname)
         $backedUp++
     }
 }
@@ -494,21 +633,40 @@ if (Test-Path -LiteralPath $ScriptsDir -PathType Container) {
         $dstScriptsBak = Join-Path $BackupDir "scripts"
         New-Item -ItemType Directory -Path $dstScriptsBak -Force | Out-Null
         foreach ($item in $scriptItems) {
-            Copy-Item -LiteralPath $item.FullName -Destination (Join-Path $dstScriptsBak $item.Name) -Recurse -Force
+            if ($item.PSIsContainer) {
+                Copy-TreeMerge $item.FullName (Join-Path $dstScriptsBak $item.Name)
+            } else {
+                Copy-FileSafe $item.FullName (Join-Path $dstScriptsBak $item.Name)
+            }
         }
         $backedUp++
     }
 }
-Write-Utf8NoBom (Join-Path $GeminiDir "_antilimity_last_backup.txt") $BackupDir
-Write-Ok "Backup saved ($backedUp items) -> $BackupDir"
 
-# --- 5. Copy Payload Files (Zero-Data-Loss Atomic Swaps) ---
-Write-Info "[4/8] Installing AntiLimity v$AntiLimityVersion scripts, sources, skills, rules, and workflows..."
-New-Item -ItemType Directory -Path $ScriptsDir -Force | Out-Null
-New-Item -ItemType Directory -Path (Join-Path $ScriptsDir "src") -Force | Out-Null
-New-Item -ItemType Directory -Path $RulesDir -Force | Out-Null
-New-Item -ItemType Directory -Path (Join-Path $SkillsDir "ace-context-engine") -Force | Out-Null
-New-Item -ItemType Directory -Path (Join-Path $WorkflowsDir "ace_branch") -Force | Out-Null
+# Preserve original pre-install backup pointer across upgrades (written ONLY after Step 7 succeeds!)
+$preinstallPtrPath = Join-Path $GeminiDir "_antilimity_preinstall_backup.txt"
+$lastPtrPath       = Join-Path $GeminiDir "_antilimity_last_backup.txt"
+$nextPreinstallPtr = ""
+$hasValidPrePtr    = $false
+if (Test-Path -LiteralPath $preinstallPtrPath -PathType Leaf) {
+    $exPre = ([System.IO.File]::ReadAllText($preinstallPtrPath, [System.Text.Encoding]::UTF8)).Trim()
+    if ($exPre -and (Test-Path -LiteralPath $exPre -PathType Container)) {
+        $hasValidPrePtr = $true
+    }
+}
+if (-not $hasValidPrePtr) {
+    if ($hadPriorAntiLimity) {
+        if (Test-Path -LiteralPath $lastPtrPath -PathType Leaf) {
+            $exLast = ([System.IO.File]::ReadAllText($lastPtrPath, [System.Text.Encoding]::UTF8)).Trim()
+            if ($exLast -and (Test-Path -LiteralPath $exLast -PathType Container)) {
+                $nextPreinstallPtr = $exLast
+            }
+        }
+    } else {
+        $nextPreinstallPtr = $BackupDir
+    }
+}
+Write-Ok "Backup saved ($backedUp items) -> $BackupDir"
 
 $scriptFiles = @(
     "ace_branch.py", "ace_branch_runner.py", "ace_common.py", "ace_contracts.py",
@@ -517,11 +675,94 @@ $scriptFiles = @(
     "ace_vm.py", "agy_quota_audit.py", "quota_guard.py", "quota_guard_runner.py",
     "quota_media_sheets.py"
 )
+
+function Restore-PreInstallState {
+    Write-Warn "Installation failed — automatically rolling back to pre-install backup: $BackupDir"
+    try {
+        # Remove AntiLimity-managed config files that were NOT present in $BackupDir
+        foreach ($cf in @("AGENTS.md", "config.json", "hooks.json", "mcp_config.json", "quota_guard_config.json", ".antilimity_profile_files.json")) {
+            $bakF = Join-Path $BackupDir $cf
+            $curF = Join-Path $ConfigDir $cf
+            if (-not (Test-Path -LiteralPath $bakF -PathType Leaf)) {
+                Remove-FileSafe $curF
+            }
+        }
+        # Remove AntiLimity-installed scripts/src/workflows/skills/rules not present in $BackupDir (NEVER touch ace_cache!)
+        foreach ($sf in ($scriptFiles + @("quota_guard_fast.exe"))) {
+            if (-not (Test-Path -LiteralPath (Join-Path $BackupDir "scripts\$sf") -PathType Leaf)) {
+                Remove-FileSafe (Join-Path $ScriptsDir $sf)
+            }
+        }
+        if (-not (Test-Path -LiteralPath (Join-Path $BackupDir "scripts\src") -PathType Container)) {
+            $srcDirCur = Join-Path $ScriptsDir "src"
+            if (Test-Path -LiteralPath $srcDirCur) {
+                Clear-ReadOnlyTree $srcDirCur
+                Remove-Item -LiteralPath $srcDirCur -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
+        if (-not $hadVendorBefore) {
+            $vCur = Join-Path $ScriptsDir "vendor_py312"
+            if (Test-Path -LiteralPath $vCur) {
+                Clear-ReadOnlyTree $vCur
+                Remove-Item -LiteralPath $vCur -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
+        foreach ($rf in @("multi-agent-orchestration.md", "game-re-checklists.md", "glsl-spirv.md")) {
+            if (-not (Test-Path -LiteralPath (Join-Path $BackupDir "rules\$rf") -PathType Leaf)) {
+                Remove-FileSafe (Join-Path $RulesDir $rf)
+            }
+        }
+        foreach ($sk in @("ace-context-engine", "deep-review", "root-cause-debug")) {
+            if (-not (Test-Path -LiteralPath (Join-Path $BackupDir "skills\$sk") -PathType Container)) {
+                $skCur = Join-Path $SkillsDir $sk
+                if (Test-Path -LiteralPath $skCur) {
+                    Clear-ReadOnlyTree $skCur
+                    Remove-Item -LiteralPath $skCur -Recurse -Force -ErrorAction SilentlyContinue
+                }
+            }
+        }
+        if (-not (Test-Path -LiteralPath (Join-Path $BackupDir "workflows\ace_branch") -PathType Container)) {
+            $wfCur = Join-Path $WorkflowsDir "ace_branch"
+            if (Test-Path -LiteralPath $wfCur) {
+                Clear-ReadOnlyTree $wfCur
+                Remove-Item -LiteralPath $wfCur -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
+        # Clean stale swap/temp files
+        if (Test-Path -LiteralPath $ScriptsDir -PathType Container) {
+            foreach ($pat in @("*.old*", "*.new*", "*.tmp.*", "quota_guard_fast.compile.*.exe")) {
+                foreach ($st in @(Get-ChildItem -LiteralPath $ScriptsDir -Filter $pat -Force -ErrorAction SilentlyContinue)) {
+                    Clear-ReadOnlyTree $st.FullName
+                    Remove-Item -LiteralPath $st.FullName -Recurse -Force -ErrorAction SilentlyContinue
+                }
+            }
+        }
+        # Restore backed-up files verbatim
+        $bakEntries = @(Get-ChildItem -LiteralPath $BackupDir -Force -ErrorAction SilentlyContinue)
+        if ($bakEntries.Count -gt 0) {
+            Copy-TreeMerge $BackupDir $ConfigDir
+        }
+        Write-Ok "Transactional auto-rollback complete (pre-install state restored; backup pointers untouched)."
+    } catch {
+        Write-Err "Rollback encountered an error: $($_.Exception.Message)"
+    }
+}
+
+# --- 5..8 Transactional Install Block (Auto-Rolls Back on ANY Error or Self-Test Failure) ---
+try {
+# --- 5. Copy Payload Files (Zero-Data-Loss Atomic Swaps) ---
+Write-Info "[4/8] Installing AntiLimity v$AntiLimityVersion scripts, sources, skills, rules, and workflows..."
+New-Item -ItemType Directory -Path $ScriptsDir -Force | Out-Null
+New-Item -ItemType Directory -Path (Join-Path $ScriptsDir "src") -Force | Out-Null
+New-Item -ItemType Directory -Path $RulesDir -Force | Out-Null
+New-Item -ItemType Directory -Path (Join-Path $SkillsDir "ace-context-engine") -Force | Out-Null
+New-Item -ItemType Directory -Path (Join-Path $WorkflowsDir "ace_branch") -Force | Out-Null
+
 foreach ($sf in $scriptFiles) {
-    Copy-Item -LiteralPath (Join-Path $Payload "scripts\$sf") -Destination (Join-Path $ScriptsDir $sf) -Force
+    Copy-FileSafe (Join-Path $Payload "scripts\$sf") (Join-Path $ScriptsDir $sf)
 }
 foreach ($srcf in @("quota_guard_fast.cpp", "build_fast.bat")) {
-    Copy-Item -LiteralPath (Join-Path $Payload "scripts\src\$srcf") -Destination (Join-Path $ScriptsDir "src\$srcf") -Force
+    Copy-FileSafe (Join-Path $Payload "scripts\src\$srcf") (Join-Path $ScriptsDir "src\$srcf")
 }
 
 # Prebuilt C++20 native binary OR raw git-clone auto-compile / Python fallback (atomic rename-swap!)
@@ -532,18 +773,34 @@ if ($HasPrebuiltExe) {
 } else {
     if (-not $NoCompile -and (Find-MsvcAvailable)) {
         Write-Info "Source mode: MSVC detected — compiling quota_guard_fast.cpp from source..."
-        $buildBat = Join-Path $ScriptsDir "src\build_fast.bat"
+        $srcWorkDir = Join-Path $ScriptsDir "src"
+        $tmpStageDir = ""
         $tmpBuiltExe = Join-Path $ScriptsDir ("quota_guard_fast.compile." + $PID + ".exe")
-        $cmdLine = "/d /c `"`"$buildBat`" `"$tmpBuiltExe`"`""
-        $compRes = Invoke-ProcessStdin "cmd.exe" @($cmdLine) "" 120000
-        if ($compRes.ExitCode -eq 0 -and (Test-Path -LiteralPath $tmpBuiltExe -PathType Leaf)) {
-            Install-AtomicBinary $tmpBuiltExe $FastExePath
-            Remove-Item -LiteralPath $tmpBuiltExe -Force -ErrorAction SilentlyContinue
-            Write-Ok "Compiled & atomically installed quota_guard_fast.exe locally via MSVC!"
-        } else {
-            Write-Warn "MSVC compilation did not succeed (rc=$($compRes.ExitCode)) — using pure-Python hook fallback."
-            Remove-Item -LiteralPath $tmpBuiltExe -Force -ErrorAction SilentlyContinue
-            Remove-FileSafe $FastExePath
+        # Stage compile into clean ASCII temp dir if TargetHome contains cmd.exe metacharacters (&, %, ^, !)
+        if ($ScriptsDir -match '[&%^!]') {
+            $tmpStageDir = Join-Path $env:TEMP ("antilimity_compile_" + $PID + "_" + [guid]::NewGuid().ToString("N").Substring(0, 6))
+            New-Item -ItemType Directory -Path $tmpStageDir -Force | Out-Null
+            Copy-FileSafe (Join-Path $ScriptsDir "src\quota_guard_fast.cpp") (Join-Path $tmpStageDir "quota_guard_fast.cpp")
+            Copy-FileSafe (Join-Path $ScriptsDir "src\build_fast.bat") (Join-Path $tmpStageDir "build_fast.bat")
+            $srcWorkDir  = $tmpStageDir
+            $tmpBuiltExe = Join-Path $tmpStageDir "quota_guard_fast.exe"
+        }
+        try {
+            $buildEnv = @{ ANTILIMITY_BUILD_OUT = $tmpBuiltExe }
+            $compRes = Invoke-ProcessStdin "cmd.exe" @("/d", "/c", "build_fast.bat") "" 120000 $buildEnv $srcWorkDir
+            if ($compRes.ExitCode -eq 0 -and (Test-Path -LiteralPath $tmpBuiltExe -PathType Leaf)) {
+                Install-AtomicBinary $tmpBuiltExe $FastExePath
+                Remove-FileSafe $tmpBuiltExe
+                Write-Ok "Compiled & atomically installed quota_guard_fast.exe locally via MSVC!"
+            } else {
+                Write-Warn "MSVC compilation did not succeed (rc=$($compRes.ExitCode)) — using pure-Python hook fallback."
+                Remove-FileSafe $tmpBuiltExe
+                Remove-FileSafe $FastExePath
+            }
+        } finally {
+            if ($tmpStageDir -and (Test-Path -LiteralPath $tmpStageDir)) {
+                Remove-Item -LiteralPath $tmpStageDir -Recurse -Force -ErrorAction SilentlyContinue
+            }
         }
     } else {
         Remove-FileSafe $FastExePath
@@ -570,7 +827,7 @@ if ($HasPrebuiltVendor) {
 
 # Workflows
 foreach ($wf in @("__init__.py", "workflow.json")) {
-    Copy-Item -LiteralPath (Join-Path $Payload "workflows\ace_branch\$wf") -Destination (Join-Path $WorkflowsDir "ace_branch\$wf") -Force
+    Copy-FileSafe (Join-Path $Payload "workflows\ace_branch\$wf") (Join-Path $WorkflowsDir "ace_branch\$wf")
 }
 
 # Render SKILL.md with target user's exact home path (zero hardcoded username)
@@ -579,19 +836,85 @@ $homeEsc = $TargetHome.Replace("\", "\\")
 $skillRendered = $skillRaw.Replace("<USERPROFILE>\\", "$homeEsc\\").Replace("<USERPROFILE>\", "$TargetHome\").Replace("<USERPROFILE>", $TargetHome)
 Write-Utf8NoBom (Join-Path $SkillsDir "ace-context-engine\SKILL.md") $skillRendered
 
-# Rules & optional engineering skills
-Copy-Item -LiteralPath (Join-Path $Payload "rules\multi-agent-orchestration.md") -Destination (Join-Path $RulesDir "multi-agent-orchestration.md") -Force
+# Rules & optional engineering skills (with hash-tracked engineer -> clean cleanup)
+Copy-FileSafe (Join-Path $Payload "rules\multi-agent-orchestration.md") (Join-Path $RulesDir "multi-agent-orchestration.md")
+$profileManifestPath = Join-Path $ConfigDir ".antilimity_profile_files.json"
+$engineerOnlyRels = @(
+    "rules/game-re-checklists.md",
+    "rules/glsl-spirv.md",
+    "skills/deep-review/SKILL.md",
+    "skills/root-cause-debug/SKILL.md"
+)
 if ($Profile -eq "engineer") {
-    foreach ($rf in @("game-re-checklists.md", "glsl-spirv.md")) {
-        Copy-Item -LiteralPath (Join-Path $Payload "rules\$rf") -Destination (Join-Path $RulesDir $rf) -Force
-    }
-    foreach ($sk in @("deep-review", "root-cause-debug")) {
-        $skSrc = Join-Path $Payload "skills\$sk\SKILL.md"
-        if (Test-Path -LiteralPath $skSrc) {
-            New-Item -ItemType Directory -Path (Join-Path $SkillsDir $sk) -Force | Out-Null
-            Copy-Item -LiteralPath $skSrc -Destination (Join-Path $SkillsDir "$sk\SKILL.md") -Force
+    $recordedHashes = [ordered]@{}
+    foreach ($rel in $engineerOnlyRels) {
+        $srcP = Join-Path $Payload ($rel.Replace("/", "\"))
+        $dstP = Join-Path $ConfigDir ($rel.Replace("/", "\"))
+        if (Test-Path -LiteralPath $srcP -PathType Leaf) {
+            Copy-FileSafe $srcP $dstP
+            $recordedHashes[$rel] = Get-FileSha256Hex $dstP
         }
     }
+    $profObj = [ordered]@{
+        version = $AntiLimityVersion
+        profile = "engineer"
+        files   = $recordedHashes
+    }
+    Write-Utf8NoBom $profileManifestPath (($profObj | ConvertTo-Json -Depth 6) + "`n")
+} else {
+    # Switching to clean profile: remove unmodified engineer-only rules/skills while preserving user edits
+    $prevRecorded = @{}
+    if (Test-Path -LiteralPath $profileManifestPath -PathType Leaf) {
+        try {
+            $pm = ([System.IO.File]::ReadAllText($profileManifestPath, [System.Text.Encoding]::UTF8)) | ConvertFrom-Json
+            if ($pm -and $pm.PSObject.Properties["files"] -and $pm.files) {
+                foreach ($prop in $pm.files.PSObject.Properties) {
+                    $prevRecorded[$prop.Name] = [string]$prop.Value
+                }
+            }
+        } catch {}
+    }
+    $cleanCandidates = New-Object System.Collections.Generic.List[string]
+    foreach ($r in $engineerOnlyRels) { [void]$cleanCandidates.Add($r) }
+    foreach ($k in $prevRecorded.Keys) {
+        if ($cleanCandidates -notcontains $k) { [void]$cleanCandidates.Add($k) }
+    }
+    $removedEngCount = 0
+    foreach ($rel in $cleanCandidates) {
+        $dstP = Join-Path $ConfigDir ($rel.Replace("/", "\"))
+        if (-not (Test-Path -LiteralPath $dstP -PathType Leaf)) { continue }
+        $curHash = Get-FileSha256Hex $dstP
+        $expectedHashes = New-Object System.Collections.Generic.List[string]
+        if ($prevRecorded.ContainsKey($rel) -and $prevRecorded[$rel]) {
+            [void]$expectedHashes.Add($prevRecorded[$rel].ToLowerInvariant())
+        }
+        $payloadSrc = Join-Path $Payload ($rel.Replace("/", "\"))
+        if (Test-Path -LiteralPath $payloadSrc -PathType Leaf) {
+            [void]$expectedHashes.Add((Get-FileSha256Hex $payloadSrc))
+        }
+        if ($expectedHashes -contains $curHash) {
+            Remove-FileSafe $dstP
+            $removedEngCount++
+            $parentD = Split-Path -Parent $dstP
+            if (($parentD -eq (Join-Path $SkillsDir "deep-review")) -or ($parentD -eq (Join-Path $SkillsDir "root-cause-debug"))) {
+                $rem = @(Get-ChildItem -LiteralPath $parentD -Force -ErrorAction SilentlyContinue)
+                if ($rem.Count -eq 0) {
+                    Remove-Item -LiteralPath $parentD -Force -ErrorAction SilentlyContinue
+                }
+            }
+        } else {
+            Write-Info "Preserved user-modified profile file: $rel"
+        }
+    }
+    if ($removedEngCount -gt 0) {
+        Write-Ok "Cleaned $removedEngCount unmodified engineer-only profile file(s) during switch to clean profile"
+    }
+    $profObj = [ordered]@{
+        version = $AntiLimityVersion
+        profile = "clean"
+        files   = [ordered]@{}
+    }
+    Write-Utf8NoBom $profileManifestPath (($profObj | ConvertTo-Json -Depth 6) + "`n")
 }
 
 # Handle AGENTS.md cleanly according to selected profile (idempotent, preserves user custom rules)
@@ -678,7 +1001,7 @@ assert ok and len(loaded) == 14, f"vendor_py312 incomplete: {loaded} err={err}"
 # --- 7. Generate Configs (Non-Destructive Merge for quota_guard_config.json, config.json, mcp_config.json, hooks.json) ---
 Write-Info "[6/8] Generating AntiLimity v$AntiLimityVersion configs (preserving existing customizations)..."
 
-# quota_guard_config.json: zero-data-loss deep-merge (adds new 0.1.1 defaults, preserves user overrides)
+# quota_guard_config.json: zero-data-loss deep-merge (adds new version defaults, preserves user overrides)
 $qgCfgSrc = Join-Path $Payload "config\quota_guard_config.json"
 $qgCfgDst = Join-Path $ConfigDir "quota_guard_config.json"
 $qgDefaultRaw = [System.IO.File]::ReadAllText($qgCfgSrc, [System.Text.Encoding]::UTF8)
@@ -788,7 +1111,8 @@ if (Test-Path -LiteralPath $FastExePath -PathType Leaf) {
         $probePost = Invoke-ProcessStdin $FastExePath @("post_invocation", "--state-db", $qDb, "--ace-db", $qAceDb, "--config", $qCfg) '{"conversationId":""}' 10000 $probeEnv
         $probeEdit = Invoke-ProcessStdin $FastExePath @("pre_tool_edit", "--state-db", $qDb, "--ace-db", $qAceDb, "--config", $qCfg) '{"conversationId":"","toolCall":{"name":"edit_file","args":{}}}' 10000 $probeEnv
         $probeAce  = Invoke-ProcessStdin $FastExePath @("pre_tool", "--state-db", $qDb, "--ace-db", $qAceDb, "--config", $qCfg) '{"conversationId":"","toolCall":{"name":"mcp_ace_read","args":{"path":"C:/dummy.py"}}}' 10000 $probeEnv
-        if ($probeSelf.ExitCode -eq 0 -and $probeSelf.Stdout -match '"version"\s*:\s*"0\.1\.1"' `
+        $verRx = '"version"\s*:\s*"' + [regex]::Escape($AntiLimityVersion) + '"'
+        if ($probeSelf.ExitCode -eq 0 -and $probeSelf.Stdout -match $verRx `
             -and $probePre.ExitCode -eq 0 -and $probePre.Stdout.Trim() -eq "{}" `
             -and $probePost.ExitCode -eq 0 -and $probePost.Stdout.Trim() -eq "{}" `
             -and $probeEdit.ExitCode -eq 0 -and $probeEdit.Stdout -match '"decision"\s*:\s*"allow"' `
@@ -812,7 +1136,7 @@ $preFastAceCmd = if ($UseNativeFast) { "`"$FastExePath`" pre_tool" }        else
 $postToolCmd   = if ($UseNativeFast) { "`"$FastExePath`" post_tool" }       else { "`"$PythonExe`" -S -B `"$RunnerPath`" post_tool" }
 $preToolPyCmd  = "`"$PythonExe`" -S -B `"$RunnerPath`" pre_tool"
 
-# hooks.json non-destructive merge (routes write_file|run_command|search_web|manage_task|send_message to native pre_tool)
+# hooks.json non-destructive merge (routes 14 tools incl. mcp_ace_memory & define_subagent to native pre_tool)
 $hooksPath = Join-Path $ConfigDir "hooks.json"
 $hooksRoot = [ordered]@{}
 if (Test-Path -LiteralPath $hooksPath -PathType Leaf) {
@@ -843,13 +1167,13 @@ $hooksRoot["quota-guard"] = [ordered]@{
             )
         },
         [ordered]@{
-            matcher = "mcp_ace_read|mcp_ace_grep|mcp_ace_graph|mcp_ace_vm|mcp_ace_exec|mcp_ace_media|read_file|write_file|run_command|search_web|manage_task|send_message"
+            matcher = "mcp_ace_read|mcp_ace_grep|mcp_ace_graph|mcp_ace_vm|mcp_ace_exec|mcp_ace_media|mcp_ace_memory|read_file|write_file|run_command|search_web|manage_task|send_message|define_subagent"
             hooks = @(
                 [ordered]@{ type = "command"; command = $preFastAceCmd; timeout = 10 }
             )
         },
         [ordered]@{
-            matcher = "define_subagent|invoke_subagent|swarm|run_workflow"
+            matcher = "invoke_subagent|swarm|run_workflow"
             hooks = @(
                 [ordered]@{ type = "command"; command = $preToolPyCmd; timeout = 10 }
             )
@@ -865,7 +1189,7 @@ $hooksRoot["quota-guard"] = [ordered]@{
     )
 }
 Write-Utf8NoBom $hooksPath (($hooksRoot | ConvertTo-Json -Depth 16) + "`n")
-Write-Ok "hooks.json generated for this machine (zero-BOM UTF-8, 5 newly-native tools routed, custom hooks preserved)"
+Write-Ok "hooks.json generated for this machine (zero-BOM UTF-8, 14 native pre_tool matchers, custom hooks preserved)"
 
 # --- 8. Live Self-Test (Strictly Isolated Temp ACE_CACHE_DIR & Temp state.db — Zero Live DB Writes!) ---
 Write-Info "[7/8] Running AntiLimity v$AntiLimityVersion isolated live self-test..."
@@ -935,6 +1259,8 @@ with tempfile.TemporaryDirectory(prefix="antilimity_st_") as td:
     assert call_hook("pre_invocation", {"conversationId": test_cid}, native=True) == {}
     assert call_hook("post_invocation", {"conversationId": test_cid}, native=True) == {}
     assert call_hook("pre_tool", {"conversationId": test_cid, "toolCall": {"name": "mcp_ace_read", "args": {"path": "C:/dummy.py"}}}, native=True).get("decision") == "allow"
+    assert call_hook("pre_tool", {"conversationId": test_cid, "toolCall": {"name": "mcp_ace_memory", "args": {"action": "brief", "scope": "repo"}}}, native=True).get("decision") == "allow"
+    assert call_hook("pre_tool", {"conversationId": test_cid, "toolCall": {"name": "define_subagent", "args": {"Name": "selftest_helper"}}}, native=True).get("decision") == "allow"
     assert call_hook("pre_tool", {"conversationId": test_cid, "toolCall": {"name": "write_file", "args": {"Path": str(td_path / "new.txt"), "Content": "hi", "Overwrite": False}}}, native=True).get("decision") == "allow"
     assert call_hook("pre_tool_edit", {"conversationId": test_cid, "toolCall": {"name": "edit_file", "args": {"Path": "C:/dummy.txt"}}}, native=True).get("decision") == "allow"
     assert call_hook("post_tool", {"conversationId": test_cid, "error": "", "toolCall": {"name": "edit_file", "args": {"Path": str(tmp_json)}}}, native=True) == {}
@@ -993,11 +1319,21 @@ $fastFlag = if ($UseNativeFast) { "1" } else { "0" }
 $stRes = Invoke-ProcessStdin $PythonExe @("-B", "-", (Format-WinArg $ConfigDir), (Format-WinArg $PythonExe), $fastFlag, $AntiLimityVersion) $selfTestCode 30000
 if ($stRes.ExitCode -ne 0 -or ($stRes.Stdout -notmatch "SELFTEST_ANTILIMITY_ALL_OK")) {
     $stMsg = ($stRes.Stdout + "`n" + $stRes.Stderr).Trim()
-    Write-Err "Self-test failed:`n$stMsg"
-    Show-Popup "AntiLimity v$AntiLimityVersion — Self-Test Error" "Files were copied, but the live self-test failed:`n$stMsg`n`nYou can roll back cleanly via uninstall.bat." "Error"
+    throw "Self-test failed:`n$stMsg"
+}
+# Commit backup pointers ONLY after transactional install & self-test succeed
+if ($nextPreinstallPtr) {
+    Write-Utf8NoBom $preinstallPtrPath $nextPreinstallPtr
+}
+Write-Utf8NoBom $lastPtrPath $BackupDir
+Write-Ok "Self-test passed 100% (0 BOM, isolated ACE_CACHE_DIR & state.db, live MCP [6 eager <= 3,316 B], ACE-VM)!"
+} catch {
+    $errMsg = $_.Exception.Message
+    Write-Err "Installation failed:`n$errMsg"
+    Restore-PreInstallState
+    Show-Popup "AntiLimity v$AntiLimityVersion — Installation Rolled Back" "Installation failed and your pre-install configuration has been restored automatically:`n$errMsg" "Error"
     exit 1
 }
-Write-Ok "Self-test passed 100% (0 BOM, isolated ACE_CACHE_DIR & state.db, live MCP [6 eager <= 3,316 B], ACE-VM)!"
 
 # --- 9. Optional Antigravity Restart ---
 Write-Info "[8/8] Checking running Antigravity instance..."

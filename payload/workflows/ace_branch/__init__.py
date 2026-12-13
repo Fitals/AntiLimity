@@ -1,4 +1,4 @@
-"""AntiLimity v0.1.1 (ACE) Branch-and-Merge Native Saved Library Workflow (`workflows/ace_branch`).
+"""AntiLimity v0.1.2 (ACE) Branch-and-Merge Native Saved Library Workflow (`workflows/ace_branch`).
 
 Works identically in BOTH modes:
   1. Native Antigravity Library Workflow (`import ace_branch` via `_LibraryFinder`
@@ -266,24 +266,20 @@ def build_world_brief(repo_root: str, query: str = "", max_tokens: int = 1500) -
 
     char_cap = min(WORLD_BRIEF_MAX_CHARS, max(800, int(max_tokens) * 4))
 
-    # Fast-path: check validated cached repo_world_snapshots in ace_state.db first (<15 ms)
+    # Fast-path: query validated Repo World Model 2.0 snapshot in ace_state.db first (<5 ms)
     engine = _load_engine()
     repo_id, _ = engine.ace_repo_id(repo_root)
     try:
-        cur_head = engine.ace_common.read_git_head_fast(repo_root)
-        cur_fp, _ = engine.ace_common.compute_repo_fingerprint(repo_root)
-        con_ws = engine.open_sqlite_wal(engine._resolve_state_db(), init_wal=False, timeout=3.0)
-        try:
-            row_ws = con_ws.execute(
-                "SELECT git_head, repo_fp, summary_md FROM repo_world_snapshots WHERE repo_id=?",
-                (repo_id,),
-            ).fetchone()
-            if row_ws and str(row_ws[2] or "").strip():
-                snap_head, snap_fp, snap_md = str(row_ws[0] or ""), str(row_ws[1] or ""), str(row_ws[2] or "")
-                if snap_fp == cur_fp and (not cur_head or not snap_head or snap_head == cur_head):
-                    return snap_md[:char_cap]
-        finally:
-            con_ws.close()
+        wm = engine.ace_common.query_world_model(
+            repo_root,
+            query=query,
+            max_bytes=char_cap,
+            state_db_path=engine._resolve_state_db(),
+        )
+        if isinstance(wm, dict) and wm.get("found") and wm.get("fresh"):
+            rmd = str(wm.get("rendered_md") or wm.get("summary_md") or "").strip()
+            if rmd:
+                return rmd[:char_cap]
     except Exception:
         pass
 
@@ -372,7 +368,7 @@ def _build_investigate_prompts(
     tag = _make_jail_tag(branch_id)
     standing = (
         f"{tag}\n"
-        f"You are an isolated READ-ONLY investigation branch ({branch_id}) for AntiLimity v0.1.1 (ACE).\n"
+        f"You are an isolated READ-ONLY investigation branch ({branch_id}) for AntiLimity v0.1.2 (ACE).\n"
         f"RULES:\n"
         f"1. Primary repo (READ-ONLY): {repo_root}\n"
         f"2. NEVER edit, write, or delete any file. Any write attempt is blocked by Path-Jail.\n"
@@ -422,7 +418,7 @@ def _build_implement_prompts(
 
     standing = (
         f"{tag}\n"
-        f"You are an isolated implementation branch ({branch_id}) managed by AntiLimity v0.1.1 (ACE).\n"
+        f"You are an isolated implementation branch ({branch_id}) managed by AntiLimity v0.1.2 (ACE).\n"
         f"MANDATORY RULES:\n"
         f"1. Primary repo (DO NOT MODIFY DIRECTLY): {repo_root}\n"
         f"{iso_rule}\n"
@@ -791,6 +787,7 @@ async def branch_implement(
     include_map = bool(opts.get("include_map", True))
     stage_src = bool(opts.get("stage_src", False))
     auto_merge = bool(opts.get("auto_merge", False))
+    conflict_mode = str(opts.get("conflict_mode") or "fail").strip().lower()
     world_brief = build_world_brief(repo_root, query=goal, max_tokens=1500) if include_map else ""
 
     with_budget_fn = _rt("with_budget")
@@ -848,7 +845,7 @@ async def branch_implement(
     merge_res: dict[str, Any] | None = None
     if auto_merge and res["changed_files"] and res["verify_rc"] in (None, 0):
         _phase("merge")
-        merge_res = engine.merge_branch(res["branch_id"], verify_cmd=verify_cmd)
+        merge_res = engine.merge_branch(res["branch_id"], verify_cmd=verify_cmd, conflict_mode=conflict_mode)
 
     return {
         "mode": "implement",
@@ -897,6 +894,7 @@ async def branch_compete(
     include_map = bool(opts.get("include_map", True))
     stage_src = bool(opts.get("stage_src", False))
     auto_merge = bool(opts.get("auto_merge", False))
+    conflict_mode = str(opts.get("conflict_mode") or "fail").strip().lower()
     world_brief = build_world_brief(repo_root, query=goal, max_tokens=1500) if include_map else ""
 
     with_budget_fn = _rt("with_budget")
@@ -1035,7 +1033,7 @@ async def branch_compete(
     merge_res: dict[str, Any] | None = None
     if auto_merge and winner_obj and winner_obj["verify_rc"] in (None, 0):
         _phase("merge")
-        merge_res = engine.merge_branch(winner_id, verify_cmd=verify_cmd)
+        merge_res = engine.merge_branch(winner_id, verify_cmd=verify_cmd, conflict_mode=conflict_mode)
 
     compact_cands = [
         {
@@ -1079,6 +1077,7 @@ async def dispatch(wf_args: dict[str, Any]) -> dict[str, Any]:
         "include_map": wf_args.get("include_map", True),
         "auto_merge": wf_args.get("auto_merge", False),
         "stage_src": wf_args.get("stage_src", False),
+        "conflict_mode": wf_args.get("conflict_mode", "fail"),
     }
 
     if mode == "investigate":

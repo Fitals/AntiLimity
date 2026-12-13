@@ -1,4 +1,4 @@
-"""Hardened Lexer-Aware Multi-Line Outliner & Symbol Extractor for AntiLimity v0.1.1 (ACE).
+"""Hardened Lexer-Aware Multi-Line Outliner & Symbol Extractor for AntiLimity v0.1.2 (ACE).
 
 Zero external dependencies (Python 3.10-3.14 stdlib only).
 Handles 15+ languages with full structural parity and all 7 language traps:
@@ -11,6 +11,7 @@ Handles 15+ languages with full structural parity and all 7 language traps:
   7. GLSL layout(...) uniform/buffer/in/out blocks & WGSL fn/struct blocks
   + Python ast.parse with decorator start_line inclusion (min(lineno, decorators))
   + Go type struct/interface & receiver methods, Lua block-depth tracking, C/C++ header prototypes
+  + Per-symbol normalized SHA-256 (`body_sha256`) alongside SHA-1 (`body_sha1`)
   + Explicit brace_balanced diagnostic so callers are never misled on #ifdef-split files.
 """
 
@@ -18,12 +19,13 @@ from __future__ import annotations
 
 import ast
 import bisect
+import hashlib
 import os
 import re
 from dataclasses import dataclass
-from typing import Optional
+from typing import Optional, Sequence
 
-ACE_OUTLINER_VERSION = "0.1.1"
+ACE_OUTLINER_VERSION = "0.1.2"
 
 BRACE_LANG_EXTS: dict[str, str] = {
     ".c": "c",
@@ -105,6 +107,8 @@ class SymbolItem:
     start_line: int
     end_line: int
     depth: int = 0
+    body_sha1: str = ""
+    body_sha256: str = ""
 
 
 @dataclass
@@ -999,7 +1003,7 @@ def _outline_python(text: str, total_lines: int, total_bytes: int) -> OutlineRes
                             symbols.append(SymbolItem("const", cname, cname, sig, start, end, 0))
 
     _visit(tree.body, [], 0)
-    return OutlineResult("python", total_lines, total_bytes, True, "", symbols)
+    return _populate_symbol_hashes(OutlineResult("python", total_lines, total_bytes, True, "", symbols), text)
 
 
 def _outline_brace_language(
@@ -1309,7 +1313,7 @@ def _outline_brace_language(
 
         symbols.sort(key=lambda s: (s.start_line, s.depth))
 
-    return OutlineResult(lang, total_lines, total_bytes, brace_balanced, warning, symbols)
+    return _populate_symbol_hashes(OutlineResult(lang, total_lines, total_bytes, brace_balanced, warning, symbols), text)
 
 
 def _mask_lua(text: str) -> str:
@@ -1444,7 +1448,7 @@ def _outline_lua(text: str, total_lines: int, total_bytes: int) -> OutlineResult
         if bk == "fn" and sidx is not None:
             symbols[sidx].end_line = total_lines
 
-    return OutlineResult("lua", total_lines, total_bytes, len(blk_stack) == 0, "", symbols)
+    return _populate_symbol_hashes(OutlineResult("lua", total_lines, total_bytes, len(blk_stack) == 0, "", symbols), text)
 
 
 def _outline_fallback(text: str, lang: str, total_lines: int, total_bytes: int) -> OutlineResult:
@@ -1479,7 +1483,64 @@ def _outline_fallback(text: str, lang: str, total_lines: int, total_bytes: int) 
                 m_top = re.match(r"^([A-Za-z0-9_.-]+)\s*[:=]", ln)
                 if m_top:
                     symbols.append(SymbolItem("key", m_top.group(1), m_top.group(1), ln.strip()[:120], idx, idx, 0))
-    return OutlineResult(lang, total_lines, total_bytes, None, "", symbols)
+    return _populate_symbol_hashes(OutlineResult(lang, total_lines, total_bytes, None, "", symbols), text)
+
+
+def _compute_symbol_body_sha1_lines(
+    lines: Sequence[str],
+    start_line: int,
+    end_line: int,
+) -> str:
+    """Compute normalized 16-hex SHA-1 of 1-based inclusive `lines[start_line-1:end_line]`."""
+    if not lines:
+        return ""
+    start_idx = max(0, int(start_line) - 1)
+    end_idx = min(len(lines), max(int(end_line), int(start_line)))
+    body = "\n".join(lines[start_idx:end_idx])
+    try:
+        import ace_common
+        return ace_common.sha1_text_normalized(body)
+    except Exception:
+        norm = "\n".join(ln.rstrip() for ln in body.replace("\r\n", "\n").replace("\r", "\n").splitlines()).strip()
+        return hashlib.sha1(norm.encode("utf-8", errors="replace")).hexdigest()[:16]
+
+
+def compute_symbol_body_sha256(
+    lines: Sequence[str],
+    start_line: int,
+    end_line: int,
+    *,
+    full: bool = False,
+) -> str:
+    """Compute normalized SHA-256 of 1-based inclusive `lines[start_line-1:end_line]`.
+
+    Returns 16-hex compact prefix by default, or full 64-hex digest when `full=True`.
+    """
+    if not lines:
+        return ""
+    start_idx = max(0, int(start_line) - 1)
+    end_idx = min(len(lines), max(int(end_line), int(start_line)))
+    body = "\n".join(lines[start_idx:end_idx])
+    try:
+        import ace_common
+        return ace_common.sha256_text_normalized(body, full=full)
+    except Exception:
+        norm = "\n".join(ln.rstrip() for ln in body.replace("\r\n", "\n").replace("\r", "\n").splitlines()).strip()
+        digest = hashlib.sha256(norm.encode("utf-8", errors="replace")).hexdigest()
+        return digest if full else digest[:16]
+
+
+def _populate_symbol_hashes(res: OutlineResult, text: str) -> OutlineResult:
+    """Populate `body_sha1` and `body_sha256` on every outlined `SymbolItem`."""
+    if not res.symbols:
+        return res
+    lines = text.splitlines()
+    for sym in res.symbols:
+        if not sym.body_sha1:
+            sym.body_sha1 = _compute_symbol_body_sha1_lines(lines, sym.start_line, sym.end_line)
+        if not sym.body_sha256:
+            sym.body_sha256 = compute_symbol_body_sha256(lines, sym.start_line, sym.end_line, full=False)
+    return res
 
 
 def outline_file(path: str) -> tuple[OutlineResult, str]:
@@ -1507,7 +1568,7 @@ def outline_file(path: str) -> tuple[OutlineResult, str]:
         res = _outline_brace_language(text, lang, total_lines, total_bytes, is_header=(ext in _CPP_HEADER_EXTS))
     else:
         res = _outline_fallback(text, lang, total_lines, total_bytes)
-    return res, text
+    return _populate_symbol_hashes(res, text), text
 
 
 def format_outline(res: OutlineResult, path: str, max_chars: int = 10000) -> str:
@@ -1599,15 +1660,45 @@ def compute_symbol_body_sha1(path: str, symbol_name: str) -> tuple[str, bool]:
 
     sym = strict[0]
     lines = text.splitlines()
-    start_idx = max(0, sym.start_line - 1)
-    end_idx = min(len(lines), max(sym.end_line, sym.start_line))
-    body = "\n".join(lines[start_idx:end_idx])
+    return _compute_symbol_body_sha1_lines(lines, sym.start_line, sym.end_line), True
 
+
+def compute_file_symbol_body_sha256(
+    path: str,
+    symbol_name: str,
+    *,
+    full: bool = False,
+) -> tuple[str, bool]:
+    """Compute normalized SHA-256 of an exact symbol's body lines in `path`.
+
+    Returns (body_sha256, found). Never raises on missing/unreadable files.
+    """
+    q = (symbol_name or "").strip()
+    if not q or not path or not os.path.isfile(path):
+        return "", False
     try:
-        import ace_common
-        return ace_common.sha1_text_normalized(body), True
-    except Exception:
-        import hashlib
-        norm = "\n".join(ln.rstrip() for ln in body.replace("\r\n", "\n").replace("\r", "\n").splitlines()).strip()
-        return hashlib.sha1(norm.encode("utf-8", errors="replace")).hexdigest()[:16], True
+        res, text = outline_file(path)
+    except OSError:
+        return "", False
+
+    matches = find_symbols(res, q)
+    if not matches:
+        return "", False
+
+    ql = q.lower()
+    strict = [
+        s for s in matches
+        if s.qualname.lower() == ql
+        or s.name.lower() == ql
+        or s.qualname.lower().endswith("." + ql)
+        or s.qualname.lower().endswith("::" + ql)
+    ]
+    if not strict:
+        return "", False
+
+    sym = strict[0]
+    if not full and sym.body_sha256:
+        return sym.body_sha256, True
+    lines = text.splitlines()
+    return compute_symbol_body_sha256(lines, sym.start_line, sym.end_line, full=full), True
 

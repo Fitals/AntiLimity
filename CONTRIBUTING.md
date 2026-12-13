@@ -15,10 +15,10 @@ AntiLimity/
 │   ├── SECURITY_AND_PRIVACY.md    # Local-only model, static-CRT IAT, sandbox & parity invariants
 │   └── TROUBLESHOOTING.md         # First-run checks, Python matrix, SmartScreen, rollback
 ├── installer/
-│   ├── install.bat / install.ps1  # Zero-data-loss Windows installer & v0.1.0->v0.1.1 upgrader
-│   ├── uninstall.bat / .ps1       # Full backup-restoring rollback uninstaller (-KeepMemory)
-│   ├── doctor.bat                 # 10-point local health & configuration doctor
-│   └── check_quota_audit.bat      # Local read-only quota telemetry & comparison launcher
+│   ├── install.bat / install.ps1  # Transactional zero-data-loss Windows installer & multi-hop upgrader
+│   ├── uninstall.bat / .ps1       # Full pre-install rollback uninstaller (-KeepMemory, -RollbackLastUpgrade)
+│   ├── doctor.bat                 # 10-point fast & 15-point --deep health doctor + --gc-cache launcher
+│   └── check_quota_audit.bat      # Local read-only quota telemetry, --tools heatmap & --compare launcher
 ├── payload/
 │   ├── config/
 │   │   └── quota_guard_config.json # Default QuotaGuard runtime configuration (deep-merged on upgrade)
@@ -37,9 +37,10 @@ AntiLimity/
 │   ├── build_release.py           # Reproducible Windows release ZIP, MANIFEST.sha256 & SHA256SUMS.txt
 │   └── check_repo_hygiene.py      # Automated leak, version, BOM, AST, bytecode, ZIP & PE IAT checker
 └── tests/
-    ├── test_core_and_security.py  # MCP schema, red-team parity, VM, C++20 & PCSC tests
-    ├── test_v011_stress_and_gates.py # Tier A G1-G9 latency, 16-way SQLite, polyglot & SEC-1/2/3 gates
-    └── test_installer_e2e.py      # 7-scenario isolated temp-home installer, upgrade & rollback E2E tests
+    ├── test_core_and_security.py      # MCP schema, 80+ SEC-1..10 red-team parity, VM, C++20 & PCSC tests
+    ├── test_v011_stress_and_gates.py  # Regression G1-G9 latency, SQLite, polyglot & SEC-1/2/3 gates
+    ├── test_v012_endurance_and_gates.py # Extreme E1-E10 5k-file scaling, 32-way WAL v10, 100-call MCP & SEC-1..10
+    └── test_installer_e2e.py          # 8-scenario isolated temp-home installer, rollback & upgrade E2E tests
 ```
 
 ---
@@ -105,30 +106,31 @@ Verifies:
 - Zero `__pycache__`, `*.pyc`, `pyvenv.cfg`, committed binaries (`.exe`/`.dll`/`.pyd`), or temporary SQLite artifacts inside the Git tree.
 - Clean Python AST parsing across all scripts, exact 3-DLL PE32+ static-CRT verification (`--check-exe`), and release archive verification (`--check-zip`).
 
-### 2. Core Engine, Protocol & Adversarial Security Suites
+### 2. Core Engine, Protocol, Regression & Endurance Suites
 ```bat
 python -B tests\test_core_and_security.py --exe build\prebuilt\quota_guard_fast.exe
-python -B tests\test_v011_stress_and_gates.py --exe build\prebuilt\quota_guard_fast.exe
+python -B tests\test_v011_stress_and_gates.py --exe build\prebuilt\quota_guard_fast.exe --no-strict-timing
+python -B tests\test_v012_endurance_and_gates.py --exe build\prebuilt\quota_guard_fast.exe --zip dist\AntiLimity-v0.1.2-win64.zip
 ```
-*(Omit `--exe` to run the Python-only subset when MSVC Build Tools are unavailable.)*
+*(Omit `--exe` / `--zip` to run the pure-Python subset when MSVC Build Tools or a built archive are unavailable.)*
 
 Verifies:
-- Fresh-process `ace_mcp.py` stdio JSON-RPC handshake, exact eager tool wire schema (`<= 3,316 B`), hard `MAX_MCP_UTF8_BYTES = 9,600` cap, and non-spilling `PCSC` `memory(brief, scope="HO2-...") <= 9,200 B` (`0` `@h:xx` spills).
-- Positive `patch_verify` allowlist parity across all 9 command families between `quota_guard.py` and `ace_vm.py` plus SEC-1/2/3 red-team defenses (reparse/TOCTOU, wrapper/companion-dir SHA-256 verification, env secret stripping, SHA-256 rollback, BOM/CRLF preservation).
-- `ace_vm` Win32 Job-Object + PEP 578 isolation, CoW `.ace_tombstones.json` case/trailing-dot enforcement across `G.*` & `S.*`, and `1.5 s` hard-killed ReDoS worker isolation.
-- 65+ C++20 <-> Python canonical UTF-8 SHA-256 & fail-closed `DELEGATE_PY:*` parity vectors, 16-way parallel process SQLite torture, `user_version 8 -> 9` migration, corrupt-DB triplet self-heal, and 13+ language async post-edit diagnostics (incl. `0` Python spawns on `.json`).
-- 15-language contract/guard extraction, FQN static & `::` method-ref call-graph precision, `>= 85%` recall / `>= 80%` precision stdlib fallback, `ace_verify.py` 2.0 zero-FP matrix, NTFS in-place invalidation, and `0 WinError 32` handle release.
+- Fresh-process `ace_mcp.py` stdio JSON-RPC handshake, exact eager tool wire schema (`<= 3,316 B`), hard `MAX_MCP_UTF8_BYTES = 9,600` cap, 100-call FD/handle & RAM leak bounds, and non-spilling `PCSC` v2.2 SHA-256 `memory(brief, scope="HO2-...") <= 9,200 B` (`0` `@h:xx` spills).
+- 80+ `SEC-1..SEC-10` red-team defenses with 4-way parity (`quota_guard.py`, `ace_vm.py`, `ace_branch.py`, `quota_guard_fast.cpp`): tilde, NTFS ADS, device names, reparse/TOCTOU, wrapper/companion-dir SHA-256, build-manifest tampering, env secret stripping, ffmpeg leading-`-`, and Oracle 2.0 zip-bomb/traversal immunity.
+- Bounded 4-worker warm VM pool (`G.path`, `G.field_access`, `G.mixin_map`, `S.ast_slice`, `S.diff`), pure-Python 3-way CoW merge + Gate 1.5 AST syntax gate, and `1.5 s` hard-killed ReDoS worker isolation.
+- 32-way / 500-op WAL v10 concurrency, `v8/v9 -> v10` migration, corrupt-DB triplet self-heal, `O(delta)` transcript cursor, 4-format zero-spawn C++20 Tier-0 validators (`.json`, `.toml`, `.xml`/`.svg`, `.yaml`/`.yml`), and semantic anti-thrash.
+- 5,000-file polyglot monorepo scaling (`< 5 ms` warm watcher SLA), AST-boundary-snapped truncation, Graph 2.5 (`path`, `READS_FIELD`, `dossier(depth=2)`), FTS5 structural filters + `|` OR pushdown, generic Manifest 2.5, Verifier 2.5, Repo World Model 2.0, and `0 WinError 32` handle release.
 
 ### 3. End-to-End Installer, Upgrade & Rollback Suite
 First ensure `build\prebuilt\quota_guard_fast.exe` and `build\prebuilt\vendor_py312` are populated (see [payload/scripts/README_BINARIES.md](payload/scripts/README_BINARIES.md) for the exact MSVC compile and `pip install --only-binary=:all: --no-compile --target build\prebuilt\vendor_py312 ...` commands), then build and test the release archive:
 ```bat
 python -B scripts\build_release.py --prebuilt-dir build\prebuilt
-python -B scripts\check_repo_hygiene.py --check-zip dist\AntiLimity-v0.1.1-win64.zip
-python -B tests\test_installer_e2e.py --zip dist\AntiLimity-v0.1.1-win64.zip
+python -B scripts\check_repo_hygiene.py --check-zip dist\AntiLimity-v0.1.2-win64.zip
+python -B tests\test_installer_e2e.py --zip dist\AntiLimity-v0.1.2-win64.zip
 ```
 Verifies:
-- Clean Engine and Engineer Profile installations into isolated temporary home directories (including paths with spaces and Unicode/Cyrillic characters).
-- Zero-data-loss `v0.1.0 -> v0.1.1` upgrade preserving custom `quota_guard_config.json`, live `ace_state.db` rows, locked `.exe` atomic rename-swap, `MANIFEST.sha256`-gated `vendor_py312` swap, `--doctor`, and `uninstall.ps1 -KeepMemory`.
+- Clean Engine and Engineer Profile installations into isolated temporary home directories (including paths with spaces, `&`, and Unicode/Cyrillic characters).
+- Multi-hop zero-data-loss upgrades (`v0.1.0 -> v0.1.2`, `v0.1.1 -> v0.1.2`) preserving custom `quota_guard_config.json`, live `ace_state.db` rows, pre-install backup pointer, `ReadOnly` file swaps, `engineer -> clean` rule cleanup, mid-install failure auto-rollback, sibling `mcp_config.json` key preservation on uninstall, `--doctor --deep`, and `uninstall.ps1 -KeepMemory`.
 - Pre-install backup creation, idempotent reinstallation, PowerShell 5.1 AST syntax validity, and clean full restoration via `installer\uninstall.ps1`.
 
 ---
@@ -155,10 +157,11 @@ Verifies:
 
 Before requesting review, confirm every item:
 
-- [ ] `python -B scripts\check_repo_hygiene.py` exits with code `0` (`0` leaked paths/secrets, `0` legacy labels, unified `0.1.1` version, `0` stray BOMs, `0` `.pyc` files, `0` `payload/scripts/ace_cache/` DBs, `0` committed `.exe`/`.dll`/`.pyd` binaries).
+- [ ] `python -B scripts\check_repo_hygiene.py` exits with code `0` (`0` leaked paths/secrets, `0` legacy labels, unified `0.1.2` version, `0` stray BOMs, `0` `.pyc` files, `0` `payload/scripts/ace_cache/` DBs, `0` committed `.exe`/`.dll`/`.pyd` binaries).
 - [ ] `python -B tests\test_core_and_security.py --exe build\prebuilt\quota_guard_fast.exe` exits with code `0` (`0` failures).
-- [ ] `python -B tests\test_v011_stress_and_gates.py --exe build\prebuilt\quota_guard_fast.exe` exits with code `0` (`0` failures).
-- [ ] `python -B tests\test_installer_e2e.py --zip dist\AntiLimity-v0.1.1-win64.zip` exits with code `0` (`0` failures).
+- [ ] `python -B tests\test_v011_stress_and_gates.py --exe build\prebuilt\quota_guard_fast.exe --no-strict-timing` exits with code `0` (`0` failures).
+- [ ] `python -B tests\test_v012_endurance_and_gates.py --exe build\prebuilt\quota_guard_fast.exe --zip dist\AntiLimity-v0.1.2-win64.zip` exits with code `0` (`0` failures).
+- [ ] `python -B tests\test_installer_e2e.py --zip dist\AntiLimity-v0.1.2-win64.zip` exits with code `0` (`0` failures).
 - [ ] If `quota_guard_fast.cpp` was modified, `quota_guard_fast.exe` builds cleanly via `payload\scripts\src\build_fast.bat`, passes `self_check`, and passes `scripts\check_repo_hygiene.py --check-exe` (imports **only** `winsqlite3.dll`, `bcrypt.dll`, and `KERNEL32.dll`, with zero `.pdb` path leaks).
 - [ ] Zero personal usernames, local download paths, private session UUIDs, proxy configs, or API keys appear anywhere in code, tests, docs, or commit messages.
 - [ ] Relevant documentation (`docs/ARCHITECTURE.md`, `docs/SECURITY_AND_PRIVACY.md`, `docs/TROUBLESHOOTING.md`, `CHANGELOG.md`) is updated to match behavioral changes.

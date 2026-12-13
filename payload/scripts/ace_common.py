@@ -1,24 +1,31 @@
 #!/usr/bin/env python3
-"""Shared AntiLimity v0.1.1 (ACE) utilities: unified repo identity, source-aware
-directory filtering, fail-closed security helpers, file-level repo fingerprinting,
-handle-safe HotRepoCacheRegistry, hardened SQLite WAL + incremental vacuum,
-cache LRU pruning, portable vendor_py312/venv Tree-sitter loading,
-BufferedAceStatePool, symbol-body hashing, Virtual Context Handles (@h:xx),
-and strict UTF-8 byte clamping.
+"""Shared AntiLimity v0.1.2 (ACE) utilities: unified repo identity, source-aware
+directory filtering, fail-closed SEC-6..10 path security helpers, Win32
+ReadDirectoryChangesW directory watcher, fast file-level repo fingerprinting,
+ref-counted handle-safe HotRepoCacheRegistry, hardened SQLite WAL + incremental
+vacuum, cache LRU pruning, portable vendor_py312/venv Tree-sitter loading,
+per-conn locked BufferedAceStatePool, SHA-256/SHA-1 symbol-body hashing,
+Repo World Model 2.0, Virtual Context Handles (@h:xx), and strict UTF-8 byte clamping.
 """
 
 from __future__ import annotations
 
+import ast
 import atexit
 import collections
+import contextlib
+import ctypes
+from dataclasses import dataclass
 import hashlib
 import importlib
+import json
 import os
 import random
 import re
 import site
 import sqlite3
 import stat
+import struct
 import sys
 import tempfile
 import threading
@@ -26,10 +33,32 @@ import time
 import warnings
 import weakref
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterable, Iterator
 from urllib.parse import quote
 
-ACE_VERSION: str = "0.1.1"
+if os.name == "nt":
+    from ctypes import wintypes
+else:
+    wintypes = None  # type: ignore[assignment]
+
+ACE_VERSION: str = "0.1.2"
+
+# Canonical non-colliding HotRepoCacheRegistry slot keys (Fixes B2, B3)
+SLOT_REPO_WATCHER: str = "repo_watcher"           # Win32RepoWatcher instance
+SLOT_REPO_FP_SNAP: str = "repo_fp_snap"           # prefix f"{SLOT_REPO_FP_SNAP}:{skip_tag}" -> (watch_gen, head_gen, fp_sha1, files_tuple)
+SLOT_CONTRACT_CACHE: str = "contract_cache"       # ALWAYS internally thread-safe ContractCache
+SLOT_FTS_ENGINE: str = "fts_engine"               # AceFtsEngine
+SLOT_FTS: str = SLOT_FTS_ENGINE                   # Canonical alias for FTS engine slot
+SLOT_GRAPH_RO: str = "graph_ro"                   # Read-only graph handle slot
+SLOT_GRAPH_WATCH_PREFIX: str = "graph_watch_state"  # f"{SLOT_GRAPH_WATCH_PREFIX}:{db_key}" -> dict
+SLOT_EXT_ORACLE: str = "ext_oracle"               # ExternalTypeOracle instance
+SLOT_MANIFEST_DATA: str = "manifest_data"         # (watch_gen: int, repo_fp: str, mdata: dict)
+SLOT_MANIFEST_MD: str = "manifest_md"             # (watch_gen: int, repo_fp: str, req_mb: int, md_text: str)
+SLOT_MANIFEST_SNAP: str = "manifest_snap"         # Deprecated alias; if ever stored, strictly 4-tuple (watch_gen, repo_fp, req_mb, md_text)
+SLOT_VERIFY_GT: str = "verify_gt"                 # (watch_gen: int, repo_fp: str, gt_obj: Any)
+SLOT_WORLD_SNAP_META: str = "world_snap_meta"     # dict {watch_gen, head_gen, git_head, repo_fp, ...}
+
+WORLD_SNAPSHOT_MAX_BYTES: int = 2_800
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 
@@ -213,7 +242,7 @@ def has_unsafe_win_name_or_ads(rel_posix: str) -> bool:
         return True
     if ":" in rel_posix:
         return True
-    if rel_posix.startswith("\\\\") or rel_posix.startswith("//"):
+    if rel_posix.lstrip().replace("\\", "/").startswith("//"):
         return True
     parts = [seg for seg in re.split(r"[\\/]+", rel_posix) if seg]
     if not parts or all(seg == "." for seg in parts):
@@ -231,10 +260,113 @@ def has_unsafe_win_name_or_ads(rel_posix: str) -> bool:
     return False
 
 
-def find_git_root_fast(path: str | Path) -> str | None:
-    """Pure-Python upward .git walk (<0.05 ms; handles both .git dir and worktree .git file)."""
+_TILDE_USER_RE = re.compile(r"^~[A-Za-z0-9_.-]+(?:[\\/]|$)")
+
+
+def has_tilde_prefix(path_str: str) -> bool:
+    """True if path_str is '~' or starts with '~/', '~\\', or '~<user>/' / '~<user>\\'."""
+    if not isinstance(path_str, str):
+        return False
+    s = path_str.lstrip()
+    if not s or s[0] != "~":
+        return False
+    if s == "~" or s.startswith(("~/", "~\\")):
+        return True
+    return bool(_TILDE_USER_RE.match(s))
+
+
+def is_win_device_or_extended_path(path_str: str) -> bool:
+    """True if path_str starts with '\\\\?\\', '\\\\.\\', '//?/', '//./'."""
+    if not isinstance(path_str, str) or len(path_str) < 3:
+        return False
+    norm = path_str.lstrip().replace("\\", "/")
+    return norm.startswith(("//?/", "//./")) or norm in ("//?", "//.")
+
+
+def has_ntfs_ads(path_str: str) -> bool:
+    """True if path_str contains an NTFS Alternate Data Stream colon (allowing only leading 'X:' drive)."""
+    if not isinstance(path_str, str) or ":" not in path_str:
+        return False
+    rest = path_str
+    if (
+        len(rest) >= 2
+        and rest[1] == ":"
+        and rest[0].isascii()
+        and rest[0].isalpha()
+        and (len(rest) == 2 or rest[2] in ("\\", "/"))
+    ):
+        rest = rest[2:]
+    return ":" in rest
+
+
+def validate_safe_rel_or_abs_path(
+    path_str: str,
+    *,
+    allow_abs: bool = True,
+    reject_tilde: bool = True,
+) -> tuple[bool, str]:
+    """Fail-closed path validator rejecting control chars, NUL, tilde, NTFS ADS,
+    Win32 device/extended prefixes, UNC/mixed-slash UNC, '..' traversal, trailing dot/space,
+    and reserved Win32 names (CON/PRN/AUX/NUL/COM1-9/LPT1-9). Returns (True, '') or (False, reason).
+    """
+    if not isinstance(path_str, str) or not path_str.strip():
+        return False, "empty_path"
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in path_str):
+        return False, "control_char"
+    stripped = path_str.lstrip()
+    if is_win_device_or_extended_path(stripped):
+        return False, "win_device_or_extended_path"
+    if stripped.replace("\\", "/").startswith("//"):
+        return False, "unc_path"
+    if reject_tilde and has_tilde_prefix(stripped):
+        return False, "tilde_prefix"
+    if has_ntfs_ads(path_str):
+        return False, "ntfs_ads"
+
+    is_drive_abs = (
+        len(stripped) >= 2
+        and stripped[1] == ":"
+        and stripped[0].isascii()
+        and stripped[0].isalpha()
+        and (len(stripped) == 2 or stripped[2] in ("\\", "/"))
+    )
+    is_abs = is_drive_abs or stripped.startswith(("/", "\\"))
+    if is_abs and not allow_abs:
+        return False, "absolute_path_forbidden"
+
+    remainder = stripped[2:] if is_drive_abs else stripped
+    parts = [seg for seg in re.split(r"[\\/]+", remainder) if seg]
+    if not is_abs and (not parts or all(seg == "." for seg in parts)):
+        return False, "empty_path"
+    for seg in parts:
+        if seg == ".":
+            continue
+        if seg == "..":
+            return False, "path_traversal"
+        if seg.endswith(".") or seg.endswith(" "):
+            return False, "trailing_dot_or_space"
+        stem = seg.split(".", 1)[0].rstrip(" ").lower()
+        if stem in _WIN_RESERVED_STEMS:
+            return False, f"reserved_win_name:{stem}"
+    return True, ""
+
+
+def safe_abs_path_no_leading_dash(path_str: str | Path) -> str:
+    """Resolve absolute path and guarantee it never begins with '-' (prevents CLI/ffmpeg flag injection)."""
+    raw = os.fspath(path_str)
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("Empty path")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        raise ValueError("Path contains control characters")
+    resolved = os.path.abspath(raw)
+    if resolved.startswith("-"):
+        resolved = f".{os.sep}{resolved}"
+    return resolved
+
+
+def _find_git_root_from_real(real_path: str) -> str | None:
     try:
-        cur = Path(os.path.realpath(os.path.abspath(os.fspath(path))))
+        cur = Path(real_path)
         if cur.is_file():
             cur = cur.parent
         for _ in range(48):
@@ -248,6 +380,15 @@ def find_git_root_fast(path: str | Path) -> str | None:
     except OSError:
         pass
     return None
+
+
+def find_git_root_fast(path: str | Path) -> str | None:
+    """Pure-Python upward .git walk (<0.05 ms; handles both .git dir and worktree .git file)."""
+    try:
+        real_p = os.path.realpath(os.path.abspath(os.fspath(path)))
+    except OSError:
+        return None
+    return _find_git_root_from_real(real_p)
 
 
 def read_git_head_fast(repo_root: str | Path, *, short: bool = True) -> str:
@@ -409,7 +550,7 @@ def ace_repo_id(root: str | Path) -> tuple[str, str]:
             real_p = os.path.dirname(real_p)
     except OSError:
         real_p = os.path.abspath(raw_root)
-    git_top = find_git_root_fast(real_p)
+    git_top = _find_git_root_from_real(real_p)
     anchor = git_top if git_top else real_p
     canon = os.path.normcase(os.path.abspath(anchor)).rstrip("\\/")
     key_str = canon.replace("\\", "/")
@@ -425,6 +566,44 @@ def _is_subpath_norm(child_norm: str, parent_norm: str) -> bool:
     if c == p:
         return True
     return c.startswith(p + os.sep) or c.startswith(p + "/")
+
+
+_EPHEMERAL_ROOTS_LOCK = threading.Lock()
+_EPHEMERAL_ROOTS_CACHE_KEY: tuple[str, str, str, str] | None = None
+_EPHEMERAL_ROOTS_CACHE_VAL: frozenset[str] = frozenset()
+
+
+def _get_ephemeral_roots_cached() -> frozenset[str]:
+    global _EPHEMERAL_ROOTS_CACHE_KEY, _EPHEMERAL_ROOTS_CACHE_VAL
+    key = (
+        str(ACE_BRANCHES_DIR),
+        str(os.environ.get("TEMP", "") or "").strip(),
+        str(os.environ.get("TMP", "") or "").strip(),
+        str(os.environ.get("TMPDIR", "") or "").strip(),
+    )
+    if _EPHEMERAL_ROOTS_CACHE_KEY == key and _EPHEMERAL_ROOTS_CACHE_VAL:
+        return _EPHEMERAL_ROOTS_CACHE_VAL
+    with _EPHEMERAL_ROOTS_LOCK:
+        if _EPHEMERAL_ROOTS_CACHE_KEY == key and _EPHEMERAL_ROOTS_CACHE_VAL:
+            return _EPHEMERAL_ROOTS_CACHE_VAL
+        ephemeral_roots: set[str] = set()
+        raw_roots: list[str] = [key[0]]
+        try:
+            raw_roots.append(tempfile.gettempdir())
+        except Exception:
+            pass
+        for val in key[1:]:
+            if val:
+                raw_roots.append(val)
+        for rt in raw_roots:
+            ephemeral_roots.add(norm_path_key(rt))
+            try:
+                ephemeral_roots.add(norm_path_key(os.path.realpath(os.path.abspath(rt))))
+            except OSError:
+                pass
+        _EPHEMERAL_ROOTS_CACHE_KEY = key
+        _EPHEMERAL_ROOTS_CACHE_VAL = frozenset(ephemeral_roots)
+        return _EPHEMERAL_ROOTS_CACHE_VAL
 
 
 def is_ephemeral_repo_path(repo_root: str | Path) -> bool:
@@ -443,23 +622,7 @@ def is_ephemeral_repo_path(repo_root: str | Path) -> bool:
         if "ace_branches" in parts:
             return True
 
-    ephemeral_roots: set[str] = set()
-    raw_roots: list[str] = [str(ACE_BRANCHES_DIR)]
-    try:
-        raw_roots.append(tempfile.gettempdir())
-    except Exception:
-        pass
-    for env_k in ("TEMP", "TMP", "TMPDIR"):
-        val = str(os.environ.get(env_k, "") or "").strip()
-        if val:
-            raw_roots.append(val)
-    for rt in raw_roots:
-        ephemeral_roots.add(norm_path_key(rt))
-        try:
-            ephemeral_roots.add(norm_path_key(os.path.realpath(os.path.abspath(rt))))
-        except OSError:
-            pass
-
+    ephemeral_roots = _get_ephemeral_roots_cached()
     for cn in cand_norms:
         for er in ephemeral_roots:
             if _is_subpath_norm(cn, er):
@@ -502,8 +665,11 @@ class HotRepoCacheRegistry:
     """Thread-safe bounded LRU holding warm per-repo cache handles with an idle TTL reaper.
 
     Handle-safety invariants:
+      - Anchors repository keys via `ace_repo_id()` (Git-root unified across subdirs).
       - Never pins ephemeral temp or branch directories (`tempfile.gettempdir()`, `ace_branches`),
         preventing Windows `WinError 32` sharing violations on `shutil.rmtree`.
+      - Ref-counted `checkout(repo_root, slot)` defers closing evicted/expired/replaced handles
+        until active checkouts drop to zero (`0` cross-thread `sqlite3_close()` SIGSEGV).
       - Closes evicted/expired/replaced/invalidated handles strictly OUTSIDE the registry lock.
       - Lazy background daemon reaper automatically evicts & closes entries idle > `idle_ttl_sec`.
       - Automatic `atexit` cleanup registered via weakref.
@@ -522,7 +688,10 @@ class HotRepoCacheRegistry:
         self.allow_ephemeral = bool(allow_ephemeral)
         self._lock = threading.RLock()
         self._entries: collections.OrderedDict[str, _HotRepoEntry] = collections.OrderedDict()
+        self._raw_to_rk: dict[str, str] = {}
         self._slot_locks: dict[tuple[str, str], threading.RLock] = {}
+        self._in_use: dict[int, int] = {}
+        self._deferred_close: dict[int, Any] = {}
         self._stop_ev = threading.Event()
         self._reaper_thread: threading.Thread | None = None
         self._evictions = 0
@@ -535,6 +704,12 @@ class HotRepoCacheRegistry:
     def _repo_key(repo_root: str | Path) -> str:
         raw = os.fspath(repo_root)
         try:
+            _rid, canon = ace_repo_id(raw)
+            if canon:
+                return canon
+        except OSError:
+            pass
+        try:
             return norm_path_key(os.path.realpath(os.path.abspath(raw)))
         except OSError:
             return norm_path_key(raw)
@@ -543,6 +718,32 @@ class HotRepoCacheRegistry:
         if self.allow_ephemeral:
             return False
         return is_ephemeral_repo_path(repo_root)
+
+    def _record_raw_key_locked(self, raw_norm: str, rk: str) -> None:
+        if not raw_norm:
+            return
+        if len(self._raw_to_rk) > self.max_repos * 32:
+            self._raw_to_rk = {k: v for k, v in self._raw_to_rk.items() if v in self._entries}
+        self._raw_to_rk[raw_norm] = rk
+        self._raw_to_rk[rk] = rk
+
+    def _purge_raw_keys_locked(self, rk: str) -> None:
+        if not self._raw_to_rk:
+            return
+        stale = [k for k, v in self._raw_to_rk.items() if v == rk]
+        for k in stale:
+            self._raw_to_rk.pop(k, None)
+
+    def _resolve_pinned_key(self, repo_root: str | Path) -> tuple[str, str, bool]:
+        """Return (raw_norm, rk, skip_pin). Uses 0-syscall cache when `repo_root` is already pinned."""
+        raw_norm = norm_path_key(repo_root)
+        with self._lock:
+            cached_rk = self._raw_to_rk.get(raw_norm)
+            if cached_rk is not None and cached_rk in self._entries:
+                return raw_norm, cached_rk, False
+        if self._should_skip_pin(repo_root):
+            return raw_norm, "", True
+        return raw_norm, self._repo_key(repo_root), False
 
     def _ensure_reaper_started(self) -> None:
         # Caller holds self._lock
@@ -578,26 +779,40 @@ class HotRepoCacheRegistry:
                 self._slot_locks[sk] = lk
             return lk
 
+    def _schedule_close_locked(self, objs: Iterable[Any], ready_to_close: list[Any]) -> None:
+        """Caller holds self._lock. Defer closing objects that have active checkout() holders."""
+        for obj in objs:
+            if obj is None:
+                continue
+            oid = id(obj)
+            if self._in_use.get(oid, 0) > 0:
+                self._deferred_close[oid] = obj
+            else:
+                self._deferred_close.pop(oid, None)
+                ready_to_close.append(obj)
+
     def _pop_expired_locked(self, repo_key: str, now: float, to_close: list[Any]) -> bool:
         entry = self._entries.get(repo_key)
         if entry is not None and (now - entry.last_used) > self.idle_ttl_sec:
             self._entries.pop(repo_key, None)
-            to_close.extend(entry.slots.values())
+            self._purge_raw_keys_locked(repo_key)
+            self._schedule_close_locked(entry.slots.values(), to_close)
             self._reaped += 1
             return True
         return False
 
     def _evict_overflow_locked(self, to_close: list[Any]) -> None:
         while len(self._entries) > self.max_repos:
-            _old_k, old_entry = self._entries.popitem(last=False)
-            to_close.extend(old_entry.slots.values())
+            old_k, old_entry = self._entries.popitem(last=False)
+            self._purge_raw_keys_locked(old_k)
+            self._schedule_close_locked(old_entry.slots.values(), to_close)
             self._evictions += 1
 
     def get(self, repo_root: str | Path, slot: str, default: Any = None) -> Any:
         """Return cached value for (repo_root, slot) if pinned and within TTL, else `default`."""
-        if self._should_skip_pin(repo_root):
+        raw_norm, rk, skip_pin = self._resolve_pinned_key(repo_root)
+        if skip_pin:
             return default
-        rk = self._repo_key(repo_root)
         to_close: list[Any] = []
         now = time.monotonic()
         val = default
@@ -607,19 +822,60 @@ class HotRepoCacheRegistry:
                 if entry is not None:
                     entry.last_used = now
                     self._entries.move_to_end(rk)
+                    self._record_raw_key_locked(raw_norm, rk)
                     if slot in entry.slots:
                         val = entry.slots[slot]
         for obj in to_close:
             _close_slot_value(obj)
         return val
 
+    @contextlib.contextmanager
+    def checkout(self, repo_root: str | Path, slot: str) -> Iterator[Any]:
+        """Pin slot value against cross-thread close() during active query; defers close until refcount == 0."""
+        raw_norm, rk, skip_pin = self._resolve_pinned_key(repo_root)
+        if skip_pin:
+            yield None
+            return
+        to_close: list[Any] = []
+        now = time.monotonic()
+        val: Any = None
+        oid: int | None = None
+        with self._lock:
+            if not self._pop_expired_locked(rk, now, to_close):
+                entry = self._entries.get(rk)
+                if entry is not None:
+                    entry.last_used = now
+                    self._entries.move_to_end(rk)
+                    self._record_raw_key_locked(raw_norm, rk)
+                    if slot in entry.slots:
+                        val = entry.slots[slot]
+                        if val is not None:
+                            oid = id(val)
+                            self._in_use[oid] = self._in_use.get(oid, 0) + 1
+        for obj in to_close:
+            _close_slot_value(obj)
+        try:
+            yield val
+        finally:
+            if oid is not None:
+                deferred_obj: Any = None
+                with self._lock:
+                    cnt = self._in_use.get(oid, 0) - 1
+                    if cnt > 0:
+                        self._in_use[oid] = cnt
+                    else:
+                        self._in_use.pop(oid, None)
+                        deferred_obj = self._deferred_close.pop(oid, None)
+                if deferred_obj is not None:
+                    _close_slot_value(deferred_obj)
+
     def set(self, repo_root: str | Path, slot: str, value: Any) -> bool:
         """Pin `value` under (repo_root, slot). Returns False without pinning for ephemeral paths."""
-        if self._should_skip_pin(repo_root):
+        raw_norm, rk, skip_pin = self._resolve_pinned_key(repo_root)
+        if skip_pin:
             with self._lock:
                 self._ephemeral_skips += 1
             return False
-        rk = self._repo_key(repo_root)
         to_close: list[Any] = []
         now = time.monotonic()
         with self._lock:
@@ -633,8 +889,11 @@ class HotRepoCacheRegistry:
                 self._entries.move_to_end(rk)
                 old_val = entry.slots.get(slot)
                 if old_val is not None and old_val is not value:
-                    to_close.append(old_val)
+                    self._schedule_close_locked((old_val,), to_close)
+            if value is not None:
+                self._deferred_close.pop(id(value), None)
             entry.slots[slot] = value
+            self._record_raw_key_locked(raw_norm, rk)
             self._evict_overflow_locked(to_close)
             self._ensure_reaper_started()
         for obj in to_close:
@@ -647,12 +906,12 @@ class HotRepoCacheRegistry:
         For ephemeral temp/branch paths, calls `factory()` and returns the result WITHOUT
         pinning it in the registry so callers/GC release OS handles immediately.
         """
-        if self._should_skip_pin(repo_root):
+        raw_norm, rk, skip_pin = self._resolve_pinned_key(repo_root)
+        if skip_pin:
             with self._lock:
                 self._ephemeral_skips += 1
             return factory()
 
-        rk = self._repo_key(repo_root)
         to_close: list[Any] = []
         now = time.monotonic()
         with self._lock:
@@ -661,6 +920,7 @@ class HotRepoCacheRegistry:
                 if entry is not None and slot in entry.slots:
                     entry.last_used = now
                     self._entries.move_to_end(rk)
+                    self._record_raw_key_locked(raw_norm, rk)
                     return entry.slots[slot]
         for obj in to_close:
             _close_slot_value(obj)
@@ -675,6 +935,7 @@ class HotRepoCacheRegistry:
                     if entry is not None and slot in entry.slots:
                         entry.last_used = now
                         self._entries.move_to_end(rk)
+                        self._record_raw_key_locked(raw_norm, rk)
                         return entry.slots[slot]
             for obj in to_close:
                 _close_slot_value(obj)
@@ -694,8 +955,11 @@ class HotRepoCacheRegistry:
                     self._entries.move_to_end(rk)
                     old_val = entry.slots.get(slot)
                     if old_val is not None and old_val is not created:
-                        to_close.append(old_val)
+                        self._schedule_close_locked((old_val,), to_close)
+                if created is not None:
+                    self._deferred_close.pop(id(created), None)
                 entry.slots[slot] = created
+                self._record_raw_key_locked(raw_norm, rk)
                 self._evict_overflow_locked(to_close)
                 self._ensure_reaper_started()
             for obj in to_close:
@@ -708,23 +972,37 @@ class HotRepoCacheRegistry:
         removed = 0
         with self._lock:
             if repo_root is None:
-                removed = len(self._entries)
-                for entry in self._entries.values():
-                    to_close.extend(entry.slots.values())
-                self._entries.clear()
+                if slot is None:
+                    removed = len(self._entries)
+                    for entry in self._entries.values():
+                        self._schedule_close_locked(entry.slots.values(), to_close)
+                    self._entries.clear()
+                    self._raw_to_rk.clear()
+                else:
+                    for rk in list(self._entries.keys()):
+                        entry = self._entries.get(rk)
+                        if entry is not None and slot in entry.slots:
+                            self._schedule_close_locked((entry.slots.pop(slot),), to_close)
+                            removed += 1
+                            if not entry.slots:
+                                self._entries.pop(rk, None)
+                                self._purge_raw_keys_locked(rk)
             else:
-                rk = self._repo_key(repo_root)
+                raw_norm = norm_path_key(repo_root)
+                rk = self._raw_to_rk.get(raw_norm) or self._repo_key(repo_root)
                 entry = self._entries.get(rk)
                 if entry is not None:
                     if slot is None:
                         self._entries.pop(rk, None)
-                        to_close.extend(entry.slots.values())
+                        self._purge_raw_keys_locked(rk)
+                        self._schedule_close_locked(entry.slots.values(), to_close)
                         removed = 1
                     elif slot in entry.slots:
-                        to_close.append(entry.slots.pop(slot))
+                        self._schedule_close_locked((entry.slots.pop(slot),), to_close)
                         removed = 1
                         if not entry.slots:
                             self._entries.pop(rk, None)
+                            self._purge_raw_keys_locked(rk)
         for obj in to_close:
             _close_slot_value(obj)
         return removed
@@ -741,7 +1019,8 @@ class HotRepoCacheRegistry:
             for rk in evicted_keys:
                 entry = self._entries.pop(rk, None)
                 if entry is not None:
-                    to_close.extend(entry.slots.values())
+                    self._purge_raw_keys_locked(rk)
+                    self._schedule_close_locked(entry.slots.values(), to_close)
                     self._reaped += 1
         for obj in to_close:
             _close_slot_value(obj)
@@ -757,9 +1036,15 @@ class HotRepoCacheRegistry:
         with self._lock:
             closed_repos = len(self._entries)
             for entry in self._entries.values():
-                to_close.extend(entry.slots.values())
+                self._schedule_close_locked(entry.slots.values(), to_close)
             self._entries.clear()
+            self._raw_to_rk.clear()
             self._slot_locks.clear()
+            for oid in list(self._deferred_close.keys()):
+                if self._in_use.get(oid, 0) <= 0:
+                    obj = self._deferred_close.pop(oid, None)
+                    if obj is not None:
+                        to_close.append(obj)
         for obj in to_close:
             _close_slot_value(obj)
         return closed_repos
@@ -775,6 +1060,8 @@ class HotRepoCacheRegistry:
                 "evictions": self._evictions,
                 "reaped": self._reaped,
                 "ephemeral_skips": self._ephemeral_skips,
+                "in_use": len(self._in_use),
+                "deferred_close": len(self._deferred_close),
             }
 
 
@@ -789,6 +1076,936 @@ def get_hot_repo_registry() -> HotRepoCacheRegistry:
         if _HOT_REPO_REGISTRY is None:
             _HOT_REPO_REGISTRY = HotRepoCacheRegistry(max_repos=8, idle_ttl_sec=180.0)
         return _HOT_REPO_REGISTRY
+
+
+# ---------------------------------------------------------------------------
+# Win32 ReadDirectoryChangesW Repo Watcher & Fast Repo Fingerprint
+# ---------------------------------------------------------------------------
+_WIN32_FILE_LIST_DIRECTORY = 0x0001
+_WIN32_FILE_SHARE_ALL = 0x00000007
+_WIN32_OPEN_EXISTING = 3
+_WIN32_DIR_FLAGS = 0x42000000  # FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED
+_WIN32_NOTIFY_FILTER = 0x0000005B  # FILE_NAME | DIR_NAME | SIZE | LAST_WRITE | CREATION
+_WIN32_INFINITE = 0xFFFFFFFF
+_WIN32_WAIT_OBJECT_0 = 0x00000000
+_WIN32_ERROR_OPERATION_ABORTED = 995
+_WIN32_ERROR_NOTIFY_ENUM_DIR = 1022
+_WIN32_ERROR_NOT_FOUND = 1168
+_WIN32_INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+_WIN32_K32_LOCK = threading.Lock()
+_WIN32_K32: Any = None
+_WIN32_K32_INIT_DONE = False
+
+if os.name == "nt":
+    class _Win32Overlapped(ctypes.Structure):
+        _fields_ = [
+            ("Internal", ctypes.c_size_t),
+            ("InternalHigh", ctypes.c_size_t),
+            ("Offset", wintypes.DWORD),
+            ("OffsetHigh", wintypes.DWORD),
+            ("hEvent", wintypes.HANDLE),
+        ]
+else:
+    _Win32Overlapped = None  # type: ignore[assignment,misc]
+
+
+def _get_win32_k32() -> Any:
+    """Lazily load private kernel32.dll handle with explicit 64-bit Win32 signatures."""
+    global _WIN32_K32, _WIN32_K32_INIT_DONE
+    if _WIN32_K32_INIT_DONE:
+        return _WIN32_K32
+    with _WIN32_K32_LOCK:
+        if _WIN32_K32_INIT_DONE:
+            return _WIN32_K32
+        if os.name != "nt" or wintypes is None:
+            _WIN32_K32 = None
+            _WIN32_K32_INIT_DONE = True
+            return None
+        try:
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.CreateFileW.argtypes = [
+                wintypes.LPCWSTR,
+                wintypes.DWORD,
+                wintypes.DWORD,
+                wintypes.LPVOID,
+                wintypes.DWORD,
+                wintypes.DWORD,
+                wintypes.HANDLE,
+            ]
+            k32.CreateFileW.restype = wintypes.HANDLE
+
+            k32.CreateEventW.argtypes = [
+                wintypes.LPVOID,
+                wintypes.BOOL,
+                wintypes.BOOL,
+                wintypes.LPCWSTR,
+            ]
+            k32.CreateEventW.restype = wintypes.HANDLE
+
+            k32.SetEvent.argtypes = [wintypes.HANDLE]
+            k32.SetEvent.restype = wintypes.BOOL
+
+            k32.ResetEvent.argtypes = [wintypes.HANDLE]
+            k32.ResetEvent.restype = wintypes.BOOL
+
+            k32.ReadDirectoryChangesW.argtypes = [
+                wintypes.HANDLE,
+                wintypes.LPVOID,
+                wintypes.DWORD,
+                wintypes.BOOL,
+                wintypes.DWORD,
+                ctypes.POINTER(wintypes.DWORD),
+                wintypes.LPVOID,
+                wintypes.LPVOID,
+            ]
+            k32.ReadDirectoryChangesW.restype = wintypes.BOOL
+
+            k32.WaitForMultipleObjects.argtypes = [
+                wintypes.DWORD,
+                ctypes.POINTER(wintypes.HANDLE),
+                wintypes.BOOL,
+                wintypes.DWORD,
+            ]
+            k32.WaitForMultipleObjects.restype = wintypes.DWORD
+
+            k32.CancelIoEx.argtypes = [wintypes.HANDLE, wintypes.LPVOID]
+            k32.CancelIoEx.restype = wintypes.BOOL
+
+            k32.GetOverlappedResult.argtypes = [
+                wintypes.HANDLE,
+                wintypes.LPVOID,
+                ctypes.POINTER(wintypes.DWORD),
+                wintypes.BOOL,
+            ]
+            k32.GetOverlappedResult.restype = wintypes.BOOL
+
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+            k32.CloseHandle.restype = wintypes.BOOL
+
+            _WIN32_K32 = k32
+        except Exception:
+            _WIN32_K32 = None
+        _WIN32_K32_INIT_DONE = True
+        return _WIN32_K32
+
+
+_ACTIVE_WATCHERS_LOCK = threading.Lock()
+_ACTIVE_WATCHERS: "weakref.WeakSet[Win32RepoWatcher]" = weakref.WeakSet()
+
+
+def _atexit_close_active_watchers() -> None:
+    with _ACTIVE_WATCHERS_LOCK:
+        watchers = list(_ACTIVE_WATCHERS)
+    for w in watchers:
+        try:
+            w.close()
+        except Exception:
+            pass
+
+
+atexit.register(_atexit_close_active_watchers)
+
+
+def _normalize_watch_rel(raw_rel: str, repo_root: str = "") -> str:
+    s = str(raw_rel or "").strip()
+    if not s:
+        return ""
+    if repo_root and os.path.isabs(s):
+        try:
+            s = os.path.relpath(s, repo_root)
+        except ValueError:
+            pass
+    s = s.replace("\\", "/")
+    while s.startswith("./"):
+        s = s[2:]
+    s = s.strip("/")
+    if s in ("", ".") or s.startswith("../"):
+        return ""
+    return s
+
+
+@dataclass(frozen=True)
+class WatchDelta:
+    watch_active: bool
+    clean: bool
+    needs_full_rescan: bool
+    gen: int
+    git_head_gen: int
+    dirty_rels: tuple[str, ...]
+
+
+class Win32RepoWatcher:
+    """Zero-dependency ctypes kernel32 ReadDirectoryChangesW overlapped watcher.
+
+    Invariants:
+      - Zero startup race: `start()` waits until the first ReadDirectoryChangesW call is armed.
+      - Zero WinError 32: `close()` signals h_stop -> CancelIoEx -> GetOverlappedResult(..., True)
+        -> thread join -> CloseHandle(hdir, h_io, h_stop) in < 5 ms.
+      - Never watches ephemeral/temp/branch paths unless explicit `allow_ephemeral=True`.
+      - Canonical filtering: `.git/` reacts ONLY to HEAD/packed-refs/refs/heads/*/refs/tags/*
+        (bumps `git_head_gen`); ignored build/VCS dirs via `should_skip_dir` do not bump `gen`.
+      - Overflow & dir-rename fallback sets `_overflow_gen = _gen` -> `needs_full_rescan=True`.
+    """
+
+    def __init__(
+        self,
+        repo_root: str | Path,
+        *,
+        allow_ephemeral: bool = False,
+        buffer_size: int = 65536,
+    ) -> None:
+        self._repo_root = os.path.abspath(os.fspath(repo_root))
+        self._allow_ephemeral = bool(allow_ephemeral)
+        self._buf_size = max(256, min(65536, int(buffer_size)))
+        self._lock = threading.Lock()
+        self._lifecycle_lock = threading.Lock()
+        self._handle_lock = threading.Lock()
+        self._ready_ev = threading.Event()
+        self._active = False
+        self._closed = False
+        self._stop_requested = False
+        self._gen = 0
+        self._git_head_gen = 0
+        self._overflow_gen = 0
+        self._overflow_count = 0
+        self._ring_evicted_gen = 0
+        self._ring: collections.deque[tuple[int, str]] = collections.deque(maxlen=4096)
+        self._known_dirs: set[str] = set()
+        self._hdir: Any = None
+        self._h_io: Any = None
+        self._h_stop: Any = None
+        self._buf: Any = None
+        self._ov: Any = None
+        self._thread: threading.Thread | None = None
+        self._last_error: int = 0
+        with _ACTIVE_WATCHERS_LOCK:
+            _ACTIVE_WATCHERS.add(self)
+
+    @property
+    def repo_root(self) -> str:
+        return self._repo_root
+
+    @property
+    def watch_active(self) -> bool:
+        with self._lock:
+            return bool(self._active)
+
+    def _close_dir_handle_locked(self) -> None:
+        k32 = _get_win32_k32()
+        with self._handle_lock:
+            hd = self._hdir
+            self._hdir = None
+        if hd is not None and hd != _WIN32_INVALID_HANDLE_VALUE and k32 is not None:
+            try:
+                k32.CloseHandle(hd)
+            except Exception:
+                pass
+
+    def _close_all_handles_locked(self) -> None:
+        k32 = _get_win32_k32()
+        with self._handle_lock:
+            hd = self._hdir
+            h_io = self._h_io
+            h_stop = self._h_stop
+            self._hdir = None
+            self._h_io = None
+            self._h_stop = None
+        if k32 is None:
+            return
+        for h in (hd, h_io, h_stop):
+            if h is not None and h != 0 and h != _WIN32_INVALID_HANDLE_VALUE:
+                try:
+                    k32.CloseHandle(h)
+                except Exception:
+                    pass
+
+    def start(self, wait_ready_sec: float = 0.2) -> bool:
+        """Open directory handle and arm ReadDirectoryChangesW; waits until armed."""
+        with self._lifecycle_lock:
+            if self._closed:
+                return False
+            with self._lock:
+                if self._active:
+                    return True
+            if os.name != "nt" or _Win32Overlapped is None:
+                return False
+            if not self._allow_ephemeral and is_ephemeral_repo_path(self._repo_root):
+                return False
+            if not os.path.isdir(self._repo_root):
+                return False
+            k32 = _get_win32_k32()
+            if k32 is None:
+                return False
+
+            open_path = self._repo_root
+            if len(open_path) >= 240 and not open_path.startswith("\\\\?\\"):
+                open_path = "\\\\?\\" + open_path
+
+            hdir = k32.CreateFileW(
+                open_path,
+                _WIN32_FILE_LIST_DIRECTORY,
+                _WIN32_FILE_SHARE_ALL,
+                None,
+                _WIN32_OPEN_EXISTING,
+                _WIN32_DIR_FLAGS,
+                None,
+            )
+            if not hdir or hdir == _WIN32_INVALID_HANDLE_VALUE:
+                self._last_error = ctypes.get_last_error()
+                return False
+
+            h_io = k32.CreateEventW(None, True, False, None)
+            h_stop = k32.CreateEventW(None, True, False, None)
+            if not h_io or not h_stop:
+                self._last_error = ctypes.get_last_error()
+                with self._handle_lock:
+                    self._hdir = hdir
+                    self._h_io = h_io or None
+                    self._h_stop = h_stop or None
+                self._close_all_handles_locked()
+                return False
+
+            with self._handle_lock:
+                self._hdir = hdir
+                self._h_io = h_io
+                self._h_stop = h_stop
+            self._buf = ctypes.create_string_buffer(self._buf_size)
+            self._ov = _Win32Overlapped()
+            self._ov.hEvent = h_io
+            self._stop_requested = False
+            self._ready_ev.clear()
+
+            th = threading.Thread(
+                target=self._watch_loop,
+                name=f"ace-win32-watch-{os.path.basename(self._repo_root)[:16]}",
+                daemon=True,
+            )
+            self._thread = th
+            th.start()
+
+        self._ready_ev.wait(timeout=max(0.01, float(wait_ready_sec)))
+        with self._lock:
+            active = bool(self._active)
+        if not active:
+            self.close()
+            return False
+        return True
+
+    def _record_overflow(self) -> None:
+        with self._lock:
+            self._gen += 1
+            self._overflow_gen = self._gen
+            self._overflow_count += 1
+
+    def _handle_fs_events(self, raw_events: list[tuple[int, str]]) -> None:
+        if not raw_events:
+            return
+        n = len(raw_events)
+        head_bumped = False
+        dir_overflow = False
+        valid_rels: list[str] = []
+
+        # Pre-normalize for lookahead rename pairing
+        norm_events: list[tuple[int, str, list[str]]] = []
+        for action, raw_rel in raw_events:
+            rel = _normalize_watch_rel(raw_rel)
+            if not rel:
+                continue
+            parts = [p for p in rel.split("/") if p]
+            if not parts:
+                continue
+            norm_events.append((action, rel, parts))
+
+        m = len(norm_events)
+        for idx, (action, rel, parts) in enumerate(norm_events):
+            if parts[0].lower() == ".git":
+                low = rel.lower()
+                if not low.endswith(".lock") and (
+                    low == ".git/head"
+                    or low == ".git/packed-refs"
+                    or low.startswith(".git/refs/heads/")
+                    or low.startswith(".git/refs/tags/")
+                ):
+                    head_bumped = True
+                continue
+
+            rel_parts_lower: tuple[str, ...] = ()
+            skipped = False
+            for seg in parts[:-1]:
+                if should_skip_dir(seg, rel_parts_lower):
+                    skipped = True
+                    break
+                rel_parts_lower = rel_parts_lower + (seg.lower(),)
+            if skipped:
+                continue
+
+            last_seg = parts[-1]
+            full_p = os.path.join(self._repo_root, *parts)
+            if should_skip_dir(last_seg, rel_parts_lower):
+                if not os.path.isfile(full_p):
+                    continue
+
+            # Track ancestor directories so future deletes/renames of dotted dirs trigger fallback
+            if len(parts) > 1 and len(self._known_dirs) < 4096:
+                acc = parts[0].lower()
+                self._known_dirs.add(acc)
+                for seg in parts[1:-1]:
+                    acc = f"{acc}/{seg.lower()}"
+                    self._known_dirs.add(acc)
+
+            rel_low = rel.lower()
+
+            if action == 3:  # FILE_ACTION_MODIFIED
+                if os.path.isdir(full_p):
+                    if len(self._known_dirs) < 4096:
+                        self._known_dirs.add(rel_low)
+                    continue
+                valid_rels.append(rel)
+                continue
+
+            if action == 1:  # FILE_ACTION_ADDED
+                if os.path.isdir(full_p):
+                    if len(self._known_dirs) < 4096:
+                        self._known_dirs.add(rel_low)
+                    continue
+                valid_rels.append(rel)
+                continue
+
+            if action in (2, 4, 5):  # REMOVED, RENAMED_OLD_NAME, RENAMED_NEW_NAME
+                is_dir_evt = False
+                if action == 5:
+                    if os.path.isdir(full_p):
+                        is_dir_evt = True
+                        if len(self._known_dirs) < 4096:
+                            self._known_dirs.add(rel_low)
+                    elif os.path.isfile(full_p):
+                        is_dir_evt = False
+                    elif rel_low in self._known_dirs or "." not in last_seg:
+                        is_dir_evt = True
+                elif action == 4:
+                    paired_new_is_file = False
+                    paired_new_is_dir = False
+                    if idx + 1 < m and norm_events[idx + 1][0] == 5:
+                        next_parts = norm_events[idx + 1][2]
+                        next_full = os.path.join(self._repo_root, *next_parts)
+                        if os.path.isfile(next_full):
+                            paired_new_is_file = True
+                        elif os.path.isdir(next_full):
+                            paired_new_is_dir = True
+                    if paired_new_is_dir:
+                        is_dir_evt = True
+                    elif paired_new_is_file:
+                        is_dir_evt = False
+                    elif rel_low in self._known_dirs or "." not in last_seg:
+                        is_dir_evt = True
+                    self._known_dirs.discard(rel_low)
+                else:  # action == 2 (REMOVED)
+                    if rel_low in self._known_dirs or "." not in last_seg:
+                        is_dir_evt = True
+                    self._known_dirs.discard(rel_low)
+
+                if is_dir_evt:
+                    dir_overflow = True
+                else:
+                    valid_rels.append(rel)
+                continue
+
+            valid_rels.append(rel)
+
+        if not head_bumped and not dir_overflow and not valid_rels:
+            return
+
+        with self._lock:
+            if head_bumped:
+                self._git_head_gen += 1
+            if dir_overflow:
+                self._gen += 1
+                self._overflow_gen = self._gen
+                self._overflow_count += 1
+            for rel in valid_rels:
+                self._gen += 1
+                if self._ring.maxlen is not None and len(self._ring) >= self._ring.maxlen:
+                    ev_gen, _ = self._ring.popleft()
+                    if ev_gen > self._ring_evicted_gen:
+                        self._ring_evicted_gen = ev_gen
+                self._ring.append((self._gen, rel))
+
+    def _watch_loop(self) -> None:
+        k32 = _get_win32_k32()
+        with self._handle_lock:
+            hdir = self._hdir
+            h_io = self._h_io
+            h_stop = self._h_stop
+        buf = self._buf
+        ov = self._ov
+        if k32 is None or hdir is None or h_io is None or h_stop is None or buf is None or ov is None:
+            self._ready_ev.set()
+            return
+
+        handles = (wintypes.HANDLE * 2)(h_io, h_stop)
+        first_arm = True
+        try:
+            while not self._stop_requested:
+                k32.ResetEvent(h_io)
+                ov.Internal = 0
+                ov.InternalHigh = 0
+                ov.Offset = 0
+                ov.OffsetHigh = 0
+                ov.hEvent = h_io
+
+                ok = k32.ReadDirectoryChangesW(
+                    hdir,
+                    buf,
+                    self._buf_size,
+                    True,
+                    _WIN32_NOTIFY_FILTER,
+                    None,
+                    ctypes.byref(ov),
+                    None,
+                )
+                if not ok:
+                    err = ctypes.get_last_error()
+                    self._last_error = err
+                    if err == _WIN32_ERROR_NOTIFY_ENUM_DIR and not first_arm:
+                        self._record_overflow()
+                        continue
+                    with self._lock:
+                        self._active = False
+                    if first_arm:
+                        self._ready_ev.set()
+                        first_arm = False
+                    break
+
+                if first_arm:
+                    with self._lock:
+                        self._active = True
+                        if self._gen == 0:
+                            self._gen = 1
+                    self._ready_ev.set()
+                    first_arm = False
+
+                wait_rc = k32.WaitForMultipleObjects(2, handles, False, _WIN32_INFINITE)
+                if wait_rc == (_WIN32_WAIT_OBJECT_0 + 1):
+                    # h_stop signaled: cancel pending overlapped I/O and wait until kernel releases buf/ov
+                    cancel_ok = k32.CancelIoEx(hdir, ctypes.byref(ov))
+                    cancel_err = 0 if cancel_ok else ctypes.get_last_error()
+                    br = wintypes.DWORD(0)
+                    wait_flag = bool(cancel_ok or cancel_err == _WIN32_ERROR_NOT_FOUND)
+                    k32.GetOverlappedResult(hdir, ctypes.byref(ov), ctypes.byref(br), wait_flag)
+                    break
+
+                if wait_rc == _WIN32_WAIT_OBJECT_0:
+                    br = wintypes.DWORD(0)
+                    gor_ok = k32.GetOverlappedResult(hdir, ctypes.byref(ov), ctypes.byref(br), False)
+                    if self._stop_requested:
+                        break
+                    if not gor_ok:
+                        err = ctypes.get_last_error()
+                        self._last_error = err
+                        if err == _WIN32_ERROR_OPERATION_ABORTED:
+                            break
+                        if err == _WIN32_ERROR_NOTIFY_ENUM_DIR:
+                            self._record_overflow()
+                            continue
+                        with self._lock:
+                            self._active = False
+                        break
+
+                    nbytes = int(br.value)
+                    if nbytes <= 0:
+                        self._record_overflow()
+                        continue
+
+                    data = buf.raw[:nbytes]
+                    raw_events: list[tuple[int, str]] = []
+                    off = 0
+                    while off + 12 <= nbytes:
+                        next_off, action, name_len = struct.unpack_from("<III", data, off)
+                        name_end = off + 12 + name_len
+                        if name_end <= nbytes and name_len > 0:
+                            raw_name = data[off + 12 : name_end].decode("utf-16-le", errors="replace")
+                            raw_events.append((int(action), raw_name))
+                        if next_off == 0 or next_off < 12 or off + next_off > nbytes:
+                            break
+                        off += next_off
+
+                    if raw_events:
+                        try:
+                            self._handle_fs_events(raw_events)
+                        except Exception:
+                            self._record_overflow()
+                    continue
+
+                # Unexpected WaitForMultipleObjects return -> cancel cleanly and deactivate
+                cancel_ok = k32.CancelIoEx(hdir, ctypes.byref(ov))
+                cancel_err = 0 if cancel_ok else ctypes.get_last_error()
+                br = wintypes.DWORD(0)
+                k32.GetOverlappedResult(
+                    hdir,
+                    ctypes.byref(ov),
+                    ctypes.byref(br),
+                    bool(cancel_ok or cancel_err == _WIN32_ERROR_NOT_FOUND),
+                )
+                self._last_error = ctypes.get_last_error()
+                with self._lock:
+                    self._active = False
+                break
+        finally:
+            with self._lock:
+                self._active = False
+            if first_arm:
+                self._ready_ev.set()
+            if not self._stop_requested:
+                # Release directory handle immediately on unexpected exit
+                self._close_dir_handle_locked()
+
+    def current_gen(self) -> tuple[int, int]:
+        """Return (gen, git_head_gen) sequence counters."""
+        with self._lock:
+            return self._gen, self._git_head_gen
+
+    def poll_since(self, since_seq: int, since_head_seq: int = 0, max_dirty: int = 32) -> WatchDelta:
+        """Compute delta since `(since_seq, since_head_seq)`."""
+        s_seq = int(since_seq or 0)
+        s_hseq = int(since_head_seq or 0)
+        cap = max(1, int(max_dirty))
+        with self._lock:
+            active = bool(self._active)
+            cur_gen = self._gen
+            cur_hgen = self._git_head_gen
+            if not active:
+                return WatchDelta(
+                    watch_active=False,
+                    clean=False,
+                    needs_full_rescan=True,
+                    gen=cur_gen,
+                    git_head_gen=cur_hgen,
+                    dirty_rels=(),
+                )
+            if (
+                s_seq <= 0
+                or s_seq > cur_gen
+                or self._overflow_gen > s_seq
+                or self._ring_evicted_gen > s_seq
+            ):
+                return WatchDelta(
+                    watch_active=True,
+                    clean=False,
+                    needs_full_rescan=True,
+                    gen=cur_gen,
+                    git_head_gen=cur_hgen,
+                    dirty_rels=(),
+                )
+            if cur_gen == s_seq:
+                return WatchDelta(
+                    watch_active=True,
+                    clean=(cur_hgen == s_hseq),
+                    needs_full_rescan=False,
+                    gen=cur_gen,
+                    git_head_gen=cur_hgen,
+                    dirty_rels=(),
+                )
+
+            seen: set[str] = set()
+            dirty: list[str] = []
+            exceeded = False
+            for ev_gen, rel in self._ring:
+                if ev_gen <= s_seq:
+                    continue
+                if rel not in seen:
+                    seen.add(rel)
+                    dirty.append(rel)
+                    if len(dirty) > cap:
+                        exceeded = True
+                        break
+            if exceeded:
+                return WatchDelta(
+                    watch_active=True,
+                    clean=False,
+                    needs_full_rescan=True,
+                    gen=cur_gen,
+                    git_head_gen=cur_hgen,
+                    dirty_rels=tuple(dirty[:cap]),
+                )
+            return WatchDelta(
+                watch_active=True,
+                clean=False,
+                needs_full_rescan=False,
+                gen=cur_gen,
+                git_head_gen=cur_hgen,
+                dirty_rels=tuple(dirty),
+            )
+
+    def mark_paths_dirty(self, rel_paths: list[str] | tuple[str, ...] = ()) -> int:
+        """Manually inject dirty paths (or trigger full-rescan overflow when empty)."""
+        with self._lock:
+            if not rel_paths:
+                self._gen += 1
+                self._overflow_gen = self._gen
+                return self._gen
+            added = 0
+            for raw_rp in rel_paths:
+                rel = _normalize_watch_rel(raw_rp, self._repo_root)
+                if not rel:
+                    continue
+                self._gen += 1
+                if self._ring.maxlen is not None and len(self._ring) >= self._ring.maxlen:
+                    ev_gen, _ = self._ring.popleft()
+                    if ev_gen > self._ring_evicted_gen:
+                        self._ring_evicted_gen = ev_gen
+                self._ring.append((self._gen, rel))
+                added += 1
+            if added == 0:
+                self._gen += 1
+                self._overflow_gen = self._gen
+            return self._gen
+
+    def close(self) -> None:
+        """Idempotently cancel pending I/O, join worker thread, and close all Win32 handles (< 5 ms)."""
+        with self._lifecycle_lock:
+            if self._closed:
+                return
+            self._closed = True
+            self._stop_requested = True
+            with self._lock:
+                self._active = False
+            with self._handle_lock:
+                h_stop = self._h_stop
+            th = self._thread
+
+        k32 = _get_win32_k32()
+        if h_stop is not None and h_stop != 0 and h_stop != _WIN32_INVALID_HANDLE_VALUE and k32 is not None:
+            try:
+                k32.SetEvent(h_stop)
+            except Exception:
+                pass
+        if th is not None and th.is_alive() and threading.current_thread() is not th:
+            th.join(timeout=1.0)
+            if th.is_alive() and k32 is not None:
+                with self._handle_lock:
+                    hd = self._hdir
+                if hd is not None and hd != _WIN32_INVALID_HANDLE_VALUE:
+                    try:
+                        k32.CancelIoEx(hd, None)
+                    except Exception:
+                        pass
+                th.join(timeout=0.5)
+        self._close_all_handles_locked()
+        self._buf = None
+        self._ov = None
+
+
+RepoWatcher = Win32RepoWatcher
+
+
+class _WatchStartFailed(Exception):
+    pass
+
+
+def _atexit_close_watch_manager(mgr_ref: "weakref.ReferenceType[RepoWatchManager]") -> None:
+    mgr = mgr_ref()
+    if mgr is not None:
+        try:
+            mgr.close_all()
+        except Exception:
+            pass
+
+
+class RepoWatchManager:
+    """Thin facade coordinating per-repo Win32RepoWatcher lifecycle via HotRepoCacheRegistry."""
+
+    def __init__(self, registry: HotRepoCacheRegistry | None = None, *, register_atexit: bool = True) -> None:
+        self._registry = registry
+        if register_atexit:
+            atexit.register(_atexit_close_watch_manager, weakref.ref(self))
+
+    def _reg(self) -> HotRepoCacheRegistry:
+        return self._registry if self._registry is not None else get_hot_repo_registry()
+
+    def get_watcher(self, repo_root: str | Path) -> Win32RepoWatcher | None:
+        if os.name != "nt" or not repo_root:
+            return None
+        reg = self._reg()
+        # 0-syscall warm fast path when already pinned in HotRepoCacheRegistry
+        fast_existing = reg.get(repo_root, SLOT_REPO_WATCHER)
+        if fast_existing is not None and fast_existing.watch_active:
+            return fast_existing
+
+        if is_ephemeral_repo_path(repo_root):
+            return None
+        try:
+            _rid, canon_root = ace_repo_id(repo_root)
+        except OSError:
+            return None
+        if not canon_root or is_ephemeral_repo_path(canon_root) or not os.path.isdir(canon_root):
+            return None
+
+        existing = reg.get(canon_root, SLOT_REPO_WATCHER)
+        if existing is not None:
+            if existing.watch_active:
+                return existing
+            reg.invalidate(canon_root, slot=SLOT_REPO_WATCHER)
+
+        def _factory() -> Win32RepoWatcher:
+            w = Win32RepoWatcher(canon_root, allow_ephemeral=False)
+            if not w.start():
+                w.close()
+                raise _WatchStartFailed()
+            return w
+
+        try:
+            w = reg.get_or_create(canon_root, SLOT_REPO_WATCHER, _factory)
+        except _WatchStartFailed:
+            return None
+        if w is not None and not w.watch_active:
+            reg.invalidate(canon_root, slot=SLOT_REPO_WATCHER)
+            return None
+        return w
+
+    def release_watcher(self, repo_root: str | Path) -> bool:
+        if not repo_root:
+            return False
+        return self._reg().invalidate(repo_root, slot=SLOT_REPO_WATCHER) > 0
+
+    def unwatch(self, repo_root: str | Path) -> bool:
+        """Explicitly stop watching `repo_root` and release its Win32 handle."""
+        return self.release_watcher(repo_root)
+
+    def get_dirty_paths(
+        self,
+        repo_root: str | Path,
+        since_seq: int,
+        since_head_seq: int = 0,
+        max_dirty: int = 32,
+    ) -> WatchDelta:
+        w = self.get_watcher(repo_root)
+        if w is None:
+            return WatchDelta(
+                watch_active=False,
+                clean=False,
+                needs_full_rescan=True,
+                gen=0,
+                git_head_gen=0,
+                dirty_rels=(),
+            )
+        return w.poll_since(since_seq, since_head_seq=since_head_seq, max_dirty=max_dirty)
+
+    def notify_changed(
+        self,
+        repo_root: str | Path,
+        rel_paths: list[str] | tuple[str, ...] = (),
+    ) -> None:
+        if not repo_root or is_ephemeral_repo_path(repo_root):
+            return
+        w = self._reg().get(repo_root, SLOT_REPO_WATCHER)
+        if w is not None and w.watch_active:
+            w.mark_paths_dirty(rel_paths)
+
+    def close_all(self) -> int:
+        return self._reg().invalidate(None, slot=SLOT_REPO_WATCHER)
+
+    def shutdown_all(self) -> int:
+        """Stop all active repo watchers and release all directory handles."""
+        return self.close_all()
+
+
+_WATCH_MGR_LOCK = threading.Lock()
+_WATCH_MGR: RepoWatchManager | None = None
+
+
+def get_repo_watch_manager() -> RepoWatchManager:
+    global _WATCH_MGR
+    with _WATCH_MGR_LOCK:
+        if _WATCH_MGR is None:
+            _WATCH_MGR = RepoWatchManager()
+        return _WATCH_MGR
+
+
+def get_repo_watcher(repo_root: str | Path) -> Win32RepoWatcher | None:
+    return get_repo_watch_manager().get_watcher(repo_root)
+
+
+def release_repo_watcher(repo_root: str | Path) -> bool:
+    return get_repo_watch_manager().release_watcher(repo_root)
+
+
+def unwatch(repo_root: str | Path) -> bool:
+    return release_repo_watcher(repo_root)
+
+
+def shutdown_all_watchers() -> int:
+    return get_repo_watch_manager().shutdown_all()
+
+
+def get_dirty_paths(
+    repo_root: str | Path,
+    since_seq: int,
+    since_head_seq: int = 0,
+    max_dirty: int = 32,
+) -> WatchDelta:
+    return get_repo_watch_manager().get_dirty_paths(
+        repo_root,
+        since_seq,
+        since_head_seq=since_head_seq,
+        max_dirty=max_dirty,
+    )
+
+
+def notify_repo_paths_changed(
+    repo_root: str | Path,
+    rel_paths: list[str] | tuple[str, ...] = (),
+) -> None:
+    get_repo_watch_manager().notify_changed(repo_root, rel_paths=rel_paths)
+
+
+def get_fast_repo_fingerprint(
+    repo_root: str | Path,
+    skip_fn: Callable[[str, tuple[str, ...]], bool] | None = should_skip_dir,
+) -> tuple[str, list[tuple[str, int, int]]]:
+    """Watcher-accelerated drop-in for `compute_repo_fingerprint()`.
+
+    Returns exact same `(fp_sha1, walked_files)` 2-tuple. On non-ephemeral repos with an
+    active Win32RepoWatcher and clean delta, returns cached snapshot in < 0.05 ms with
+    0 `os.scandir` and 0 `os.path.realpath` syscalls; falls back transparently to
+    `compute_repo_fingerprint()` on miss, dirty event, or ephemeral/non-Windows paths.
+    """
+    if not repo_root:
+        return hashlib.sha1(b"").hexdigest(), []
+
+    if skip_fn is should_skip_dir:
+        skip_tag = "default"
+    elif skip_fn is None:
+        skip_tag = "none"
+    else:
+        fn_name = getattr(skip_fn, "__name__", "custom") or "custom"
+        skip_tag = f"{fn_name}_{id(skip_fn):x}" if fn_name == "<lambda>" else fn_name
+
+    # Fast 0-syscall check if watcher & fingerprint are already pinned
+    watcher = get_repo_watcher(repo_root)
+    reg = get_hot_repo_registry()
+    if watcher is not None:
+        req_norm = norm_path_key(repo_root)
+        canon_norm = norm_path_key(watcher.repo_root)
+        if req_norm == canon_norm:
+            slot_key = f"{SLOT_REPO_FP_SNAP}:{skip_tag}"
+        else:
+            sub_tag = hashlib.sha1(req_norm.encode("utf-8", errors="replace")).hexdigest()[:8]
+            slot_key = f"{SLOT_REPO_FP_SNAP}:{skip_tag}:{sub_tag}"
+
+        cached = reg.get(repo_root, slot_key)
+        if isinstance(cached, tuple) and len(cached) == 4:
+            c_gen, c_hgen, c_fp, c_files = cached
+            delta = watcher.poll_since(int(c_gen), int(c_hgen))
+            if delta.watch_active and delta.clean:
+                return str(c_fp), list(c_files)
+        # Arm / capture gen BEFORE scanning so concurrent edits invalidate on next call
+        gen_before, hgen_before = watcher.current_gen()
+        fp_sha1, walked_files = compute_repo_fingerprint(repo_root, skip_fn=skip_fn)
+        reg.set(repo_root, slot_key, (gen_before, hgen_before, fp_sha1, tuple(walked_files)))
+        return fp_sha1, walked_files
+
+    return compute_repo_fingerprint(repo_root, skip_fn=skip_fn)
 
 
 _SQLITE_INIT_REGISTRY_LOCK = threading.Lock()
@@ -1307,6 +2524,16 @@ def sha1_text_normalized(text: str) -> str:
     return hashlib.sha1(norm.encode("utf-8", errors="replace")).hexdigest()[:16]
 
 
+def sha256_text_normalized(text: str, *, full: bool = False) -> str:
+    """Stable SHA-256 of symbol body ignoring CRLF/LF differences and trailing whitespace.
+
+    Returns 16-hex compact prefix by default, or full 64-hex digest when full=True.
+    """
+    norm = "\n".join(ln.rstrip() for ln in text.replace("\r\n", "\n").replace("\r", "\n").splitlines()).strip()
+    digest = hashlib.sha256(norm.encode("utf-8", errors="replace")).hexdigest()
+    return digest if full else digest[:16]
+
+
 def ensure_ace_state_schema(con: sqlite3.Connection) -> None:
     """Idempotently create ACE state tables (repo_knowledge, repo_world_snapshots, ace_branches, ace_handles)."""
     schema_sql = """
@@ -1331,6 +2558,7 @@ def ensure_ace_state_schema(con: sqlite3.Connection) -> None:
             norm_path TEXT NOT NULL,
             symbol_name TEXT NOT NULL DEFAULT '',
             body_sha1 TEXT NOT NULL DEFAULT '',
+            body_sha256 TEXT NOT NULL DEFAULT '',
             file_mtime_ns INTEGER NOT NULL DEFAULT 0,
             file_size INTEGER NOT NULL DEFAULT -1
         );
@@ -1359,6 +2587,9 @@ def ensure_ace_state_schema(con: sqlite3.Connection) -> None:
             summary_md TEXT NOT NULL,
             top_hubs_json TEXT NOT NULL DEFAULT '[]',
             recipes_json TEXT NOT NULL DEFAULT '[]',
+            tests_for_json TEXT NOT NULL DEFAULT '{}',
+            modules_json TEXT NOT NULL DEFAULT '[]',
+            invariants_json TEXT NOT NULL DEFAULT '[]',
             updated_at REAL NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_rws_updated ON repo_world_snapshots(updated_at DESC);
@@ -1426,9 +2657,24 @@ def ensure_ace_state_schema(con: sqlite3.Connection) -> None:
             cols = {r[1] for r in con.execute("PRAGMA table_info(ace_branches)").fetchall()}
             if "verify_patch_sha256" not in cols:
                 con.execute("ALTER TABLE ace_branches ADD COLUMN verify_patch_sha256 TEXT NOT NULL DEFAULT ''")
+            rka_cols = {r[1] for r in con.execute("PRAGMA table_info(repo_knowledge_anchors)").fetchall()}
+            if rka_cols and "body_sha256" not in rka_cols:
+                con.execute("ALTER TABLE repo_knowledge_anchors ADD COLUMN body_sha256 TEXT NOT NULL DEFAULT ''")
             rws_cols = {r[1] for r in con.execute("PRAGMA table_info(repo_world_snapshots)").fetchall()}
-            if "repo_fp" not in rws_cols:
-                con.execute("ALTER TABLE repo_world_snapshots ADD COLUMN repo_fp TEXT NOT NULL DEFAULT ''")
+            if rws_cols:
+                for col_name, col_def in (
+                    ("repo_fp", "TEXT NOT NULL DEFAULT ''"),
+                    ("tests_for_json", "TEXT NOT NULL DEFAULT '{}'"),
+                    ("modules_json", "TEXT NOT NULL DEFAULT '[]'"),
+                    ("invariants_json", "TEXT NOT NULL DEFAULT '[]'"),
+                ):
+                    if col_name not in rws_cols:
+                        con.execute(f"ALTER TABLE repo_world_snapshots ADD COLUMN {col_name} {col_def}")
+            has_fm = con.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='file_mutations'"
+            ).fetchone()
+            if has_fm:
+                con.execute("CREATE INDEX IF NOT EXISTS idx_fm_ns ON file_mutations(mutated_at_ns DESC)")
             hcols = _migrate_handles_schema(con)
             db_key = _sqlite_db_cache_key(con)
             if db_key:
@@ -1445,6 +2691,1003 @@ def ensure_ace_state_schema(con: sqlite3.Connection) -> None:
 
 # Backward-compatible alias preserved for existing callers
 ensure_ace_state_v6_schema = ensure_ace_state_schema
+
+
+# ---------------------------------------------------------------------------
+# Repo World Model 2.0 (Single Source of Truth — Eliminates B4 [WORLD_DRIFT])
+# ---------------------------------------------------------------------------
+_CAMEL_SPLIT_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+_WORLD_KIND_PRIOR: dict[str, float] = {
+    "invariant": 1.35,
+    "hotspot": 1.25,
+    "contract": 1.20,
+    "decision": 1.15,
+    "recipe": 1.10,
+    "fact": 1.00,
+}
+
+
+def _tokenize_world_query(text: str) -> list[str]:
+    """Extract lowercase search tokens (including CamelCase & snake_case sub-tokens)."""
+    raw = str(text or "").strip()
+    if not raw:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for part in re.split(r"[^A-Za-z0-9_]+", raw):
+        if len(part) < 2:
+            continue
+        low = part.lower()
+        if low not in seen:
+            seen.add(low)
+            out.append(low)
+        for sub in _CAMEL_SPLIT_RE.split(part):
+            for piece in sub.split("_"):
+                pl = piece.lower()
+                if len(pl) >= 2 and pl not in seen:
+                    seen.add(pl)
+                    out.append(pl)
+    return out[:24]
+
+
+def _score_world_text(text: str, query_tokens: list[str], query_low: str) -> float:
+    """Deterministic BM25-like overlap + exact substring score for task-scoped ranking."""
+    if not query_tokens:
+        return 1.0
+    hay = str(text or "").lower()
+    if not hay:
+        return 0.0
+    hay_tokens = set(_tokenize_world_query(hay))
+    score = 0.0
+    if query_low and len(query_low) >= 3 and query_low in hay:
+        score += 4.0
+    for tok in query_tokens:
+        if tok in hay_tokens:
+            score += 2.0
+        elif tok in hay:
+            score += 1.0
+    if score <= 0.0:
+        return 0.0
+    # Mild length normalization so concise relevant items outrank noisy blobs
+    norm_denom = 1.0 + 0.15 * max(0.0, (len(hay_tokens) / 24.0) - 1.0)
+    return score / norm_denom
+
+
+def _sha_hashes_match(cur_hash: str, rec_hash: str) -> bool:
+    """Compare full 64-hex or compact 16-hex hashes cleanly."""
+    a = str(cur_hash or "").strip().lower()
+    b = str(rec_hash or "").strip().lower()
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    if len(a) >= 16 and len(b) >= 16:
+        return a.startswith(b) or b.startswith(a)
+    return False
+
+
+def extract_symbol_hash_from_contract(
+    cdict: dict[str, Any] | None,
+    symbol_name: str,
+) -> tuple[str, str]:
+    """Lookup cached `(body_sha256, body_sha1)` from a contract dict with 0 extra disk parses."""
+    if not isinstance(cdict, dict) or not symbol_name:
+        return "", ""
+    sym = symbol_name.strip()
+    if not sym:
+        return "", ""
+    sym_l = sym.lower()
+
+    def _match_entry(names: tuple[str, ...], entry: dict[str, Any]) -> tuple[str, str] | None:
+        for nm in names:
+            if not nm:
+                continue
+            nl = nm.lower()
+            if nl == sym_l or nl.endswith("." + sym_l) or nl.endswith("::" + sym_l):
+                s256 = str(entry.get("body_sha256") or "")
+                s1 = str(entry.get("body_sha1") or "")
+                if s256 or s1:
+                    return s256, s1
+        return None
+
+    for cls in (cdict.get("classes") or []):
+        if not isinstance(cls, dict):
+            continue
+        c_name = str(cls.get("name") or "")
+        c_qual = str(cls.get("qualname") or "")
+        hit = _match_entry((c_name, c_qual), cls)
+        if hit is not None:
+            return hit
+        for m in (cls.get("methods") or []):
+            if not isinstance(m, dict):
+                continue
+            m_name = str(m.get("name") or "")
+            m_qual = f"{c_qual}.{m_name}" if c_qual else m_name
+            m_short = f"{c_name}.{m_name}" if c_name else m_name
+            hit = _match_entry((m_name, m_qual, m_short), m)
+            if hit is not None:
+                return hit
+
+    for fn in (cdict.get("functions") or []):
+        if not isinstance(fn, dict):
+            continue
+        hit = _match_entry((str(fn.get("name") or ""), str(fn.get("qualname") or "")), fn)
+        if hit is not None:
+            return hit
+
+    glsl = cdict.get("glsl")
+    if isinstance(glsl, dict):
+        for fn in (glsl.get("functions") or []):
+            if not isinstance(fn, dict):
+                continue
+            hit = _match_entry((str(fn.get("name") or ""), str(fn.get("qualname") or "")), fn)
+            if hit is not None:
+                return hit
+
+    return "", ""
+
+
+def _extract_symbol_hashes_from_file(abs_path: str, symbol_name: str) -> tuple[str, str, bool]:
+    """Compute `(body_sha256, body_sha1, found)` directly from source file when contract cache lacks hashes."""
+    sym = str(symbol_name or "").strip()
+    if not sym or not abs_path or not os.path.isfile(abs_path):
+        return "", "", False
+    try:
+        text = Path(abs_path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return "", "", False
+
+    lines = text.splitlines()
+    ext = os.path.splitext(abs_path)[1].lower()
+    sym_l = sym.lower()
+
+    if ext in _PY_EXTS:
+        try:
+            tree = ast.parse(text)
+        except SyntaxError:
+            tree = None
+        if tree is not None:
+            candidates: list[tuple[int, int, int]] = []  # (priority, start_line, end_line)
+
+            def _visit(node: ast.AST, prefix: str = "") -> None:
+                for child in ast.iter_child_nodes(node):
+                    if isinstance(child, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                        cname = child.name
+                        qual = f"{prefix}.{cname}" if prefix else cname
+                        s_ln = int(getattr(child, "lineno", 0) or 0)
+                        e_ln = int(getattr(child, "end_lineno", s_ln) or s_ln)
+                        ql = qual.lower()
+                        cl = cname.lower()
+                        if ql == sym_l:
+                            candidates.append((0, s_ln, e_ln))
+                        elif cl == sym_l:
+                            candidates.append((1, s_ln, e_ln))
+                        elif ql.endswith("." + sym_l):
+                            candidates.append((2, s_ln, e_ln))
+                        _visit(child, qual)
+
+            _visit(tree)
+            if candidates:
+                candidates.sort(key=lambda item: (item[0], item[1]))
+                _prio, s_ln, e_ln = candidates[0]
+                body = "\n".join(lines[max(0, s_ln - 1) : min(len(lines), max(e_ln, s_ln))])
+                return sha256_text_normalized(body), sha1_text_normalized(body), True
+            return "", "", False
+
+    # Generic brace/declaration fallback for non-Python languages
+    short_sym = sym.rsplit(".", 1)[-1].rsplit("::", 1)[-1]
+    decl_rx = re.compile(
+        rf"\b(?:class|interface|enum|struct|record|trait|fn|func|function|def|void|int|float|double|bool|boolean|auto|public|private|protected|static|async|export)\b[^\n]*\b{re.escape(short_sym)}\b"
+    )
+    fallback_rx = re.compile(rf"^\s*[\w:<>\[\],*\s&]*\b{re.escape(short_sym)}\s*\(")
+    for idx, ln in enumerate(lines):
+        if decl_rx.search(ln) or fallback_rx.search(ln):
+            # Walk forward matching braces if present
+            depth = 0
+            saw_brace = False
+            end_idx = idx
+            for j in range(idx, min(len(lines), idx + 400)):
+                line_j = lines[j]
+                if "{" in line_j:
+                    depth += line_j.count("{")
+                    saw_brace = True
+                if "}" in line_j:
+                    depth -= line_j.count("}")
+                end_idx = j
+                if saw_brace and depth <= 0:
+                    break
+                if not saw_brace and j > idx + 3 and ";" in line_j:
+                    break
+            body = "\n".join(lines[idx : end_idx + 1])
+            return sha256_text_normalized(body), sha1_text_normalized(body), True
+
+    return "", "", False
+
+
+def _lookup_contract_for_rel(contract_cache: Any, rel_path: str) -> dict[str, Any] | None:
+    if contract_cache is None or not rel_path:
+        return None
+    mem_fn = getattr(contract_cache, "get_cached_contract_mem", None)
+    if callable(mem_fn):
+        try:
+            cdict = mem_fn(rel_path)
+            if isinstance(cdict, dict) and cdict:
+                return cdict
+        except Exception:
+            pass
+    get_fn = getattr(contract_cache, "get_contract", None)
+    if callable(get_fn):
+        try:
+            res = get_fn(rel_path)
+            if isinstance(res, tuple) and res and isinstance(res[0], dict):
+                return res[0]
+            if isinstance(res, dict):
+                return res
+        except Exception:
+            pass
+    return None
+
+
+def _verify_single_anchor(
+    repo_root: str,
+    rel_path: str,
+    norm_path: str,
+    symbol_name: str,
+    rec_sha256: str,
+    rec_sha1: str,
+    rec_mtime_ns: int,
+    rec_size: int,
+    *,
+    mutations: dict[str, int] | None = None,
+    verified_at_ns: int = 0,
+    contract_cache: Any = None,
+) -> tuple[bool, str]:
+    """Verify per-symbol SHA-256 (or SHA-1 legacy fallback) freshness for one anchor.
+
+    Returns (is_fresh, stale_reason).
+    """
+    abs_p = norm_path if (norm_path and os.path.isabs(norm_path)) else os.path.abspath(os.path.join(repo_root, rel_path))
+    if not rel_path and norm_path:
+        try:
+            rel_path = os.path.relpath(abs_p, repo_root).replace("\\", "/")
+        except ValueError:
+            rel_path = norm_path.replace("\\", "/")
+    try:
+        st = os.stat(abs_p)
+    except OSError:
+        return False, f"{rel_path or abs_p}(missing)"
+
+    np_key = norm_path or norm_path_key(abs_p)
+    has_stat_baseline = (rec_mtime_ns > 0 and rec_size >= 0)
+    mut_after = bool(mutations and verified_at_ns > 0 and mutations.get(np_key, 0) > verified_at_ns)
+    file_changed = (not has_stat_baseline) or (st.st_mtime_ns != rec_mtime_ns) or (st.st_size != rec_size) or mut_after
+
+    if not file_changed:
+        return True, ""
+
+    if symbol_name and (rec_sha256 or rec_sha1):
+        cur_s256 = ""
+        cur_s1 = ""
+        found_sym = False
+        cdict = _lookup_contract_for_rel(contract_cache, rel_path)
+        if cdict is not None:
+            cur_s256, cur_s1 = extract_symbol_hash_from_contract(cdict, symbol_name)
+            if (rec_sha256 and cur_s256) or (not rec_sha256 and rec_sha1 and cur_s1):
+                found_sym = True
+        if not found_sym:
+            cur_s256, cur_s1, found_sym = _extract_symbol_hashes_from_file(abs_p, symbol_name)
+        if not found_sym:
+            return False, f"{rel_path}::{symbol_name}(missing)"
+        if rec_sha256:
+            if _sha_hashes_match(cur_s256, rec_sha256):
+                return True, ""
+            return False, f"{rel_path}::{symbol_name}(sha256_changed)"
+        if rec_sha1:
+            if _sha_hashes_match(cur_s1, rec_sha1):
+                return True, ""
+            return False, f"{rel_path}::{symbol_name}(sha1_changed)"
+
+    if not has_stat_baseline and not symbol_name and not rec_sha256 and not rec_sha1:
+        # Anchor only references file existence without hash/stat baseline -> file exists
+        return True, ""
+
+    return False, rel_path or abs_p
+
+
+def _normalize_invariants_for_store(
+    canon_root: str,
+    invariants: list[dict[str, Any]] | None,
+) -> list[dict[str, Any]] | None:
+    if invariants is None:
+        return None
+    out: list[dict[str, Any]] = []
+    for raw in invariants:
+        if not isinstance(raw, dict):
+            continue
+        item = dict(raw)
+        rel_p = str(item.get("rel_path") or item.get("file") or "").strip().replace("\\", "/")
+        sym = str(item.get("symbol_name") or item.get("symbol") or "").strip()
+        if rel_p:
+            item["rel_path"] = rel_p
+            abs_p = rel_p if os.path.isabs(rel_p) else os.path.abspath(os.path.join(canon_root, rel_p))
+            if os.path.isfile(abs_p):
+                try:
+                    st = os.stat(abs_p)
+                    if not item.get("file_mtime_ns"):
+                        item["file_mtime_ns"] = int(st.st_mtime_ns)
+                    if item.get("file_size") is None or int(item.get("file_size", -1)) < 0:
+                        item["file_size"] = int(st.st_size)
+                except OSError:
+                    pass
+                if sym and not item.get("body_sha256"):
+                    s256, s1, found = _extract_symbol_hashes_from_file(abs_p, sym)
+                    if found:
+                        item["body_sha256"] = s256
+                        if not item.get("body_sha1"):
+                            item["body_sha1"] = s1
+        if sym:
+            item["symbol_name"] = sym
+        out.append(item)
+    return out
+
+
+def upsert_repo_world_snapshot(
+    repo_root: str | Path,
+    *,
+    summary_md: str = "",
+    top_hubs: list[Any] | None = None,
+    recipes: list[str] | None = None,
+    tests_for: dict[str, list[str]] | None = None,
+    modules: list[dict[str, Any]] | None = None,
+    invariants: list[dict[str, Any]] | None = None,
+    git_head: str = "",
+    repo_fp: str = "",
+    state_db_path: str | Path | None = None,
+    source_action: str = "",
+) -> bool:
+    """Canonical Repo World Model 2.0 upsert (single source of truth; eliminates B4 [WORLD_DRIFT]).
+
+    - Normalizes `git_head` to canonical 12-char lowercase (`read_git_head_fast(canon_root, short=True)`).
+    - Computes canonical `repo_fp` using `get_fast_repo_fingerprint(canon_root, skip_fn=should_skip_dir)`.
+    - Preserves existing non-empty sections when a caller passes None/empty.
+    - Skips SQLite write when (git_head, repo_fp) and content already match (`0 ms` noop).
+    """
+    if not repo_root:
+        return False
+    has_any_payload = bool(
+        (summary_md and str(summary_md).strip())
+        or top_hubs
+        or recipes
+        or tests_for
+        or modules
+        or invariants
+    )
+    if not has_any_payload:
+        return False
+
+    repo_id, canon_root = ace_repo_id(repo_root)
+    if git_head and str(git_head).strip():
+        g_head = str(git_head).strip().lower()[:12]
+    else:
+        g_head = read_git_head_fast(canon_root, short=True)
+
+    if os.path.isdir(canon_root):
+        r_fp, _ = get_fast_repo_fingerprint(canon_root, skip_fn=should_skip_dir)
+    else:
+        r_fp = str(repo_fp or "").strip()
+
+    s_md_in = _truncate_utf8_head(str(summary_md), WORLD_SNAPSHOT_MAX_BYTES, prefer_newline=True) if summary_md else ""
+    invs_norm = _normalize_invariants_for_store(canon_root, invariants) if invariants else None
+
+    top_hubs_j_in = json.dumps(top_hubs, ensure_ascii=False, separators=(",", ":")) if top_hubs else ""
+    recipes_j_in = json.dumps(recipes, ensure_ascii=False, separators=(",", ":")) if recipes else ""
+    tests_for_j_in = json.dumps(tests_for, ensure_ascii=False, separators=(",", ":")) if tests_for else ""
+    modules_j_in = json.dumps(modules, ensure_ascii=False, separators=(",", ":")) if modules else ""
+    invariants_j_in = json.dumps(invs_norm, ensure_ascii=False, separators=(",", ":")) if invs_norm else ""
+
+    sdb = Path(state_db_path) if state_db_path is not None else ACE_STATE_DB
+    db_key = norm_path_key(sdb)
+    can_pin = (not is_ephemeral_repo_path(canon_root)) and (not is_ephemeral_repo_path(sdb))
+
+    w_gen, w_hgen = (0, 0)
+    if can_pin:
+        watcher = get_repo_watcher(canon_root)
+        if watcher is not None:
+            w_gen, w_hgen = watcher.current_gen()
+        cached_meta = get_hot_repo_registry().get(canon_root, SLOT_WORLD_SNAP_META)
+        if (
+            isinstance(cached_meta, dict)
+            and cached_meta.get("db_key") == db_key
+            and cached_meta.get("git_head") == g_head
+            and cached_meta.get("repo_fp") == r_fp
+            and sdb.is_file()
+        ):
+            sec_h = cached_meta.get("section_hashes")
+            if isinstance(sec_h, dict):
+                incoming = {
+                    "summary_md": s_md_in,
+                    "top_hubs_json": top_hubs_j_in,
+                    "recipes_json": recipes_j_in,
+                    "tests_for_json": tests_for_j_in,
+                    "modules_json": modules_j_in,
+                    "invariants_json": invariants_j_in,
+                }
+                all_unchanged = True
+                for fld, val in incoming.items():
+                    if val:
+                        hv = hashlib.sha1(val.encode("utf-8", errors="replace")).hexdigest()[:16]
+                        if sec_h.get(fld) != hv:
+                            all_unchanged = False
+                            break
+                if all_unchanged:
+                    return True
+
+    try:
+        con = open_sqlite_wal(sdb, init_wal=True, timeout=5.0)
+        try:
+            ensure_ace_state_schema(con)
+            existing = con.execute(
+                "SELECT repo_root, git_head, repo_fp, summary_md, top_hubs_json, recipes_json, "
+                "       tests_for_json, modules_json, invariants_json "
+                "FROM repo_world_snapshots WHERE repo_id=?",
+                (repo_id,),
+            ).fetchone()
+
+            if existing is not None:
+                ex_root, ex_head, ex_fp, ex_md, ex_hubs, ex_rec, ex_tf, ex_mod, ex_inv = existing
+                final_md = s_md_in if s_md_in else str(ex_md or "")
+                final_hubs = top_hubs_j_in if top_hubs_j_in else (str(ex_hubs or "[]") if ex_hubs else "[]")
+                final_rec = recipes_j_in if recipes_j_in else (str(ex_rec or "[]") if ex_rec else "[]")
+                final_tf = tests_for_j_in if tests_for_j_in else (str(ex_tf or "{}") if ex_tf else "{}")
+                final_mod = modules_j_in if modules_j_in else (str(ex_mod or "[]") if ex_mod else "[]")
+                final_inv = invariants_j_in if invariants_j_in else (str(ex_inv or "[]") if ex_inv else "[]")
+
+                unchanged = (
+                    str(ex_root or "") == canon_root
+                    and str(ex_head or "") == g_head
+                    and str(ex_fp or "") == r_fp
+                    and str(ex_md or "") == final_md
+                    and str(ex_hubs or "[]") == final_hubs
+                    and str(ex_rec or "[]") == final_rec
+                    and str(ex_tf or "{}") == final_tf
+                    and str(ex_mod or "[]") == final_mod
+                    and str(ex_inv or "[]") == final_inv
+                )
+            else:
+                final_md = s_md_in
+                final_hubs = top_hubs_j_in or "[]"
+                final_rec = recipes_j_in or "[]"
+                final_tf = tests_for_j_in or "{}"
+                final_mod = modules_j_in or "[]"
+                final_inv = invariants_j_in or "[]"
+                unchanged = False
+
+            if not unchanged:
+                now_ts = time.time()
+                sqlite_write_immediate(
+                    con,
+                    sdb,
+                    lambda: con.execute(
+                        "INSERT INTO repo_world_snapshots("
+                        "  repo_id, repo_root, git_head, repo_fp, summary_md, "
+                        "  top_hubs_json, recipes_json, tests_for_json, modules_json, invariants_json, updated_at"
+                        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                        "ON CONFLICT(repo_id) DO UPDATE SET "
+                        "  repo_root=excluded.repo_root, "
+                        "  git_head=excluded.git_head, "
+                        "  repo_fp=excluded.repo_fp, "
+                        "  summary_md=excluded.summary_md, "
+                        "  top_hubs_json=excluded.top_hubs_json, "
+                        "  recipes_json=excluded.recipes_json, "
+                        "  tests_for_json=excluded.tests_for_json, "
+                        "  modules_json=excluded.modules_json, "
+                        "  invariants_json=excluded.invariants_json, "
+                        "  updated_at=excluded.updated_at",
+                        (
+                            repo_id,
+                            canon_root,
+                            g_head,
+                            r_fp,
+                            final_md,
+                            final_hubs,
+                            final_rec,
+                            final_tf,
+                            final_mod,
+                            final_inv,
+                            now_ts,
+                        ),
+                    ),
+                )
+
+            if can_pin:
+                sec_hashes = {
+                    k: hashlib.sha1(v.encode("utf-8", errors="replace")).hexdigest()[:16]
+                    for k, v in (
+                        ("summary_md", final_md),
+                        ("top_hubs_json", final_hubs),
+                        ("recipes_json", final_rec),
+                        ("tests_for_json", final_tf),
+                        ("modules_json", final_mod),
+                        ("invariants_json", final_inv),
+                    )
+                }
+                get_hot_repo_registry().set(
+                    canon_root,
+                    SLOT_WORLD_SNAP_META,
+                    {
+                        "watch_gen": w_gen,
+                        "head_gen": w_hgen,
+                        "git_head": g_head,
+                        "repo_fp": r_fp,
+                        "db_key": db_key,
+                        "section_hashes": sec_hashes,
+                        "source_action": str(source_action or ""),
+                    },
+                )
+            return True
+        finally:
+            con.close()
+    except Exception:
+        return False
+
+
+def _json_loads_safe(raw: Any, default: Any) -> Any:
+    if raw is None or raw == "":
+        return default
+    if isinstance(raw, type(default)):
+        return raw
+    try:
+        parsed = json.loads(str(raw))
+        return parsed if isinstance(parsed, type(default)) else default
+    except Exception:
+        return default
+
+
+def _format_hub_line(hub: Any) -> str:
+    if isinstance(hub, dict):
+        p = str(hub.get("rel_path") or hub.get("path") or hub.get("name") or hub.get("symbol") or "").strip()
+        pr = hub.get("pagerank", hub.get("score"))
+        indeg = hub.get("in_deg", hub.get("in_degree"))
+        extra: list[str] = []
+        if pr is not None:
+            try:
+                extra.append(f"pr={float(pr):.2f}")
+            except Exception:
+                pass
+        if indeg is not None:
+            extra.append(f"in={indeg}")
+        suffix = f" ({', '.join(extra)})" if extra else ""
+        return f"- {p}{suffix}" if p else ""
+    s = str(hub or "").strip()
+    return f"- {s}" if s else ""
+
+
+def _format_module_line(mod: Any) -> str:
+    if isinstance(mod, dict):
+        nm = str(mod.get("name") or mod.get("path") or mod.get("root") or "").strip()
+        fc = mod.get("files", mod.get("file_count"))
+        eps = mod.get("entrypoints") or mod.get("top_hubs") or []
+        parts: list[str] = []
+        if fc is not None:
+            parts.append(f"{fc}f")
+        if isinstance(eps, list) and eps:
+            ep_s = ", ".join(str(x) for x in eps[:3])
+            parts.append(f"key: {ep_s}")
+        meta_s = f" ({'; '.join(parts)})" if parts else ""
+        return f"- {nm}{meta_s}" if nm else ""
+    s = str(mod or "").strip()
+    return f"- {s}" if s else ""
+
+
+def query_world_model(
+    repo_root: str | Path,
+    query: str = "",
+    max_bytes: int = 9_200,
+    *,
+    state_db_path: str | Path | None = None,
+    contract_cache: Any = None,
+    pool: "BufferedAceStatePool | None" = None,
+) -> dict[str, Any]:
+    """Query & validate Repo World Model 2.0 with task-scoped ranking and per-symbol SHA-256 freshness.
+
+    Strictly clamps `rendered_md` to `<= max_bytes` UTF-8 bytes (0 `@h:xx` spills).
+    """
+    repo_id, canon_root = ace_repo_id(repo_root)
+    cur_head = read_git_head_fast(canon_root, short=True)
+    cur_fp, _ = get_fast_repo_fingerprint(canon_root, skip_fn=should_skip_dir)
+    budget = max(128, int(max_bytes or 9_200))
+
+    sdb = Path(state_db_path) if state_db_path is not None else (pool.db_path if pool is not None else ACE_STATE_DB)
+
+    found_snap = False
+    stored_head = ""
+    stored_fp = ""
+    summary_md = ""
+    top_hubs: list[Any] = []
+    recipes: list[str] = []
+    tests_for: dict[str, list[str]] = {}
+    modules: list[dict[str, Any]] = []
+    snap_invariants: list[dict[str, Any]] = []
+    updated_at = 0.0
+    rk_invariants: list[dict[str, Any]] = []
+    mutations: dict[str, int] = {}
+
+    if pool is not None and not getattr(pool, "_closed", True):
+        try:
+            mutations = pool.get_mutations_snapshot()
+        except Exception:
+            mutations = {}
+
+    if sdb.is_file():
+        con: sqlite3.Connection | None = None
+        try:
+            uri = "file:" + quote(str(sdb.resolve()).replace("\\", "/"), safe="/:") + "?mode=ro"
+            con = sqlite3.connect(uri, uri=True, timeout=3.0, isolation_level=None, check_same_thread=False)
+            con.execute("PRAGMA busy_timeout=3000")
+
+            if not mutations:
+                try:
+                    mutations = {
+                        str(r[0]): int(r[1])
+                        for r in con.execute("SELECT norm_path, mutated_at_ns FROM file_mutations").fetchall()
+                    }
+                except sqlite3.OperationalError:
+                    mutations = {}
+
+            rws_cols = {r[1] for r in con.execute("PRAGMA table_info(repo_world_snapshots)").fetchall()}
+            if rws_cols:
+                fp_col = "repo_fp" if "repo_fp" in rws_cols else "''"
+                tf_col = "tests_for_json" if "tests_for_json" in rws_cols else "'{}'"
+                mod_col = "modules_json" if "modules_json" in rws_cols else "'[]'"
+                inv_col = "invariants_json" if "invariants_json" in rws_cols else "'[]'"
+                row = con.execute(
+                    f"SELECT git_head, {fp_col}, summary_md, top_hubs_json, recipes_json, "
+                    f"       {tf_col}, {mod_col}, {inv_col}, updated_at "
+                    f"FROM repo_world_snapshots WHERE repo_id=?",
+                    (repo_id,),
+                ).fetchone()
+                if row is not None:
+                    found_snap = True
+                    stored_head = str(row[0] or "").strip().lower()[:12]
+                    stored_fp = str(row[1] or "").strip()
+                    summary_md = str(row[2] or "")
+                    top_hubs = _json_loads_safe(row[3], [])
+                    recipes = [str(x) for x in _json_loads_safe(row[4], []) if str(x or "").strip()]
+                    raw_tf = _json_loads_safe(row[5], {})
+                    tests_for = {
+                        str(k): ([str(t) for t in v] if isinstance(v, list) else [str(v)])
+                        for k, v in raw_tf.items()
+                        if str(k or "").strip()
+                    }
+                    modules = [m for m in _json_loads_safe(row[6], []) if isinstance(m, dict)]
+                    snap_invariants = [iv for iv in _json_loads_safe(row[7], []) if isinstance(iv, dict)]
+                    updated_at = float(row[8] or 0.0)
+
+            rk_cols = {r[1] for r in con.execute("PRAGMA table_info(repo_knowledge)").fetchall()}
+            if rk_cols:
+                rk_rows = con.execute(
+                    "SELECT id, key, kind, value, git_sha, verified_at "
+                    "FROM repo_knowledge WHERE repo_id=? ORDER BY verified_at DESC LIMIT 80",
+                    (repo_id,),
+                ).fetchall()
+                if rk_rows:
+                    rka_cols = {r[1] for r in con.execute("PRAGMA table_info(repo_knowledge_anchors)").fetchall()}
+                    sha256_col = "COALESCE(body_sha256, '')" if "body_sha256" in rka_cols else "''"
+                    eids = [int(r[0]) for r in rk_rows]
+                    anc_map: dict[int, list[dict[str, Any]]] = {}
+                    for idx0 in range(0, len(eids), 400):
+                        chunk = eids[idx0 : idx0 + 400]
+                        qm = ",".join("?" for _ in chunk)
+                        arows = con.execute(
+                            f"SELECT entry_id, rel_path, norm_path, symbol_name, body_sha1, {sha256_col}, "
+                            f"       file_mtime_ns, file_size "
+                            f"FROM repo_knowledge_anchors WHERE entry_id IN ({qm})",
+                            chunk,
+                        ).fetchall()
+                        for ar in arows:
+                            anc_map.setdefault(int(ar[0]), []).append(
+                                {
+                                    "rel_path": str(ar[1] or ""),
+                                    "norm_path": str(ar[2] or ""),
+                                    "symbol_name": str(ar[3] or ""),
+                                    "body_sha1": str(ar[4] or ""),
+                                    "body_sha256": str(ar[5] or ""),
+                                    "file_mtime_ns": int(ar[6] or 0),
+                                    "file_size": int(ar[7] if ar[7] is not None else -1),
+                                }
+                            )
+                    for r in rk_rows:
+                        eid = int(r[0])
+                        rk_invariants.append(
+                            {
+                                "entry_id": eid,
+                                "key": str(r[1] or ""),
+                                "kind": str(r[2] or "invariant"),
+                                "value": str(r[3] or ""),
+                                "git_sha": str(r[4] or ""),
+                                "verified_at": float(r[5] or 0.0),
+                                "anchors": anc_map.get(eid, []),
+                                "source": "repo_knowledge",
+                            }
+                        )
+        except Exception:
+            pass
+        finally:
+            if con is not None:
+                try:
+                    con.close()
+                except Exception:
+                    pass
+
+    head_ok = (stored_head == cur_head)
+    fp_ok = bool(stored_fp) and (stored_fp == cur_fp)
+    fresh = bool(found_snap) and head_ok and fp_ok
+
+    # Merge & verify invariants (snapshot invariants_json + repo_knowledge_anchors)
+    combined_invs: list[dict[str, Any]] = []
+    seen_inv_keys: set[str] = set()
+
+    for raw_iv in list(rk_invariants) + list(snap_invariants):
+        iv = dict(raw_iv)
+        k_str = str(iv.get("key") or "").strip()
+        dedup_k = k_str.lower() if k_str else hashlib.sha1(
+            json.dumps(iv, sort_keys=True, default=str).encode("utf-8", errors="replace")
+        ).hexdigest()[:12]
+        if dedup_k in seen_inv_keys:
+            continue
+        seen_inv_keys.add(dedup_k)
+
+        anchors = iv.get("anchors")
+        if not isinstance(anchors, list) or not anchors:
+            rel_p = str(iv.get("rel_path") or iv.get("file") or "").strip()
+            sym = str(iv.get("symbol_name") or iv.get("symbol") or "").strip()
+            if rel_p:
+                anchors = [
+                    {
+                        "rel_path": rel_p,
+                        "norm_path": str(iv.get("norm_path") or ""),
+                        "symbol_name": sym,
+                        "body_sha256": str(iv.get("body_sha256") or ""),
+                        "body_sha1": str(iv.get("body_sha1") or ""),
+                        "file_mtime_ns": int(iv.get("file_mtime_ns") or 0),
+                        "file_size": int(iv.get("file_size") if iv.get("file_size") is not None else -1),
+                    }
+                ]
+            else:
+                anchors = []
+
+        ver_ns = int(float(iv.get("verified_at") or updated_at or 0.0) * 1e9)
+        stale_reasons: list[str] = []
+        anchor_labels: list[str] = []
+        for anc in anchors:
+            if not isinstance(anc, dict):
+                continue
+            rp = str(anc.get("rel_path") or "").strip()
+            np_s = str(anc.get("norm_path") or "").strip()
+            sn = str(anc.get("symbol_name") or "").strip()
+            if rp:
+                anchor_labels.append(f"{rp}::{sn}" if sn else rp)
+            ok_anc, reason = _verify_single_anchor(
+                canon_root,
+                rp,
+                np_s,
+                sn,
+                str(anc.get("body_sha256") or ""),
+                str(anc.get("body_sha1") or ""),
+                int(anc.get("file_mtime_ns") or 0),
+                int(anc.get("file_size") if anc.get("file_size") is not None else -1),
+                mutations=mutations,
+                verified_at_ns=ver_ns,
+                contract_cache=contract_cache,
+            )
+            if not ok_anc and reason:
+                stale_reasons.append(reason)
+
+        iv["anchors"] = anchors
+        iv["anchor_labels"] = anchor_labels
+        iv["fresh"] = len(stale_reasons) == 0
+        iv["stale"] = len(stale_reasons) > 0
+        iv["stale_reasons"] = stale_reasons
+        combined_invs.append(iv)
+
+    # Relevance ranking when query is provided
+    q_str = str(query or "").strip()
+    q_low = q_str.lower()
+    q_tokens = _tokenize_world_query(q_str)
+
+    ranked_hubs = list(top_hubs)
+    ranked_modules = list(modules)
+    ranked_tests_for = dict(tests_for)
+    ranked_recipes = list(recipes)
+    ranked_invariants = list(combined_invs)
+
+    if q_tokens:
+        hub_scored = [
+            (_score_world_text(json.dumps(h, ensure_ascii=False) if isinstance(h, dict) else str(h), q_tokens, q_low), i, h)
+            for i, h in enumerate(top_hubs)
+        ]
+        hub_scored.sort(key=lambda x: (-x[0], x[1]))
+        matched_hubs = [h for sc, _, h in hub_scored if sc > 0.0]
+        ranked_hubs = matched_hubs if matched_hubs else [h for _, _, h in hub_scored[:5]]
+
+        mod_scored = [
+            (_score_world_text(json.dumps(m, ensure_ascii=False), q_tokens, q_low), i, m)
+            for i, m in enumerate(modules)
+        ]
+        mod_scored.sort(key=lambda x: (-x[0], x[1]))
+        matched_mods = [m for sc, _, m in mod_scored if sc > 0.0]
+        ranked_modules = matched_mods if matched_mods else [m for _, _, m in mod_scored[:5]]
+
+        tf_scored = [
+            (_score_world_text(f"{k} {' '.join(v)}", q_tokens, q_low), i, k, v)
+            for i, (k, v) in enumerate(tests_for.items())
+        ]
+        tf_scored.sort(key=lambda x: (-x[0], x[1]))
+        matched_tf = [(k, v) for sc, _, k, v in tf_scored if sc > 0.0]
+        ranked_tests_for = dict(matched_tf if matched_tf else [(k, v) for _, _, k, v in tf_scored[:5]])
+
+        rec_scored = [(_score_world_text(r, q_tokens, q_low), i, r) for i, r in enumerate(recipes)]
+        rec_scored.sort(key=lambda x: (-x[0], x[1]))
+        matched_rec = [r for sc, _, r in rec_scored if sc > 0.0]
+        ranked_recipes = matched_rec if matched_rec else [r for _, _, r in rec_scored[:4]]
+
+        inv_scored: list[tuple[float, int, dict[str, Any]]] = []
+        for i, iv in enumerate(combined_invs):
+            hay = " ".join(
+                [
+                    str(iv.get("key") or ""),
+                    str(iv.get("kind") or ""),
+                    str(iv.get("value") or ""),
+                    " ".join(iv.get("anchor_labels") or []),
+                ]
+            )
+            base_sc = _score_world_text(hay, q_tokens, q_low)
+            kind_w = _WORLD_KIND_PRIOR.get(str(iv.get("kind") or "invariant").lower(), 1.0)
+            fresh_w = 1.0 if iv.get("fresh", True) else 0.35
+            final_sc = base_sc * kind_w * fresh_w
+            iv["relevance_score"] = round(final_sc, 4)
+            inv_scored.append((final_sc, i, iv))
+        inv_scored.sort(key=lambda x: (-x[0], x[1]))
+        matched_invs = [iv for sc, _, iv in inv_scored if sc > 0.0]
+        ranked_invariants = matched_invs if matched_invs else [iv for _, _, iv in inv_scored[:6]]
+    else:
+        ranked_invariants.sort(
+            key=lambda iv: (
+                -(1.0 if iv.get("fresh", True) else 0.35)
+                * _WORLD_KIND_PRIOR.get(str(iv.get("kind") or "invariant").lower(), 1.0),
+                -float(iv.get("verified_at") or 0.0),
+            )
+        )
+
+    # Render compact markdown strictly within `budget` UTF-8 bytes (0 @h:xx spills)
+    root_label = os.path.basename(canon_root) or canon_root
+    out_lines: list[str] = [
+        f"=== ACE REPO WORLD KNOWLEDGE (repo={repo_id}, root={root_label}, head={cur_head or '-'}) ==="
+    ]
+    if found_snap:
+        if fresh:
+            out_lines.append(f"--- Validated Repo World Snapshot [FRESH head={cur_head or '-'}] ---")
+        else:
+            out_lines.append(
+                f"--- Repo World Snapshot [WORLD_DRIFT: head {stored_head or '-'}->{cur_head or '-'}; "
+                "run mcp_ace_graph(action='manifest') to refresh] ---"
+            )
+    else:
+        out_lines.append("--- Repo World Snapshot [NOT_INDEXED; run mcp_ace_graph(action='manifest') to build] ---")
+
+    used_b = sum(len(ln.encode("utf-8", errors="replace")) + 1 for ln in out_lines)
+
+    def _try_append(line: str) -> bool:
+        nonlocal used_b
+        lb = len(line.encode("utf-8", errors="replace")) + 1
+        if used_b + lb > budget:
+            return False
+        out_lines.append(line)
+        used_b += lb
+        return True
+
+    if summary_md and used_b < budget - 160:
+        sum_cap = min(
+            2_600 if fresh else 1_200,
+            int(budget * (0.30 if q_tokens else 0.45)),
+            max(0, budget - used_b - 120),
+        )
+        if sum_cap >= 80:
+            clipped_sum = _truncate_utf8_head(summary_md, sum_cap, prefer_newline=True)
+            if clipped_sum:
+                _try_append(clipped_sum)
+
+    if ranked_invariants and used_b < budget - 100:
+        if _try_append(f"--- Anchored Invariants ({len(ranked_invariants)}) ---"):
+            for iv in ranked_invariants[:15]:
+                k_s = str(iv.get("key") or "inv")
+                knd_s = str(iv.get("kind") or "invariant")
+                val_s = re.sub(r"\s+", " ", str(iv.get("value") or "")).strip()
+                ancs_l = iv.get("anchor_labels") or []
+                anc_tag = f" ({', '.join(ancs_l[:3])})" if ancs_l else ""
+                st_reasons = iv.get("stale_reasons") or []
+                st_tag = f" [STALE: {', '.join(st_reasons[:2])}]" if st_reasons else " [FRESH]"
+                line = f"- [{knd_s}] {k_s}{st_tag}{anc_tag}: {val_s}"
+                if not _try_append(line):
+                    break
+
+    if ranked_modules and used_b < budget - 90:
+        if _try_append(f"--- Modules ({len(ranked_modules)}) ---"):
+            for mod in ranked_modules[:8]:
+                ln = _format_module_line(mod)
+                if ln and not _try_append(ln):
+                    break
+
+    if ranked_hubs and used_b < budget - 90:
+        if _try_append(f"--- Top Hubs ({len(ranked_hubs)}) ---"):
+            for hub in ranked_hubs[:8]:
+                ln = _format_hub_line(hub)
+                if ln and not _try_append(ln):
+                    break
+
+    if ranked_tests_for and used_b < budget - 90:
+        if _try_append(f"--- Tests Map ({len(ranked_tests_for)}) ---"):
+            for src_k, t_list in list(ranked_tests_for.items())[:8]:
+                ln = f"- {src_k} -> {', '.join(t_list[:3])}"
+                if not _try_append(ln):
+                    break
+
+    if ranked_recipes and used_b < budget - 80:
+        if _try_append(f"--- Recipes ({len(ranked_recipes)}) ---"):
+            for rec in ranked_recipes[:6]:
+                if not _try_append(f"- {rec}"):
+                    break
+
+    rendered_md = "\n".join(out_lines)
+    if len(rendered_md.encode("utf-8", errors="replace")) > budget:
+        rendered_md = _truncate_utf8_head(rendered_md, budget, prefer_newline=True)
+
+    return {
+        "found": found_snap or bool(rk_invariants),
+        "snapshot_found": found_snap,
+        "fresh": fresh,
+        "repo_id": repo_id,
+        "repo_root": canon_root,
+        "git_head": cur_head,
+        "stored_git_head": stored_head,
+        "repo_fp": cur_fp,
+        "stored_repo_fp": stored_fp,
+        "summary_md": summary_md,
+        "top_hubs": ranked_hubs,
+        "recipes": ranked_recipes,
+        "tests_for": ranked_tests_for,
+        "modules": ranked_modules,
+        "invariants": ranked_invariants,
+        "rendered_md": rendered_md,
+        "updated_at": updated_at,
+    }
+
+
+def get_repo_world_snapshot(
+    repo_root: str | Path,
+    *,
+    validate: bool = True,
+    state_db_path: str | Path | None = None,
+    contract_cache: Any = None,
+    pool: "BufferedAceStatePool | None" = None,
+) -> dict[str, Any] | None:
+    """Read and optionally validate the canonical Repo World Model 2.0 snapshot (returns None if absent)."""
+    res = query_world_model(
+        repo_root,
+        query="",
+        max_bytes=9_200,
+        state_db_path=state_db_path,
+        contract_cache=contract_cache,
+        pool=pool,
+    )
+    if not res.get("snapshot_found"):
+        return None
+    if not validate:
+        res["fresh"] = True
+    # Preserve legacy ace_graph field aliases alongside v0.1.2 canonical fields
+    res["current_git_head"] = res["git_head"]
+    res["current_repo_fp"] = res["repo_fp"]
+    return res
 
 
 def _sqlite_db_cache_key(con: sqlite3.Connection) -> str:
@@ -1962,7 +4205,7 @@ class BufferedAceStatePool:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.flush_interval_sec = max(0.05, float(flush_interval_sec))
         self._tls = threading.local()
-        self._read_conns: list[sqlite3.Connection] = []
+        self._ro_conns: dict[int, tuple[sqlite3.Connection, threading.RLock]] = {}
         self._conn_lock = threading.Lock()
         self._buf_lock = threading.Lock()
         self._seen_buf: collections.deque[tuple[Any, ...]] = collections.deque()
@@ -2016,6 +4259,7 @@ class BufferedAceStatePool:
                 mutated_at_ns INTEGER NOT NULL,
                 cid TEXT NOT NULL DEFAULT ''
             );
+            CREATE INDEX IF NOT EXISTS idx_fm_ns ON file_mutations(mutated_at_ns DESC);
             CREATE TABLE IF NOT EXISTS memory_entries (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 root_cid TEXT NOT NULL,
@@ -2070,78 +4314,140 @@ class BufferedAceStatePool:
                 pass
             raise
 
-    def _get_reader(self) -> sqlite3.Connection:
-        con = getattr(self._tls, "con", None)
-        if con is None:
-            con = self._make_conn(readonly=True)
-            self._tls.con = con
-            self._tls.data_ver = -1
-            self._tls.snap_mutations = {}
-            self._tls.snap_mem_by_root = {}
-            self._tls.snap_repo_anchors_by_repo = {}
+    def _prune_dead_ro_conns(self) -> None:
+        live_tids = {t.ident for t in threading.enumerate() if t.ident is not None}
+        to_close: list[tuple[sqlite3.Connection, threading.RLock]] = []
+        with self._conn_lock:
+            if len(self._ro_conns) <= 16:
+                return
+            dead_tids = [tid for tid in self._ro_conns if tid not in live_tids]
+            for tid in dead_tids:
+                pair = self._ro_conns.pop(tid, None)
+                if pair is not None:
+                    to_close.append(pair)
+        for con, rlk in to_close:
+            with rlk:
+                try:
+                    con.close()
+                except Exception:
+                    pass
+
+    def _get_reader(self) -> tuple[sqlite3.Connection, threading.RLock]:
+        tid = threading.get_ident()
+        pair = getattr(self._tls, "ro_pair", None)
+        if pair is not None:
             with self._conn_lock:
-                self._read_conns.append(con)
-        return con
+                if not self._closed and self._ro_conns.get(tid) is pair:
+                    return pair
+        if self._closed:
+            raise RuntimeError("BufferedAceStatePool is closed")
+        con = self._make_conn(readonly=True)
+        rlk = threading.RLock()
+        pair = (con, rlk)
+        old_pair: tuple[sqlite3.Connection, threading.RLock] | None = None
+        need_prune = False
+        with self._conn_lock:
+            if self._closed:
+                try:
+                    con.close()
+                except Exception:
+                    pass
+                raise RuntimeError("BufferedAceStatePool is closed")
+            old_pair = self._ro_conns.get(tid)
+            self._ro_conns[tid] = pair
+            need_prune = len(self._ro_conns) > 16
+        if old_pair is not None and old_pair is not pair:
+            old_con, old_lk = old_pair
+            with old_lk:
+                try:
+                    old_con.close()
+                except Exception:
+                    pass
+        self._tls.ro_pair = pair
+        self._tls.con = con
+        self._tls.data_ver = -1
+        self._tls.snap_mutations = {}
+        self._tls.snap_mem_by_root = {}
+        self._tls.snap_repo_anchors_by_repo = {}
+        if need_prune:
+            self._prune_dead_ro_conns()
+        return pair
 
     def _refresh_reader_if_needed(self) -> None:
-        rcon = self._get_reader()
-        dver = int(rcon.execute("PRAGMA data_version").fetchone()[0])
-        if dver != self._tls.data_ver:
+        if self._closed:
+            return
+        try:
+            rcon, rlk = self._get_reader()
+        except RuntimeError:
+            return
+        with rlk:
+            if self._closed:
+                return
             try:
-                muts = {str(r[0]): int(r[1]) for r in rcon.execute("SELECT norm_path, mutated_at_ns FROM file_mutations")}
-            except sqlite3.OperationalError:
-                muts = {}
-            by_root: dict[str, list[tuple[str, str, str]]] = collections.defaultdict(list)
-            try:
-                mems = rcon.execute("SELECT root_cid, key, kind, files_json FROM memory_entries").fetchall()
-                for rcid, k, kind, fj in mems:
-                    by_root[str(rcid)].append((str(k), str(kind), str(fj or "[]")))
-            except sqlite3.OperationalError:
-                pass
-            anchors_by_repo: dict[str, dict[str, list[dict[str, Any]]]] = {}
-            try:
-                anc_rows = rcon.execute(
-                    "SELECT rk.repo_id, rk.id, rk.key, rk.kind, rk.value, rk.verified_at, "
-                    "       rka.rel_path, rka.norm_path, rka.symbol_name, rka.body_sha1, "
-                    "       rka.file_mtime_ns, rka.file_size "
-                    "FROM repo_knowledge_anchors rka "
-                    "JOIN repo_knowledge rk ON rk.id = rka.entry_id "
-                    "ORDER BY rk.verified_at DESC"
-                ).fetchall()
-                for row in anc_rows:
-                    rid = str(row[0])
-                    np_key = str(row[7])
-                    repo_map = anchors_by_repo.setdefault(rid, {})
-                    repo_map.setdefault(np_key, []).append(
-                        {
-                            "entry_id": int(row[1]),
-                            "repo_id": rid,
-                            "key": str(row[2]),
-                            "kind": str(row[3]),
-                            "value": str(row[4]),
-                            "verified_at": float(row[5]),
-                            "rel_path": str(row[6]),
-                            "norm_path": np_key,
-                            "symbol_name": str(row[8] or ""),
-                            "body_sha1": str(row[9] or ""),
-                            "file_mtime_ns": int(row[10] or 0),
-                            "file_size": int(row[11] if row[11] is not None else -1),
-                        }
-                    )
-            except sqlite3.OperationalError:
-                pass
-            self._tls.snap_mutations = muts
-            self._tls.snap_mem_by_root = dict(by_root)
-            self._tls.snap_repo_anchors_by_repo = anchors_by_repo
-            self._tls.data_ver = dver
-            self._refresh_count += 1
+                dver = int(rcon.execute("PRAGMA data_version").fetchone()[0])
+            except sqlite3.ProgrammingError:
+                return
+            if dver != self._tls.data_ver:
+                try:
+                    muts = {str(r[0]): int(r[1]) for r in rcon.execute("SELECT norm_path, mutated_at_ns FROM file_mutations")}
+                except sqlite3.OperationalError:
+                    muts = {}
+                by_root: dict[str, list[tuple[str, str, str]]] = collections.defaultdict(list)
+                try:
+                    mems = rcon.execute("SELECT root_cid, key, kind, files_json FROM memory_entries").fetchall()
+                    for rcid, k, kind, fj in mems:
+                        by_root[str(rcid)].append((str(k), str(kind), str(fj or "[]")))
+                except sqlite3.OperationalError:
+                    pass
+                anchors_by_repo: dict[str, dict[str, list[dict[str, Any]]]] = {}
+                try:
+                    rka_cols = {
+                        r[1] for r in rcon.execute("PRAGMA table_info(repo_knowledge_anchors)").fetchall()
+                    }
+                    sha256_expr = "COALESCE(rka.body_sha256, '')" if "body_sha256" in rka_cols else "''"
+                    anc_rows = rcon.execute(
+                        "SELECT rk.repo_id, rk.id, rk.key, rk.kind, rk.value, rk.verified_at, "
+                        f"       rka.rel_path, rka.norm_path, rka.symbol_name, rka.body_sha1, {sha256_expr}, "
+                        "       rka.file_mtime_ns, rka.file_size "
+                        "FROM repo_knowledge_anchors rka "
+                        "JOIN repo_knowledge rk ON rk.id = rka.entry_id "
+                        "ORDER BY rk.verified_at DESC"
+                    ).fetchall()
+                    for row in anc_rows:
+                        rid = str(row[0])
+                        np_key = str(row[7])
+                        repo_map = anchors_by_repo.setdefault(rid, {})
+                        repo_map.setdefault(np_key, []).append(
+                            {
+                                "entry_id": int(row[1]),
+                                "repo_id": rid,
+                                "key": str(row[2]),
+                                "kind": str(row[3]),
+                                "value": str(row[4]),
+                                "verified_at": float(row[5]),
+                                "rel_path": str(row[6]),
+                                "norm_path": np_key,
+                                "symbol_name": str(row[8] or ""),
+                                "body_sha1": str(row[9] or ""),
+                                "body_sha256": str(row[10] or ""),
+                                "file_mtime_ns": int(row[11] or 0),
+                                "file_size": int(row[12] if row[12] is not None else -1),
+                            }
+                        )
+                except sqlite3.OperationalError:
+                    pass
+                self._tls.snap_mutations = muts
+                self._tls.snap_mem_by_root = dict(by_root)
+                self._tls.snap_repo_anchors_by_repo = anchors_by_repo
+                self._tls.data_ver = dver
+                self._refresh_count += 1
 
     def get_mutations_snapshot(self) -> dict[str, int]:
         """Return per-thread-local cached file_mutations map (auto-refreshed on PRAGMA data_version change)."""
         if self._closed:
             return {}
         self._refresh_reader_if_needed()
-        return dict(self._tls.snap_mutations)
+        return dict(getattr(self._tls, "snap_mutations", {}))
 
     def get_repo_invariants_snapshot(
         self,
@@ -2153,7 +4459,7 @@ class BufferedAceStatePool:
         if self._closed or not repo_id:
             return {}
         self._refresh_reader_if_needed()
-        repo_map = self._tls.snap_repo_anchors_by_repo.get(str(repo_id))
+        repo_map = getattr(self._tls, "snap_repo_anchors_by_repo", {}).get(str(repo_id))
         if not repo_map:
             return {}
         if kinds is None:
@@ -2219,7 +4525,7 @@ class BufferedAceStatePool:
         )
         self._refresh_reader_if_needed()
         base = os.path.basename(abs_path)
-        return [x for x in self._tls.snap_mem_by_root.get(str(root_cid or "default"), ()) if base in x[2]]
+        return [x for x in getattr(self._tls, "snap_mem_by_root", {}).get(str(root_cid or "default"), ()) if base in x[2]]
 
     def flush(self) -> int:
         """Flush buffered `seen_files` rows in a single atomic BEGIN IMMEDIATE transaction.
@@ -2288,11 +4594,14 @@ class BufferedAceStatePool:
     def stats(self) -> dict[str, int]:
         with self._buf_lock:
             pending = len(self._seen_buf)
+        with self._conn_lock:
+            ro_count = len(self._ro_conns)
         return {
             "pending_rows": pending,
             "flush_count": self._flush_count,
             "flushed_rows": self._flushed_rows,
             "reader_refreshes": self._refresh_count,
+            "ro_conns": ro_count,
         }
 
     def close(self) -> None:
@@ -2313,12 +4622,17 @@ class BufferedAceStatePool:
                 except Exception:
                     pass
             with self._conn_lock:
-                for c in self._read_conns:
+                self._closed = True
+                ro_pairs = list(self._ro_conns.values())
+                self._ro_conns.clear()
+            for c, rlk in ro_pairs:
+                with rlk:
                     try:
                         c.close()
                     except Exception:
                         pass
-                self._read_conns.clear()
+            if hasattr(self._tls, "ro_pair"):
+                self._tls.ro_pair = None
             if hasattr(self._tls, "con"):
                 self._tls.con = None
 

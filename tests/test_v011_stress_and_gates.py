@@ -54,6 +54,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = REPO_ROOT / "payload" / "scripts"
 HYGIENE_SCRIPT = REPO_ROOT / "scripts" / "check_repo_hygiene.py"
 QG_CONFIG_PATH = REPO_ROOT / "payload" / "config" / "quota_guard_config.json"
+EXPECTED_VER = (REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip()
 
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
@@ -630,7 +631,7 @@ def main() -> int:
     }
 
     print(
-        f"=== AntiLimity v0.1.1 Tier A Stress & Gates Suite "
+        f"=== AntiLimity v{EXPECTED_VER} Regression Stress & Gates Suite (G1-G9) "
         f"(exe={exe_path.name if exe_path else 'none'}, strict_timing={strict_timing}) ==="
     )
 
@@ -663,7 +664,7 @@ def main() -> int:
                 con.close()
 
             reqs = [
-                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "g1", "version": "0.1.1"}}},
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "g1", "version": EXPECTED_VER}}},
                 {"jsonrpc": "2.0", "method": "notifications/initialized"},
                 {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
                 {
@@ -691,7 +692,7 @@ def main() -> int:
             ]
             msgs = mcp_rpc_session(reqs, iso_sub_env)
             init_r = next(m["result"] for m in msgs if m.get("id") == 1)
-            assert init_r["serverInfo"]["version"] == "0.1.1", init_r
+            assert init_r["serverInfo"]["version"] == EXPECTED_VER, init_r
             tools = next(m["result"]["tools"] for m in msgs if m.get("id") == 2)
             eager = [t for t in tools if t["name"] not in ("branch", "media")]
             assert len(eager) == 6, [t["name"] for t in eager]
@@ -713,7 +714,7 @@ def main() -> int:
 
             msgs2 = mcp_rpc_session(
                 [
-                    {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "g1b", "version": "0.1.1"}}},
+                    {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "g1b", "version": EXPECTED_VER}}},
                     {"jsonrpc": "2.0", "method": "notifications/initialized"},
                     {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "memory", "arguments": {"action": "brief", "scope": ho_id}}},
                 ],
@@ -744,7 +745,7 @@ def main() -> int:
             sample_py = g2_dir / "clean_edit.py"
             sample_py.write_text("def ok(x: int) -> int:\n    return x + 1\n", encoding="utf-8")
             sample_json = g2_dir / "clean_edit.json"
-            sample_json.write_text('{"version": "0.1.1", "ok": true}\n', encoding="utf-8")
+            sample_json.write_text(json.dumps({"version": EXPECTED_VER, "ok": True}) + "\n", encoding="utf-8")
             read_files: list[Path] = []
             read_body = "\n".join(f"x_{k} = {k}" for k in range(300)) + "\n"
             for ridx in range(20):
@@ -1572,6 +1573,8 @@ def main() -> int:
                 ("ok.glsl", "#version 450\n#define PI 3.14159\n#ifdef USE_FOG\nlayout(location=0) out vec4 c;\n#endif\nvoid main() { float a = PI; }\n", "#version 450\nvoid main( { vec4 a = ;\n", "edit_file"),
             ]
 
+            TIER0_INLINE_EXTS = {".json", ".toml", ".xml", ".svg", ".yaml", ".yml"}
+
             def run_post_and_wait(cid: str, tool_name: str, fpath: Path, async_exe_override: str | None = None) -> tuple[str, str]:
                 cmd = [
                     str(herm_exe),
@@ -1588,8 +1591,10 @@ def main() -> int:
                 payload = {"conversationId": cid, "error": "", "toolCall": {"name": tool_name, "args": {"Path": str(fpath)}}}
                 r = subprocess.run(cmd, input=json.dumps(payload).encode("utf-8"), capture_output=True, timeout=10)
                 assert r.returncode == 0, f"post_tool {fpath.name} rc={r.returncode} err={r.stderr[:200]!r}"
-                # Poll DB up to 4.5s for non-pending status
-                for _ in range(45):
+                is_tier0 = fpath.suffix.lower() in TIER0_INLINE_EXTS
+                # Poll DB up to 4.5s for non-pending status (Tier-0 clean zero-write leaves no row after rc==0)
+                for attempt in range(45):
+                    row = None
                     if g7_state.is_file():
                         con = sqlite3.connect(str(g7_state), timeout=2.0)
                         try:
@@ -1601,8 +1606,10 @@ def main() -> int:
                             row = None
                         finally:
                             con.close()
-                        if row and row[0] != "pending":
-                            return str(row[0]), str(row[1])
+                    if row is None and is_tier0:
+                        return ("clean", "")
+                    if row and row[0] != "pending":
+                        return str(row[0]), str(row[1])
                     time.sleep(0.1)
                 return ("timeout", "")
 
@@ -1822,7 +1829,7 @@ def main() -> int:
             # 3. ace_mcp.py honors ACE_CACHE_DIR
             _ = mcp_rpc_session(
                 [
-                    {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "g9", "version": "0.1.1"}}},
+                    {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "g9", "version": EXPECTED_VER}}},
                     {"jsonrpc": "2.0", "method": "notifications/initialized"},
                     {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "vm", "arguments": {"mode": "query", "path": str(poly_repo), "code": "print(7 * 6)"}}},
                 ],
@@ -1835,6 +1842,16 @@ def main() -> int:
             if exe_path is not None:
                 g9_cache_exe = g9_dir / "exe_ace_cache"
                 g9_cache_exe.mkdir(parents=True, exist_ok=True)
+                # Pre-create ace_state.db so v0.1.2 lazy-skip guard sees active ACE cache and logs mutation there
+                ace_db_exe = g9_cache_exe / "ace_state.db"
+                c_init_ace = ace_common.connect_sqlite_wal(ace_db_exe)
+                try:
+                    c_init_ace.execute(
+                        "CREATE TABLE IF NOT EXISTS file_mutations(norm_path TEXT PRIMARY KEY, mutated_at_ns INTEGER NOT NULL)"
+                    )
+                    c_init_ace.commit()
+                finally:
+                    c_init_ace.close()
                 exe_env = dict(g9_env)
                 exe_env["ACE_CACHE_DIR"] = str(g9_cache_exe)
                 sample_f = g9_dir / "t.txt"
@@ -1847,7 +1864,12 @@ def main() -> int:
                     timeout=10,
                 )
                 assert r_ex.returncode == 0, r_ex.stderr
-                assert (g9_cache_exe / "ace_state.db").is_file(), "quota_guard_fast.exe did not honor ACE_CACHE_DIR!"
+                c_chk_ace = sqlite3.connect(str(ace_db_exe))
+                try:
+                    mut_cnt = c_chk_ace.execute("SELECT COUNT(*) FROM file_mutations").fetchone()[0]
+                finally:
+                    c_chk_ace.close()
+                assert mut_cnt >= 1, "quota_guard_fast.exe did not record file_mutations into ACE_CACHE_DIR/ace_state.db!"
                 exe_note = "exe=ACE_CACHE_DIR_OK"
 
             # 5. Optional full ZIP v0.1.0 -> v0.1.1 upgrade E2E

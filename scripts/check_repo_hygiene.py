@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-AntiLimity v0.1.1 — Repository, Binary & Release ZIP Hygiene Auditor.
+AntiLimity v0.1.2 — Repository, Binary & Release ZIP Hygiene Auditor.
 
 Validates:
   1. Zero private/personal strings, OAuth tokens, or conversation UUIDs across text & UTF-16LE binaries.
@@ -30,6 +30,7 @@ import re
 import struct
 import subprocess
 import sys
+import tempfile
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -284,6 +285,49 @@ def audit_exe_bytes(label: str, raw: bytes) -> list[str]:
     return errs
 
 
+def audit_exe_runtime_version(exe_path: Path, expected_ver: str) -> list[str]:
+    """On Windows, verify `exe self_check --fast` (or `self_check`) reports exact version == expected_ver."""
+    if os.name != "nt" or not expected_ver:
+        return []
+    last_err = ""
+    for args in ([str(exe_path), "self_check", "--fast"], [str(exe_path), "self_check"]):
+        try:
+            res = subprocess.run(
+                args,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=15,
+            )
+        except Exception as exc:
+            last_err = str(exc)
+            continue
+        if res.returncode == 0:
+            try:
+                data = json.loads(res.stdout.strip())
+                got_ver = str(data.get("version") or "").strip()
+                if got_ver == expected_ver:
+                    return []
+                return [
+                    f"EXE_VERSION_MISMATCH[{exe_path.name}]: self_check version={got_ver!r}, expected {expected_ver!r}"
+                ]
+            except Exception as exc:
+                last_err = f"bad JSON: {exc}"
+        else:
+            last_err = f"rc={res.returncode} err={res.stderr.strip()[:160]!r}"
+    return [f"EXE_SELF_CHECK_FAIL[{exe_path.name}]: {last_err}"]
+
+
+def _prior_patch_versions(ver: str) -> list[str]:
+    """Return all prior X.Y.<p> versions for 0 <= p < patch (e.g. ['0.1.0', '0.1.1'] for '0.1.2')."""
+    parts = ver.split(".")
+    if len(parts) != 3 or not all(p.isdigit() for p in parts):
+        return []
+    maj, minor, patch = int(parts[0]), int(parts[1]), int(parts[2])
+    return [f"{maj}.{minor}.{p}" for p in range(patch)]
+
+
 def audit_version_consistency(repo: Path, skip_release_docs: bool = False) -> list[str]:
     """Verify unified release version across VERSION, configs, engine, native source, installers, profiles, and docs."""
     errs: list[str] = []
@@ -294,7 +338,7 @@ def audit_version_consistency(repo: Path, skip_release_docs: bool = False) -> li
     if not re.fullmatch(r"\d+\.\d+\.\d+", ver):
         return [f"VERSION_INVALID: expected X.Y.Z in VERSION, got {ver!r}"]
 
-    stale_prev = "0.1.0" if ver != "0.1.0" else ""
+    stale_prevs = _prior_patch_versions(ver)
 
     # 1. quota_guard_config.json
     qg_cfg_p = repo / "payload" / "config" / "quota_guard_config.json"
@@ -319,26 +363,29 @@ def audit_version_consistency(repo: Path, skip_release_docs: bool = False) -> li
     mcp_p = repo / "payload" / "scripts" / "ace_mcp.py"
     if mcp_p.is_file():
         txt = mcp_p.read_text(encoding="utf-8", errors="replace")
-        if stale_prev and re.search(rf'["\']version["\']\s*:\s*["\']{re.escape(stale_prev)}["\']', txt):
-            errs.append(f"VERSION_STALE[payload/scripts/ace_mcp.py]: hardcoded {stale_prev!r}")
+        for sp in stale_prevs:
+            if re.search(rf'["\']version["\']\s*:\s*["\']{re.escape(sp)}["\']', txt):
+                errs.append(f"VERSION_STALE[payload/scripts/ace_mcp.py]: hardcoded {sp!r}")
         if ver not in txt and "ACE_VERSION" not in txt:
             errs.append(f"VERSION_MISMATCH[payload/scripts/ace_mcp.py]: missing {ver!r} or ACE_VERSION")
 
     graph_p = repo / "payload" / "scripts" / "ace_graph.py"
     if graph_p.is_file():
         txt = graph_p.read_text(encoding="utf-8", errors="replace")
-        if stale_prev and re.search(rf'["\'](?:v)?{re.escape(stale_prev)}["\']', txt):
-            errs.append(f"VERSION_STALE[payload/scripts/ace_graph.py]: hardcoded {stale_prev!r}")
+        for sp in stale_prevs:
+            if re.search(rf'["\'](?:v)?{re.escape(sp)}["\']', txt):
+                errs.append(f"VERSION_STALE[payload/scripts/ace_graph.py]: hardcoded {sp!r}")
 
     cpp_p = repo / "payload" / "scripts" / "src" / "quota_guard_fast.cpp"
     if cpp_p.is_file():
         txt = cpp_p.read_text(encoding="utf-8", errors="replace")
         if ver not in txt:
             errs.append(f"VERSION_MISMATCH[payload/scripts/src/quota_guard_fast.cpp]: missing {ver!r}")
-        if stale_prev and stale_prev in txt:
-            errs.append(f"VERSION_STALE[payload/scripts/src/quota_guard_fast.cpp]: contains {stale_prev!r}")
+        for sp in stale_prevs:
+            if re.search(rf'["\'](?:v)?{re.escape(sp)}["\']', txt) or re.search(rf'\bAntiLimity\s+v?{re.escape(sp)}\b', txt):
+                errs.append(f"VERSION_STALE[payload/scripts/src/quota_guard_fast.cpp]: contains {sp!r}")
 
-    # 4. Installers, profiles, and skill (must contain current version and zero stale 0.1.0)
+    # 4. Installers, profiles, and skill (must contain current version and zero stale prior patches)
     strict_ver_files = [
         "installer/install.ps1",
         "installer/uninstall.ps1",
@@ -358,8 +405,9 @@ def audit_version_consistency(repo: Path, skip_release_docs: bool = False) -> li
         txt = fp.read_text(encoding="utf-8", errors="replace")
         if ver not in txt:
             errs.append(f"VERSION_MISMATCH[{rel}]: missing {ver!r}")
-        if stale_prev and stale_prev in txt:
-            errs.append(f"VERSION_STALE[{rel}]: still contains {stale_prev!r}")
+        for sp in stale_prevs:
+            if sp in txt:
+                errs.append(f"VERSION_STALE[{rel}]: still contains {sp!r}")
 
     # 5. Core technical docs & notices (must contain current version; no stale active release header/zip)
     core_docs = [
@@ -376,9 +424,10 @@ def audit_version_consistency(repo: Path, skip_release_docs: bool = False) -> li
         txt = fp.read_text(encoding="utf-8", errors="replace")
         if ver not in txt:
             errs.append(f"VERSION_MISMATCH[{rel}]: missing {ver!r}")
-        if stale_prev and rel != "CHANGELOG.md":
-            if re.search(rf"AntiLimity(?:\s+v|\s*\(`?v|-v){re.escape(stale_prev)}", txt):
-                errs.append(f"VERSION_STALE[{rel}]: stale active AntiLimity {stale_prev} reference")
+        if rel != "CHANGELOG.md":
+            for sp in stale_prevs:
+                if re.search(rf"AntiLimity(?:\s+v|\s*\(`?v|-v){re.escape(sp)}", txt):
+                    errs.append(f"VERSION_STALE[{rel}]: stale active AntiLimity {sp} reference")
 
     # 6. Public release docs & SVGs (optional skip before Stage 5 finalization)
     if not skip_release_docs:
@@ -396,8 +445,10 @@ def audit_version_consistency(repo: Path, skip_release_docs: bool = False) -> li
             txt = fp.read_text(encoding="utf-8", errors="replace")
             if ver not in txt:
                 errs.append(f"VERSION_MISMATCH[{rel}]: missing {ver!r}")
-            if stale_prev and rel == "docs/assets/architecture.svg" and stale_prev in txt:
-                errs.append(f"VERSION_STALE[{rel}]: still contains {stale_prev!r}")
+            if rel == "docs/assets/architecture.svg":
+                for sp in stale_prevs:
+                    if sp in txt:
+                        errs.append(f"VERSION_STALE[{rel}]: still contains {sp!r}")
 
     return errs
 
@@ -487,7 +538,7 @@ def audit_repo(repo: Path, skip_release_docs: bool = False) -> tuple[dict[str, i
     return stats, errs
 
 
-def audit_zip(zip_path: Path) -> tuple[dict[str, Any], list[str]]:
+def audit_zip(zip_path: Path, expected_ver: str = "") -> tuple[dict[str, Any], list[str]]:
     errs: list[str] = []
     stats: dict[str, Any] = {"entries": 0, "exe_verified": False, "vendor_pkgs": 0, "manifest_verified": False}
     if not zip_path.is_file():
@@ -496,6 +547,8 @@ def audit_zip(zip_path: Path) -> tuple[dict[str, Any], list[str]]:
     vendor_top_dirs: set[str] = set()
     vendor_actual_hashes: dict[str, str] = {}
     vendor_manifest_text: str | None = None
+    zip_exe_bytes: bytes | None = None
+    zip_ver_text: str = ""
 
     with zipfile.ZipFile(zip_path, "r") as zf:
         for info in zf.infolist():
@@ -521,6 +574,8 @@ def audit_zip(zip_path: Path) -> tuple[dict[str, Any], list[str]]:
                 continue
 
             raw = zf.read(info)
+            if fname == "VERSION" and len(parts) == 2:
+                zip_ver_text = raw.decode("utf-8", errors="replace").strip()
             is_vendor = "vendor_py312" in parts
             if is_vendor:
                 vidx = parts.index("vendor_py312")
@@ -552,8 +607,21 @@ def audit_zip(zip_path: Path) -> tuple[dict[str, Any], list[str]]:
             elif fname.lower() == "quota_guard_fast.exe":
                 exe_errs = audit_exe_bytes(f"zip:{name}", raw)
                 errs.extend(exe_errs)
+                zip_exe_bytes = raw
                 if not exe_errs:
                     stats["exe_verified"] = True
+
+    ver_to_check = expected_ver or zip_ver_text
+    if expected_ver and zip_ver_text and zip_ver_text != expected_ver:
+        errs.append(f"ZIP_VERSION_MISMATCH: ZIP VERSION={zip_ver_text!r}, expected {expected_ver!r}")
+    if zip_exe_bytes is not None and ver_to_check and os.name == "nt":
+        with tempfile.TemporaryDirectory(prefix="antilimity_zip_exe_") as td:
+            tmp_exe = Path(td) / "quota_guard_fast.exe"
+            tmp_exe.write_bytes(zip_exe_bytes)
+            rt_errs = audit_exe_runtime_version(tmp_exe, ver_to_check)
+            if rt_errs:
+                errs.extend(rt_errs)
+                stats["exe_verified"] = False
 
     missing_vendor = sorted(_EXPECTED_VENDOR_PKGS - vendor_top_dirs)
     stats["vendor_pkgs"] = len(_EXPECTED_VENDOR_PKGS & vendor_top_dirs)
@@ -616,15 +684,24 @@ def main() -> int:
         f"ps1={r_stats['ps1']} bat={r_stats['bat']} errors={len(r_errs)}"
     )
 
+    expected_ver = ""
+    ver_p = repo / "VERSION"
+    if ver_p.is_file():
+        expected_ver = ver_p.read_text(encoding="utf-8").strip()
+
     if args.check_exe:
         exe_p = Path(args.check_exe).resolve()
-        e_errs = audit_exe_bytes(str(exe_p), exe_p.read_bytes()) if exe_p.is_file() else [f"EXE_NOT_FOUND: {exe_p}"]
+        if exe_p.is_file():
+            e_errs = audit_exe_bytes(str(exe_p), exe_p.read_bytes())
+            e_errs.extend(audit_exe_runtime_version(exe_p, expected_ver))
+        else:
+            e_errs = [f"EXE_NOT_FOUND: {exe_p}"]
         all_errs.extend(e_errs)
-        print(f"[EXE ] path={exe_p.name} imports={_EXPECTED_EXE_DLLS} errors={len(e_errs)}")
+        print(f"[EXE ] path={exe_p.name} imports={_EXPECTED_EXE_DLLS} version={expected_ver or '?'} errors={len(e_errs)}")
 
     if args.check_zip:
         zp = Path(args.check_zip).resolve()
-        z_stats, z_errs = audit_zip(zp)
+        z_stats, z_errs = audit_zip(zp, expected_ver=expected_ver)
         all_errs.extend(z_errs)
         print(
             f"[ZIP ] path={zp.name} entries={z_stats['entries']} exe_ok={z_stats['exe_verified']} "

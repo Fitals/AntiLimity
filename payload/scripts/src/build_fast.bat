@@ -1,4 +1,5 @@
 @echo off
+chcp 65001 >nul
 setlocal EnableExtensions
 set "SCRIPT_SRC_DIR=%~dp0"
 set "VCVARS="
@@ -35,12 +36,18 @@ if errorlevel 1 (
 )
 
 set "SRC=%SCRIPT_SRC_DIR%quota_guard_fast.cpp"
-if "%~1"=="" (
-    set "OUT=%SCRIPT_SRC_DIR%..\quota_guard_fast.exe"
-) else (
+if not "%~1"=="" (
     set "OUT=%~1"
+) else if defined ANTILIMITY_BUILD_OUT (
+    set "OUT=%ANTILIMITY_BUILD_OUT%"
+) else (
+    set "OUT=%SCRIPT_SRC_DIR%..\quota_guard_fast.exe"
 )
-set "OBJ=%SCRIPT_SRC_DIR%quota_guard_fast.obj"
+if defined TEMP (
+    set "OBJ=%TEMP%\quota_guard_fast_%RANDOM%.obj"
+) else (
+    set "OBJ=%SCRIPT_SRC_DIR%quota_guard_fast.obj"
+)
 
 for %%D in ("%OUT%") do if not exist "%%~dpD" mkdir "%%~dpD"
 cl /nologo /O2 /std:c++20 /MT /utf-8 /EHsc /W4 /Fo"%OBJ%" "%SRC%" /link /DEBUG:NONE /OPT:REF /OPT:ICF /OUT:"%OUT%" winsqlite3.lib bcrypt.lib

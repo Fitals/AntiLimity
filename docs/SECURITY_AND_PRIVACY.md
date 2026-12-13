@@ -1,6 +1,6 @@
 # Security & Privacy Architecture
 
-AntiLimity (`v0.1.1`) is designed under a **100% local, zero-telemetry, defense-in-depth** security model. Every claim in this document is verifiable directly in the repository source code and enforced by automated adversarial regression suites (`tests/test_core_and_security.py` and `tests/test_v011_stress_and_gates.py`).
+AntiLimity (`v0.1.2`) is designed under a **100% local, zero-telemetry, defense-in-depth** security model. Every claim in this document is verifiable directly in the repository source code and enforced by automated adversarial regression suites (`tests/test_core_and_security.py`, `tests/test_v011_stress_and_gates.py`, and `tests/test_v012_endurance_and_gates.py`).
 
 ---
 
@@ -20,7 +20,7 @@ AntiLimity (`v0.1.1`) is designed under a **100% local, zero-telemetry, defense-
 
 ## 2. Static-CRT Native Binary Transparency (`quota_guard_fast.exe`)
 
-The Git repository commits **100% pure, auditable source code** (zero `.exe`, `.pyd`, or `.dll` binaries in Git — see `payload/scripts/README_BINARIES.md`). The prebuilt native hook dispatcher `quota_guard_fast.exe` shipped inside GitHub Release archives (`AntiLimity-v0.1.1-win64.zip`, accompanied by `SHA256SUMS.txt` and `vendor_py312/MANIFEST.sha256`) is built transparently by GitHub Actions (`.github/workflows/ci.yml`) from `payload/scripts/src/quota_guard_fast.cpp` using `payload/scripts/src/build_fast.bat` with strict MSVC static-CRT and zero-PDB flags:
+The Git repository commits **100% pure, auditable source code** (zero `.exe`, `.pyd`, or `.dll` binaries in Git — see `payload/scripts/README_BINARIES.md`). The prebuilt native hook dispatcher `quota_guard_fast.exe` shipped inside GitHub Release archives (`AntiLimity-v0.1.2-win64.zip`, accompanied by `SHA256SUMS.txt` and `vendor_py312/MANIFEST.sha256`) is built transparently by GitHub Actions (`.github/workflows/ci.yml`) from `payload/scripts/src/quota_guard_fast.cpp` using `payload/scripts/src/build_fast.bat` with strict MSVC static-CRT and zero-PDB flags:
 
 ```bat
 cl /nologo /O2 /std:c++20 /MT /utf-8 /EHsc /W4 /Fo"%OBJ%" "%SRC%" /link /DEBUG:NONE /OPT:REF /OPT:ICF /OUT:"%OUT%" winsqlite3.lib bcrypt.lib
@@ -51,7 +51,7 @@ Inspecting the PE32+ Import Address Table (IAT) of `quota_guard_fast.exe` (enfor
 flowchart TD
     Call["Agent Tool Invocation\n(exec patch_verify | vm | read_file | edit_file)"]
     Fast["Layer 1: C++20 quota_guard_fast.exe\nCanonical UTF-8 SHA-256 | Fail-Closed Type/Key/Float Checks"]
-    Slow["Layer 2: Python quota_guard.py\nBranch Path-Jail | RO Subagent Enforcement | 69-Vector Cmd Guard"]
+    Slow["Layer 2: Python quota_guard.py\nBranch Path-Jail | RO Subagent Enforcement | 85-Vector SEC-1..10 Guard"]
     MCP["Layer 3: ace_mcp.py + ace_vm.py Host Broker\nAtomic patch_verify | Reparse/Junction Block | CoW Tombstones"]
     Worker["Layer 4: Isolated Subprocess Workers\nWin32 Job Object (256 MiB, ActiveProcessLimit=1)\nPEP 578 sys.addaudithook | 1.5s Hard-Killed ReDoS Worker"]
 
@@ -63,7 +63,7 @@ flowchart TD
     MCP --> Worker
 ```
 
-### 3.1 `exec(action="patch_verify")` & Branch Execution Security Boundary (SEC-1 / SEC-2 / SEC-3)
+### 3.1 `exec(action="patch_verify")` & Branch Execution Security Boundary (`SEC-1` – `SEC-10`)
 
 Both `quota_guard.py` (dedicated `action == "patch_verify"` branch inside `PreToolUse`) and `ace_vm.AtomicPatchAndVerify` (`_validate_and_split_cmd` run unconditionally on ALL sessions, jailed or non-jailed) enforce identical **strict positive** validation rules with **zero divergence**:
 
@@ -87,6 +87,12 @@ Both `quota_guard.py` (dedicated `action == "patch_verify"` branch inside `PreTo
    - Both `AtomicPatchAndVerify._run_auto_check()` and `.apply()` execute verification commands inside `_build_safe_subprocess_env()` with `NoDefaultCurrentDirectoryInExePath=1`, stripping API keys, OAuth tokens, GitHub PATs, and cloud credentials from the child process environment.
 5. **Atomic Writes & Guaranteed SHA-256 Rollback:**
    - Writes through a temporary file + atomic `os.replace`, preserving original UTF-8 BOM and exact per-line `\r\n` / `\n` line endings, with guaranteed SHA-256 rollback on syntax error, test failure, timeout, or OS error (plus zero-write `cmd="dry_run"` preview).
+6. **4-Way `SEC-6` – `SEC-10` Path, Shell, Manifest & Media Hardening (`ace_common.py`, `quota_guard.py`, `quota_guard_fast.cpp`, `ace_vm.py`, `ace_branch.py`, `quota_media_sheets.py`):**
+   - **SEC-6 (Tilde & Device Path Parity):** Shared `ace_common.has_tilde_prefix()`, `is_win_device_or_extended_path()`, `has_ntfs_ads()`, and `validate_safe_rel_or_abs_path()` reject `~`, `~/`, `~\`, `~user/`, `\\?\`, `\\.\`, NTFS ADS (`:`), and reserved Win32 names uniformly across `cow`, `git_worktree`, `patch_verify`, `ace_vm`, and C++20 `NormalizeWinPathLowerUtf8` (fail-closed delegate).
+   - **SEC-7 (Unconditional `git_worktree` ADS/Device Check):** `has_unsafe_win_name_or_ads()` runs unconditionally across BOTH `cow` AND `git_worktree` modes in `_enforce_branch_jail_file_op`.
+   - **SEC-8 (Jailed Command Escape Hardening):** Unconditionally denies `${env:...}` / `$env:...`, bare `~`, `git -c`, `subst`, `reg`, `schtasks`, `netsh`, `sc.exe`, `tar -C`, PowerShell dot-sourcing (`. script.ps1`), and inline `python -c` / `node -e` inside jailed shells.
+   - **SEC-9 (Build-Manifest Edit Smuggling Block):** Rejects jailed `patch_verify` calls that mutate build/test manifests (`package.json`, `conftest.py`, `pyproject.toml`, `setup.py`, `setup.cfg`, `Cargo.toml`, `build.rs`, `build.gradle*`, `settings.gradle*`, `CMakeLists.txt`, `Makefile`, `justfile`) while executing a non-`dry_run` build/test runner.
+   - **SEC-10 (Media Leading-`-` & Oracle Archive Bounds):** `quota_media_sheets.py` resolves absolute paths via `safe_abs_path_no_leading_dash()` (preventing `ffmpeg` option injection) and anchors `SHEETS_DIR` next to `QUOTA_GUARD_STATE_DB` when set; `ace_ext_oracle.py` enforces zip-bomb (`4 MiB`/entry, `100x` ratio, `200,000` entries), traversal, and JVMS §4 bounds checks, and parses Python `.whl`/`.pyi` strictly via `ast.parse()` (`0` imports).
 
 ### 3.2 `ace_vm` Host-Broker & Worker Sandbox Isolation
 
@@ -120,7 +126,7 @@ Both `quota_guard.py` (dedicated `action == "patch_verify"` branch inside `PreTo
      - Missing/incomplete Turn-0 `transcript_full.jsonl` line 0 (`jail_line0_checked` stays `0` until a complete `\n`-terminated JSON line 0 confirms no `[ACE_BRANCH_JAIL:]` tag; `send_message` delegates fail-closed on missing line 0)
      - Jailed sessions (`has_branch_jail != 0`) on `mcp_ace_exec`, `edit_file`, `write_file`, `run_command`, or `mcp_ace_vm` with omitted/mismatched `branch_id`, and unknown/read-only caller privileges (`caller_is_ro != 0`)
 3. **Atomic Corrupt-DB Triplet Self-Heal (SEC-5) & Double Stale-Worker CAS Guard:**
-   - On `SQLITE_CORRUPT` or `SQLITE_NOTADB` (whether caused by corrupted `state.db` header OR corrupted `-wal` frames), `quota_guard_fast.exe` closes handles, atomically quarantines/removes the full triplet (`state.db` -> `state.db.corrupt.<ts>`, `state.db-wal` -> `state.db-wal.corrupt.<ts>`, `state.db-shm` -> unlink, keeping max 3 `.corrupt.*` files), rebuilds fresh WAL `user_version = 9` schema, and retries cleanly in 1 call.
+   - On `SQLITE_CORRUPT` or `SQLITE_NOTADB` (whether caused by corrupted `state.db` header OR corrupted `-wal` frames), `quota_guard_fast.exe` closes handles, atomically quarantines/removes the full triplet (`state.db` -> `state.db.corrupt.<ts>`, `state.db-wal` -> `state.db-wal.corrupt.<ts>`, `state.db-shm` -> unlink, keeping max 3 `.corrupt.*` files), rebuilds fresh WAL `user_version = 10` schema, and retries cleanly in 1 call.
    - Async post-edit diagnostics check `mutated_at_ns` before spawning any subprocess AND enforce `WHERE cid = ? AND norm_path = ? AND mutated_at_ns = ?` on final `UPDATE`, preventing stale workers from overwriting newer edits.
 
 ---
@@ -129,14 +135,15 @@ Both `quota_guard.py` (dedicated `action == "patch_verify"` branch inside `PreTo
 
 | Threat Vector | Primary Controls | Verification |
 | :--- | :--- | :--- |
-| Arbitrary command execution via `patch_verify` | Positive bare-exe & unclustered flag allowlist, `PATH`-outside-root resolution, `javac -proc:none`, `@argfile` block | `69/69` core attack vectors (`test_core_and_security.py`) + `97` C++/Python parity & allowlist vectors (`G6`) |
-| Path traversal / NTFS junction / ADS escape | `_is_reparse_or_link` + `realpath` on all ancestors & discovery subtrees, drive-relative/ADS/device-path rejection | Automated junction/symlink/ADS probes |
+| Arbitrary command execution & build-manifest smuggling via `patch_verify` | Positive bare-exe & unclustered flag allowlist, `PATH`-outside-root resolution, `javac -proc:none`, `@argfile` block, SEC-9 manifest tamper block | `85` core + `105` endurance `SEC-1..10` vectors (`test_core_and_security.py`, `test_v012_endurance_and_gates.py` E9) |
+| Path traversal / tilde / NTFS junction / ADS escape | `validate_safe_rel_or_abs_path`, `_is_reparse_or_link`, `realpath` on all ancestors & discovery subtrees, tilde/ADS/device rejection across 4 layers | Automated junction/tilde/ADS/device parity probes |
 | Branch CoW tombstone leakage on Windows NTFS | `_norm_tombstone_key` case-fold + trailing-dot/space stripping across both `G.*` and `S.*` | Automated 15-variant tombstone leak suite |
-| Catastrophic ReDoS freezing MCP server | Static nested-quantifier filter + `1.5 s` hard-killed `python -I -S` child worker + `2 MiB`/binary cap | Automated exponential & polynomial ReDoS kill probes |
+| Zip-bomb / archive traversal / malformed `.class` in Oracle 2.0 | `MAX_ARCHIVE_ENTRIES`, `MAX_ENTRY_BYTES`, `MAX_COMPRESSION_RATIO`, traversal block, bounded JVMS §4 parser, `ast.parse`-only Python oracle | Automated zip-bomb, traversal & fuzz probes (`E5`) |
+| Catastrophic ReDoS & VM pool RAM exhaustion | Static nested-quantifier filter + `1.5 s` hard-killed `python -I -S` child worker + `BoundedSemaphore(4)` + `192 MiB` recycle + `2 MiB`/binary cap | Automated ReDoS kill & 4-worker pool stress probes |
 | Guest VM sandbox breakout | Win32 Job Object (`256 MiB`, `ActiveProcessLimit=1`), stripped `SAFE_IMPORTS`, PEP 578 audit hook, worker kill on violation | Automated sandbox breakout probes |
-| C++20 fast-path policy bypass | Fail-closed `DELEGATE_PY:*` on floats, surrogates, duplicate keys, unknown `caller_is_ro`, omitted `branch_id` | Live C++20 binary parity matrix |
+| C++20 fast-path policy bypass | Fail-closed `DELEGATE_PY:*` on floats, surrogates, duplicate keys, tilde/device/ADS, unknown `caller_is_ro`, omitted `branch_id` | Live C++20 binary parity matrix |
 | Stale async edit diagnostics race | `GetSystemTimePreciseAsFileTime` + SQLite monotonic `mutated_at_ns` + exact `WHERE` guard | Parallel collision & stale-worker probes |
-| Supply-chain / hidden network exfiltration | Zero network DLLs in 3-DLL PE IAT, open C++20 source + 2s local rebuild script, zero IDE binary patching | PE32+ IAT check & hygiene script |
+| Supply-chain / hidden network exfiltration | Zero network DLLs in 3-DLL PE IAT, open C++20 source + 2s local rebuild script, `self_check` version gate, zero IDE binary patching | PE32+ IAT check & hygiene script |
 
 ---
 

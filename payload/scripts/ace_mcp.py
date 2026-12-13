@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
-"""AntiLimity v0.1.1 (ACE) — Persistent Multi-Threaded Local Stdio MCP Server.
+"""AntiLimity v0.1.2 (ACE) — Persistent Multi-Threaded Local Stdio MCP Server.
 
 Zero external dependencies (Python 3.10-3.14 stdlib + optional vendored Tree-sitter via ace_common).
 Verified against Antigravity (`language_server.exe`):
   - Transport: strictly newline-delimited single-line UTF-8 JSON-RPC 2.0 on stdin/stdout (`b"\\n"`).
-  - Raw tool names: "read", "grep", "exec", "memory", "graph", "vm" (6 eager, <=3,316 B)
+  - Raw tool names: "read", "grep", "exec", "memory", "graph", "vm" (6 eager, 3,294 B <= 3,316 B)
     + "media", "branch" (2 lazy) -> exposed as `mcp_ace_<name>`.
   - Belt-and-suspenders eager loading: `_meta: {"antigravity/alwaysLoad": true}` + `mcp_config.json`.
   - Auto-scoping via `params._meta["antigravity.google/*"]` across root, subagents, swarm, and workflows.
-  - Lock-free `BufferedAceStatePool` + handle-safe `HotRepoCacheRegistry` (file-level repo fingerprints).
+  - Lock-free `BufferedAceStatePool` + ref-counted `HotRepoCacheRegistry.checkout()` + Win32 watcher.
   - Multi-threaded `ThreadPoolExecutor(8)` + `stdout_lock` + `notifications/cancelled` process-tree kill.
   - Strict UTF-8 text cap <= 9,600 B (under Antigravity's 10,240 B ceiling) across ALL tools.
-  - Zero-spill Proof-Carrying State Capsules (`PCSC`) & auto-seeded `repo_world_snapshots`.
+  - Zero-spill PCSC v2.2 SHA-256 handoffs (`<= 9,200 B`) & task-scoped Repo World Model 2.0 (`<= 2,500 B`).
 """
 
 from __future__ import annotations
@@ -19,6 +19,7 @@ from __future__ import annotations
 import atexit
 import base64
 import concurrent.futures
+import contextlib
 import datetime
 import hashlib
 import inspect
@@ -33,7 +34,7 @@ import threading
 import time
 import uuid
 from collections import Counter
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
 SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPTS_DIR not in sys.path:
@@ -65,7 +66,8 @@ DEFAULT_PROTOCOL = "2025-03-26"
 MAX_MCP_UTF8_BYTES = ace_common.MAX_MCP_UTF8_BYTES  # 9,600 UTF-8 bytes (<10,240 B Antigravity cap)
 TEXT_HARD_CAP = MAX_MCP_UTF8_BYTES  # Backward-compatible alias
 BRIEF_HARD_CAP = 9_200
-WORLD_SNAPSHOT_MAX_BYTES = 2_800
+WORLD_MODEL_BRIEF_CAP = 2_500
+WORLD_SNAPSHOT_MAX_BYTES = ace_common.WORLD_SNAPSHOT_MAX_BYTES  # 2,800
 EXEC_STREAM_CAP_BYTES = 20 * 1024 * 1024
 EXEC_KEEP_RUNS = 150
 EXEC_MAX_TOTAL_BYTES = 40 * 1024 * 1024
@@ -77,7 +79,6 @@ _SHUTTING_DOWN = threading.Event()
 _INFLIGHT_LOCK = threading.Lock()
 _INFLIGHT_COND = threading.Condition(_INFLIGHT_LOCK)
 _INFLIGHT_COUNT = 0
-_FTS_ENGINE = ace_fts.AceFtsEngine(CACHE_DIR, STATE_DB_PATH)
 _VM_PREWARM_LOCK = threading.Lock()
 _VM_PREWARM_STARTED = False
 _SIG_CACHE_LOCK = threading.Lock()
@@ -117,70 +118,106 @@ def _get_callable_params(fn: Any) -> frozenset[str]:
     return params
 
 
-class _LockedContractCache:
-    """Thread-safe proxy guarding pinned ContractCache SQLite access and cross-thread reaper close()."""
-
-    def __init__(self, inner: Any) -> None:
-        self._inner = inner
-        self._lock = threading.RLock()
-
-    @property
-    def mem_cache(self) -> Any:
-        return getattr(self._inner, "mem_cache", {})
-
-    def get_contract(self, *args: Any, **kwargs: Any) -> Any:
-        with self._lock:
-            return self._inner.get_contract(*args, **kwargs)
-
-    def get_batch_contracts(self, *args: Any, **kwargs: Any) -> Any:
-        with self._lock:
-            return self._inner.get_batch_contracts(*args, **kwargs)
-
-    def get_manifest_cache(self, *args: Any, **kwargs: Any) -> Any:
-        with self._lock:
-            return self._inner.get_manifest_cache(*args, **kwargs)
-
-    def set_manifest_cache(self, *args: Any, **kwargs: Any) -> Any:
-        with self._lock:
-            return self._inner.set_manifest_cache(*args, **kwargs)
-
-    def close(self) -> None:
-        with self._lock:
-            self._inner.close()
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._inner, name)
-
-
-def _get_hot_contract_cache(repo_root: str) -> tuple[Any, bool]:
-    """Return (ContractCache, must_close). Pins non-ephemeral repos in HotRepoCacheRegistry."""
-    import ace_contracts
-    if (
+def _is_ephemeral_cache_context(repo_root: str) -> bool:
+    return (
         ace_common.is_ephemeral_repo_path(repo_root)
         or ace_common.is_ephemeral_repo_path(CACHE_DIR)
         or ace_common.is_ephemeral_repo_path(ace_common.ACE_CACHE_DIR)
-    ):
-        return ace_contracts.ContractCache(repo_root), True
+    )
+
+
+@contextlib.contextmanager
+def _checkout_contract_cache(repo_root: str) -> Iterator[Any]:
+    """Yield an internally thread-safe ContractCache pinned via HotRepoCacheRegistry.checkout()
+    (or an unpinned ephemeral instance closed strictly in `finally:`). Fixes B1/B2."""
+    import ace_contracts
+    if _is_ephemeral_cache_context(repo_root):
+        cc = ace_contracts.ContractCache(repo_root)
+        try:
+            yield cc
+        finally:
+            try:
+                cc.close()
+            except Exception:
+                pass
+        return
+
+    factory_fn = getattr(ace_contracts, "get_hot_contract_cache", None)
     reg = ace_common.get_hot_repo_registry()
+    if callable(factory_fn):
+        cc, must_close = factory_fn(repo_root)
+        if must_close:
+            try:
+                yield cc
+            finally:
+                try:
+                    cc.close()
+                except Exception:
+                    pass
+            return
+        with reg.checkout(repo_root, ace_common.SLOT_CONTRACT_CACHE) as pinned:
+            yield pinned if pinned is not None else cc
+        return
+
     cc = reg.get_or_create(
         repo_root,
-        "contract_cache",
-        lambda: _LockedContractCache(ace_contracts.ContractCache(repo_root)),
+        ace_common.SLOT_CONTRACT_CACHE,
+        lambda: ace_contracts.ContractCache(repo_root),
     )
-    return cc, False
+    with reg.checkout(repo_root, ace_common.SLOT_CONTRACT_CACHE) as pinned:
+        yield pinned if pinned is not None else cc
 
 
-def _get_hot_fts_engine(repo_root: str) -> tuple[ace_fts.AceFtsEngine, bool]:
-    """Return (AceFtsEngine, must_close). Pins non-ephemeral repos in HotRepoCacheRegistry."""
-    if (
-        ace_common.is_ephemeral_repo_path(repo_root)
-        or ace_common.is_ephemeral_repo_path(CACHE_DIR)
-        or ace_common.is_ephemeral_repo_path(ace_common.ACE_CACHE_DIR)
-    ):
-        return ace_fts.AceFtsEngine(CACHE_DIR, STATE_DB_PATH), True
+@contextlib.contextmanager
+def _checkout_fts_engine(repo_root: str) -> Iterator[ace_fts.AceFtsEngine]:
+    """Yield AceFtsEngine pinned via HotRepoCacheRegistry.checkout(SLOT_FTS) or ephemeral closed in `finally:`."""
+    if _is_ephemeral_cache_context(repo_root):
+        eng = ace_fts.AceFtsEngine(CACHE_DIR, STATE_DB_PATH)
+        try:
+            yield eng
+        finally:
+            try:
+                eng.close()
+            except Exception:
+                pass
+        return
+
     reg = ace_common.get_hot_repo_registry()
-    eng = reg.get_or_create(repo_root, "fts_engine", lambda: ace_fts.AceFtsEngine(CACHE_DIR, STATE_DB_PATH))
-    return eng, False
+    eng = reg.get_or_create(
+        repo_root,
+        ace_common.SLOT_FTS,
+        lambda: ace_fts.AceFtsEngine(CACHE_DIR, STATE_DB_PATH),
+    )
+    with reg.checkout(repo_root, ace_common.SLOT_FTS) as pinned:
+        yield pinned if pinned is not None else eng
+
+
+def _get_cached_contract_mem_safe(ccache: Any, rel_p: str) -> dict[str, Any] | None:
+    """Safely read an in-memory contract dict without unlocked `mem_cache` access (Fixes B2)."""
+    if ccache is None or not rel_p:
+        return None
+    fn = getattr(ccache, "get_cached_contract_mem", None)
+    if callable(fn):
+        try:
+            cd = fn(rel_p)
+            return cd if isinstance(cd, dict) else None
+        except Exception:
+            return None
+    mem_lock = getattr(ccache, "_mem_lock", None)
+    mem_obj = getattr(ccache, "mem_cache", None)
+    if not isinstance(mem_obj, dict):
+        return None
+    try:
+        if mem_lock is not None:
+            with mem_lock:
+                hit = mem_obj.get(rel_p)
+        else:
+            hit = mem_obj.get(rel_p)
+        if isinstance(hit, tuple) and len(hit) >= 3 and isinstance(hit[2], dict):
+            return hit[2]
+    except Exception:
+        return None
+    return None
 
 
 def _get_hot_graph_engine() -> Any | None:
@@ -192,43 +229,33 @@ def _get_hot_graph_engine() -> Any | None:
         return None
 
 
-def _invalidate_repo_manifest_cache(repo_root: str) -> None:
-    """Invalidate cached manifest snapshot in HotRepoCacheRegistry after local mutations."""
+def _invalidate_repo_manifest_cache(
+    repo_root: str,
+    changed_rels: list[str] | tuple[str, ...] = (),
+) -> None:
+    """Invalidate all manifest/verify slots in HotRepoCacheRegistry and notify watcher after mutations (Fixes B3)."""
     if not repo_root:
         return
     try:
-        ace_common.get_hot_repo_registry().invalidate(repo_root, slot="manifest_snap")
+        reg = ace_common.get_hot_repo_registry()
+        for slot_name in (
+            ace_common.SLOT_MANIFEST_DATA,
+            ace_common.SLOT_MANIFEST_MD,
+            ace_common.SLOT_MANIFEST_SNAP,
+            ace_common.SLOT_VERIFY_GT,
+        ):
+            reg.invalidate(repo_root, slot=slot_name)
+    except Exception:
+        pass
+    try:
+        ace_common.notify_repo_paths_changed(repo_root, rel_paths=changed_rels)
     except Exception:
         pass
 
 
-def _extract_symbol_sha1_from_contract(cdict: dict[str, Any] | None, symbol_name: str) -> str | None:
-    """Lookup cached symbol `body_sha1` from an already-loaded contract dict (0 extra parses)."""
-    if not isinstance(cdict, dict) or not symbol_name:
-        return None
-    sym = symbol_name.strip()
-    if not sym:
-        return None
-    for cls in (cdict.get("classes") or []):
-        c_name = str(cls.get("name") or "")
-        c_qual = str(cls.get("qualname") or "")
-        if sym in (c_name, c_qual) and cls.get("body_sha1"):
-            return str(cls["body_sha1"])
-        for m in (cls.get("methods") or []):
-            m_name = str(m.get("name") or "")
-            m_qual = f"{c_qual}.{m_name}" if c_qual else m_name
-            m_short = f"{c_name}.{m_name}" if c_name else m_name
-            if sym in (m_name, m_qual, m_short) and m.get("body_sha1"):
-                return str(m["body_sha1"])
-    for fn in (cdict.get("functions") or []):
-        if sym in (str(fn.get("name") or ""), str(fn.get("qualname") or "")) and fn.get("body_sha1"):
-            return str(fn["body_sha1"])
-    glsl = cdict.get("glsl")
-    if isinstance(glsl, dict):
-        for fn in (glsl.get("functions") or []):
-            if sym == str(fn.get("name") or "") and fn.get("body_sha1"):
-                return str(fn["body_sha1"])
-    return None
+def _extract_symbol_hash_from_contract(cdict: dict[str, Any] | None, symbol_name: str) -> tuple[str, str]:
+    """Lookup cached `(body_sha256, body_sha1)` from an already-loaded contract dict (0 extra parses)."""
+    return ace_common.extract_symbol_hash_from_contract(cdict, symbol_name)
 
 
 def _collect_passive_invariants(
@@ -237,7 +264,7 @@ def _collect_passive_invariants(
     pool: ace_common.BufferedAceStatePool,
     mutations: dict[str, int],
 ) -> str:
-    """Collect up to 2 verified fresh `[ACE invariant: ...]` inline lines with 0 extra disk parses."""
+    """Collect up to 2 verified fresh `[ACE invariant: ...]` inline lines (SHA-256 first, 0 extra parses)."""
     if not repo_root or not file_entries:
         return ""
     try:
@@ -273,11 +300,18 @@ def _collect_passive_invariants(
             )
             if file_changed:
                 sym_name = str(item.get("symbol_name") or "")
+                rec_sha256 = str(item.get("body_sha256") or "")
                 rec_sha1 = str(item.get("body_sha1") or "")
-                if not sym_name or not rec_sha1:
+                if not sym_name or (not rec_sha256 and not rec_sha1):
                     continue
-                cur_sha1 = _extract_symbol_sha1_from_contract(cdict, sym_name)
-                if cur_sha1 is None or cur_sha1 != rec_sha1:
+                cur_sha256, cur_sha1 = _extract_symbol_hash_from_contract(cdict, sym_name)
+                if rec_sha256 and cur_sha256:
+                    if not ace_common._sha_hashes_match(cur_sha256, rec_sha256):
+                        continue
+                elif rec_sha1 and cur_sha1:
+                    if not ace_common._sha_hashes_match(cur_sha1, rec_sha1):
+                        continue
+                else:
                     continue
             seen_eids.add(eid)
             key_s = str(item.get("key") or "")
@@ -296,62 +330,145 @@ def _collect_passive_invariants(
     return ("\n" + "\n".join(lines)) if lines else ""
 
 
-def _upsert_repo_world_snapshot(repo_root: str, source_action: str, rendered_text: str) -> None:
-    """Atomically upsert `repo_world_snapshots` on `graph(action='map'|'manifest')`."""
+def _upsert_repo_world_snapshot_from_manifest(
+    repo_root: str,
+    mdata: dict[str, Any] | None,
+    rendered_text: str,
+) -> None:
+    """Delegate manifest Repo World Model 2.0 snapshot upsert to canonical `ace_common.upsert_repo_world_snapshot` (Fixes B4)."""
     if not repo_root or not os.path.isdir(repo_root) or not rendered_text:
         return
     if rendered_text.lstrip().startswith("ERROR:"):
         return
     try:
-        repo_id, canon_root = ace_common.ace_repo_id(repo_root)
-        git_head = ace_common.read_git_head_fast(canon_root)
-        repo_fp, _ = ace_common.compute_repo_fingerprint(canon_root)
-        summary_md = ace_common.clamp_utf8_bytes(rendered_text.strip(), max_bytes=WORLD_SNAPSHOT_MAX_BYTES)
-        top_hubs: list[str] = []
         recipes: list[str] = []
-        if source_action == "map":
-            for ln in rendered_text.splitlines():
-                s = ln.strip()
-                if s and not s.startswith(("===", "---", "#")) and (":L" in s or "in=" in s or "hub" in s.lower()):
-                    top_hubs.append(s[:160])
-                    if len(top_hubs) >= 12:
-                        break
-        elif source_action == "manifest":
-            for ln in rendered_text.splitlines():
-                s = ln.strip()
-                if any(tok in s.lower() for tok in ("pytest", "unittest", "gradle", "cargo", "npm ", "go test", "cmake", "dotnet", "test_inventory")):
-                    recipes.append(s[:160])
-                    if len(recipes) >= 10:
-                        break
-        con = _open_state_db()
-        try:
-            ace_common.ensure_ace_state_schema(con)
-
-            def _do_upsert() -> None:
-                prev = con.execute(
-                    "SELECT top_hubs_json, recipes_json FROM repo_world_snapshots WHERE repo_id=?",
-                    (repo_id,),
-                ).fetchone()
-                prev_hubs = str(prev[0]) if prev and prev[0] else "[]"
-                prev_recipes = str(prev[1]) if prev and prev[1] else "[]"
-                hubs_j = json.dumps(top_hubs, ensure_ascii=False) if top_hubs else prev_hubs
-                recipes_j = json.dumps(recipes, ensure_ascii=False) if recipes else prev_recipes
-                con.execute(
-                    "INSERT INTO repo_world_snapshots "
-                    "(repo_id, repo_root, git_head, repo_fp, summary_md, top_hubs_json, recipes_json, updated_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
-                    "ON CONFLICT(repo_id) DO UPDATE SET "
-                    "repo_root=excluded.repo_root, git_head=excluded.git_head, repo_fp=excluded.repo_fp, "
-                    "summary_md=excluded.summary_md, top_hubs_json=excluded.top_hubs_json, "
-                    "recipes_json=excluded.recipes_json, updated_at=excluded.updated_at",
-                    (repo_id, canon_root, git_head, repo_fp, summary_md, hubs_j, recipes_j, time.time()),
-                )
-
-            ace_common.sqlite_write_immediate(con, STATE_DB_PATH, _do_upsert)
-        finally:
-            con.close()
+        for ln in rendered_text.splitlines():
+            s = ln.strip()
+            if any(
+                tok in s.lower()
+                for tok in ("pytest", "unittest", "gradle", "cargo", "npm ", "go test", "cmake", "dotnet", "test_inventory")
+            ):
+                recipes.append(s[:160])
+                if len(recipes) >= 10:
+                    break
+        modules: list[dict[str, Any]] | None = None
+        tests_for: dict[str, list[str]] | None = None
+        if isinstance(mdata, dict):
+            raw_mods = mdata.get("modules")
+            if isinstance(raw_mods, list):
+                modules = [m for m in raw_mods if isinstance(m, dict)][:20] or None
+            raw_tf = mdata.get("tests_for")
+            if isinstance(raw_tf, dict):
+                tests_for = {
+                    str(k): ([str(x) for x in v[:5]] if isinstance(v, list) else [str(v)])
+                    for k, v in list(raw_tf.items())[:40]
+                    if str(k or "").strip()
+                } or None
+        ace_common.upsert_repo_world_snapshot(
+            repo_root,
+            summary_md=rendered_text.strip(),
+            recipes=recipes or None,
+            tests_for=tests_for,
+            modules=modules,
+            state_db_path=STATE_DB_PATH,
+            source_action="manifest",
+        )
     except Exception as exc:
         _log_err(f"world snapshot upsert err: {exc}")
+
+
+def _snap_lines_fallback(
+    numbered_lines: list[tuple[int, str]],
+    req_start: int,
+    req_end: int,
+    total_lines: int,
+    budget_bytes: int,
+    cdict: dict[str, Any] | None,
+    rel_path: str,
+) -> dict[str, Any]:
+    """Resilient AST-boundary-snapped truncation fallback matching Frozen §4.2B."""
+    eff_budget = max(64, int(budget_bytes))
+    eff_total = max(int(total_lines or 0), numbered_lines[-1][0] if numbered_lines else 0)
+    eff_start = max(1, int(req_start or (numbered_lines[0][0] if numbered_lines else 1)))
+    eff_end = min(eff_total, max(eff_start, int(req_end or eff_total))) if eff_total > 0 else max(eff_start, int(req_end or eff_start))
+    if not numbered_lines:
+        return {"text": "", "cut_line": max(0, eff_start - 1), "truncated": False, "snapped": False, "mid_symbol": "", "remaining_symbols": []}
+    full_text = "\n".join(ltxt for _, ltxt in numbered_lines)
+    if _utf8_len(full_text) <= eff_budget:
+        return {"text": full_text, "cut_line": int(numbered_lines[-1][0]), "truncated": False, "snapped": False, "mid_symbol": "", "remaining_symbols": []}
+
+    trailer_res = 180 if eff_budget > 240 else min(180, max(48, eff_budget // 3))
+    line_budget = max(16, eff_budget - trailer_res - 1)
+    spans: list[tuple[str, int, int]] = []
+    if isinstance(cdict, dict):
+        for cls in (cdict.get("classes") or []):
+            if not isinstance(cls, dict):
+                continue
+            cn = str(cls.get("name") or "")
+            for m in (cls.get("methods") or []):
+                if isinstance(m, dict):
+                    ms, me = int(m.get("start_line") or 0), int(m.get("end_line") or 0)
+                    mn = str(m.get("name") or "")
+                    if mn and ms > 0 and me >= ms:
+                        spans.append((f"{cn}.{mn}" if cn else mn, ms, me))
+        for fn in (cdict.get("functions") or []):
+            if isinstance(fn, dict):
+                fs, fe = int(fn.get("start_line") or 0), int(fn.get("end_line") or 0)
+                fnn = str(fn.get("name") or "")
+                if fnn and fs > 0 and fe >= fs:
+                    spans.append((fnn, fs, fe))
+        spans.sort(key=lambda x: (x[1], -(x[2] - x[1])))
+
+    acc = 0
+    raw_idx = 0
+    for idx, (_lno, ltxt) in enumerate(numbered_lines):
+        lb = _utf8_len(ltxt) + (1 if idx > 0 else 0)
+        if acc + lb > line_budget:
+            break
+        acc += lb
+        raw_idx = idx + 1
+    if raw_idx <= 0:
+        first_lno, first_txt = numbered_lines[0]
+        clamped = ace_common._truncate_utf8_head(first_txt, max(16, line_budget - 16), prefer_newline=False) + " ...[clamped]"
+        trailer = f"... [budget-capped at L{first_lno}/{eff_total}L; next: {rel_path}:{first_lno + 1}-{eff_end}@lines]"
+        out = f"{clamped}\n{trailer}"
+        return {"text": ace_common._truncate_utf8_head(out, eff_budget, prefer_newline=False), "cut_line": first_lno, "truncated": True, "snapped": False, "mid_symbol": "", "remaining_symbols": []}
+
+    cut_idx = raw_idx
+    raw_cut_ln = int(numbered_lines[raw_idx - 1][0])
+    snapped = False
+    mid_sym = ""
+    for qname, s_ln, e_ln in spans:
+        if s_ln < raw_cut_ln < e_ln:
+            if s_ln > eff_start:
+                snap_lines = [p for p in numbered_lines[:raw_idx] if p[0] < s_ln]
+                snap_b = sum(_utf8_len(t) + 1 for _, t in snap_lines)
+                if len(snap_lines) >= 12 or snap_b >= int(line_budget * 0.45):
+                    cut_idx = len(snap_lines)
+                    snapped = True
+                    break
+            mid_sym = f"{qname} L{s_ln}-{e_ln}"
+            break
+
+    kept = numbered_lines[:cut_idx]
+    cut_ln = int(kept[-1][0]) if kept else eff_start
+    rem_syms = [f"{qn}(L{s}-{e})" for qn, s, e in spans if e > cut_ln and s <= eff_end]
+    tag = "snapped" if snapped else "budget-capped"
+    if rem_syms:
+        head_syms = ", ".join(rem_syms[:2])
+        more = f", +{len(rem_syms) - 2} more" if len(rem_syms) > 2 else ""
+        mid_part = f" mid-symbol: {mid_sym};" if mid_sym else ""
+        trailer = f"... [{tag} at L{cut_ln}/{eff_total}L;{mid_part} remaining: {head_syms}{more} | next: {rel_path}:{cut_ln + 1}-{eff_end}@lines]"
+    else:
+        mid_part = f" [mid-symbol: {mid_sym}]" if mid_sym else ""
+        trailer = f"... [{tag} at L{cut_ln}/{eff_total}L;{mid_part} remaining: (trailing lines only)]"
+    if _utf8_len(trailer) > trailer_res:
+        trailer = ace_common._truncate_utf8_head(trailer, max(24, trailer_res - 2), prefer_newline=False) + "]"
+    body = "\n".join(t for _, t in kept)
+    out = f"{body}\n{trailer}"
+    if _utf8_len(out) > eff_budget:
+        out = ace_common._truncate_utf8_head(body, max(16, eff_budget - _utf8_len(trailer) - 1), prefer_newline=True) + "\n" + trailer
+    return {"text": out, "cut_line": cut_ln, "truncated": True, "snapped": snapped, "mid_symbol": mid_sym, "remaining_symbols": rem_syms}
 
 
 def _schedule_vm_prewarm() -> None:
@@ -707,8 +824,7 @@ def _tool_read(args: dict[str, Any], meta: dict[str, Any]) -> list[dict[str, Any
         if not str_items:
             return [{"type": "text", "text": "ERROR: 'items' must contain at least one non-empty item spec."}]
 
-        ccache, close_cc = _get_hot_contract_cache(eff_root)
-        try:
+        with _checkout_contract_cache(eff_root) as ccache:
             br_params = _get_callable_params(ace_contracts.batch_read)
             br_kwargs: dict[str, Any] = {
                 "default_mode": def_mode,
@@ -729,7 +845,6 @@ def _tool_read(args: dict[str, Any], meta: dict[str, Any]) -> list[dict[str, Any
                 pool = _get_state_pool()
                 rcid_val = str(meta.get("root_cid") or meta.get("cid") or "default")
                 acid_val = str(meta.get("cid") or meta.get("root_cid") or "")
-                mem_cache_obj = getattr(ccache, "mem_cache", None)
                 for pm in (bres.get("per_item_meta") or []):
                     rel_p = str(pm.get("rel") or "")
                     if not rel_p:
@@ -743,11 +858,7 @@ def _tool_read(args: dict[str, Any], meta: dict[str, Any]) -> list[dict[str, Any
                             range_str=str(pm.get("mode") or def_mode),
                             agent_cid=acid_val,
                         )
-                        cdict_hot: dict[str, Any] | None = None
-                        if isinstance(mem_cache_obj, dict):
-                            hit = mem_cache_obj.get(rel_p)
-                            if isinstance(hit, tuple) and len(hit) >= 3 and isinstance(hit[2], dict):
-                                cdict_hot = hit[2]
+                        cdict_hot = _get_cached_contract_mem_safe(ccache, rel_p)
                         file_entries_inv.append((cand_abs, rel_p, cdict_hot))
                 if file_entries_inv:
                     inv_note = _collect_passive_invariants(
@@ -760,12 +871,6 @@ def _tool_read(args: dict[str, Any], meta: dict[str, Any]) -> list[dict[str, Any
             if inv_note and _utf8_len(out_txt) + _utf8_len(inv_note) <= MAX_MCP_UTF8_BYTES:
                 out_txt += inv_note
             return [{"type": "text", "text": _clamp_text(out_txt, cap=MAX_MCP_UTF8_BYTES, meta=meta, allow_spill=False)}]
-        finally:
-            if close_cc:
-                try:
-                    ccache.close()
-                except Exception:
-                    pass
 
     raw_path = str(args.get("path") or "").strip()
     if not raw_path:
@@ -860,8 +965,7 @@ def _tool_read(args: dict[str, Any], meta: dict[str, Any]) -> list[dict[str, Any
         raw_mb = args.get("max_bytes")
         cap = min(max(512, int(raw_mb)), 9_200) if raw_mb is not None else 9_200
         ext = os.path.splitext(abs_path)[1].lower()
-        ccache, close_cc = _get_hot_contract_cache(repo_root)
-        try:
+        with _checkout_contract_cache(repo_root) as ccache:
             if ext in ace_contracts.EXT_TO_LANG:
                 cdict, card = ccache.get_contract(rel_p)
                 inv_note = (
@@ -886,12 +990,6 @@ def _tool_read(args: dict[str, Any], meta: dict[str, Any]) -> list[dict[str, Any
                 else ""
             )
             return [{"type": "text", "text": _clamp_text(bc + mem_note + inv_note, cap=min(cap, MAX_MCP_UTF8_BYTES), meta=meta, label=f"contract:{base_name}", allow_spill=False)}]
-        finally:
-            if close_cc:
-                try:
-                    ccache.close()
-                except Exception:
-                    pass
 
     if mode == "diff":
         cwd = os.path.dirname(abs_path)
@@ -919,60 +1017,60 @@ def _tool_read(args: dict[str, Any], meta: dict[str, Any]) -> list[dict[str, Any
         end_req = int(end_arg) if end_arg is not None else (start + 149)
         if end_req < start:
             end_req = start
-        ccache, close_cc = _get_hot_contract_cache(repo_root)
-        try:
+        ext = os.path.splitext(abs_path)[1].lower()
+        with _checkout_contract_cache(repo_root) as ccache:
             rwb_params = _get_callable_params(ace_contracts.read_with_breadcrumbs)
             bc_raw = (
                 ace_contracts.read_with_breadcrumbs(repo_root, rel_p, start, end_req, cache=ccache)
                 if "cache" in rwb_params
                 else ace_contracts.read_with_breadcrumbs(repo_root, rel_p, start, end_req)
             )
-            cdict_hot: dict[str, Any] | None = None
-            mem_cache_obj = getattr(ccache, "mem_cache", None)
-            if isinstance(mem_cache_obj, dict):
-                hit = mem_cache_obj.get(rel_p)
-                if isinstance(hit, tuple) and len(hit) >= 3 and isinstance(hit[2], dict):
-                    cdict_hot = hit[2]
+            cdict_hot = _get_cached_contract_mem_safe(ccache, rel_p)
+            if cdict_hot is None and ext in ace_contracts.EXT_TO_LANG:
+                try:
+                    cdict_hot, _ = ccache.get_contract(rel_p)
+                except Exception:
+                    cdict_hot = None
             inv_note = (
                 _collect_passive_invariants(repo_root, [(abs_path, rel_p, cdict_hot)], pool_ref, mutations_snap)
                 if pool_ref is not None
                 else ""
             )
-        finally:
-            if close_cc:
-                try:
-                    ccache.close()
-                except Exception:
-                    pass
         extra_note = mem_note + inv_note
         bc_lines = bc_raw.splitlines()
         raw_mb = args.get("max_bytes")
         cap = min(max(512, int(raw_mb)), MAX_MCP_UTF8_BYTES) if raw_mb is not None else MAX_MCP_UTF8_BYTES
         mem_note_b = _utf8_len(extra_note)
-        byte_budget = max(1_200, cap - mem_note_b - 180)
+        byte_budget = max(512, cap - mem_note_b)
         if _utf8_len(bc_raw) <= byte_budget:
             return [{"type": "text", "text": _clamp_text(bc_raw + extra_note, cap=cap, meta=meta, label=f"lines:{base_name}", allow_spill=False)}]
-        buf = [bc_lines[0]] if bc_lines else []
-        cur_bytes = (_utf8_len(buf[0]) + 1) if buf else 0
-        last_shown = start - 1
-        m_tot = re.search(r"\(total (\d+) lines\)", buf[0]) if buf else None
-        total = int(m_tot.group(1)) if m_tot else len(bc_lines)
+
+        header_line = bc_lines[0] if bc_lines else ""
+        m_tot = (
+            re.search(r"\((\d+)L\)", header_line)
+            or re.search(r"\(total (\d+) lines\)", header_line)
+        ) if header_line else None
+        total = int(m_tot.group(1)) if m_tot else max(len(bc_lines) - 1, end_req)
+        numbered_lines: list[tuple[int, str]] = []
         for row in bc_lines[1:]:
-            row_b = _utf8_len(row) + 1
-            if cur_bytes + row_b > byte_budget:
-                if last_shown < start:
-                    avail = max(180, byte_budget - cur_bytes - 32)
-                    buf.append(ace_common._truncate_utf8_head(row, avail) + " ...[line clamped]")
-                    last_shown = start
-                break
-            buf.append(row)
-            cur_bytes += row_b
             m_ln = re.match(r"^\s*(\d+):", row)
             if m_ln:
-                last_shown = int(m_ln.group(1))
-        if last_shown < total:
-            buf.append(f"... (next_start={last_shown + 1}, total_lines={total})")
-        return [{"type": "text", "text": _clamp_text("\n".join(buf) + extra_note, cap=cap, meta=meta, label=f"lines:{base_name}", allow_spill=False)}]
+                numbered_lines.append((int(m_ln.group(1)), row))
+            elif numbered_lines:
+                numbered_lines.append((numbered_lines[-1][0], row))
+            else:
+                numbered_lines.append((start, row))
+
+        hdr_b = (_utf8_len(header_line) + 1) if header_line else 0
+        slice_budget = max(256, byte_budget - hdr_b)
+        snap_fn = getattr(ace_contracts, "snap_lines_to_ast_boundary", None)
+        if callable(snap_fn) and numbered_lines:
+            snap_res = snap_fn(numbered_lines, start, end_req, total, slice_budget, cdict_hot, rel_p)
+        else:
+            snap_res = _snap_lines_fallback(numbered_lines, start, end_req, total, slice_budget, cdict_hot, rel_p)
+        body_txt = str(snap_res.get("text") or "")
+        combined = f"{header_line}\n{body_txt}" if header_line else body_txt
+        return [{"type": "text", "text": _clamp_text(combined + extra_note, cap=cap, meta=meta, label=f"lines:{base_name}", allow_spill=False)}]
 
     res, text = ace_outliner.outline_file(abs_path)
 
@@ -1068,9 +1166,7 @@ def _tool_grep(args: dict[str, Any], meta: dict[str, Any]) -> list[dict[str, Any
         is_regex = bool(args.get("regex", False))
         lim = int(args.get("limit") or 80)
 
-        ccache, close_cc = _get_hot_contract_cache(eff_root)
-        fts_eng, close_fts = _get_hot_fts_engine(eff_root)
-        try:
+        with _checkout_contract_cache(eff_root) as ccache, _checkout_fts_engine(eff_root) as fts_eng:
             bg_params = _get_callable_params(ace_contracts.batch_grep)
             if "fts_engine" in bg_params and "contract_cache" in bg_params:
                 gres = ace_contracts.batch_grep(
@@ -1094,17 +1190,6 @@ def _tool_grep(args: dict[str, Any], meta: dict[str, Any]) -> list[dict[str, Any
                     contract_cache=ccache,
                 )
             return [{"type": "text", "text": _clamp_text(str(gres.get("text") or ""), cap=MAX_MCP_UTF8_BYTES, meta=meta, allow_spill=False)}]
-        finally:
-            if close_fts:
-                try:
-                    fts_eng.close()
-                except Exception:
-                    pass
-            if close_cc:
-                try:
-                    ccache.close()
-                except Exception:
-                    pass
 
     query = str(args.get("query") or "")
     if not query:
@@ -1125,8 +1210,7 @@ def _tool_grep(args: dict[str, Any], meta: dict[str, Any]) -> list[dict[str, Any
             root_dir = os.path.dirname(resolved) if os.path.isfile(resolved) else resolved
             scan_dir = resolved
 
-    fts_eng, close_fts = _get_hot_fts_engine(root_dir)
-    try:
+    with _checkout_fts_engine(root_dir) as fts_eng:
         res = fts_eng.search(
             root_dir=root_dir,
             query=query,
@@ -1137,12 +1221,6 @@ def _tool_grep(args: dict[str, Any], meta: dict[str, Any]) -> list[dict[str, Any
             context=int(args.get("context") if args.get("context") is not None else 1),
             max_chars=40_000,
         )
-    finally:
-        if close_fts:
-            try:
-                fts_eng.close()
-            except Exception:
-                pass
     return [{"type": "text", "text": _clamp_text(res, meta=meta, label=f"grep:{query[:40]}")}]
 
 
@@ -1390,27 +1468,20 @@ def _tool_exec(args: dict[str, Any], meta: dict[str, Any], req_id_key: str) -> l
         except ImportError as exc:
             return [{"type": "text", "text": f"ERROR: ace_vm module unavailable: {exc}"}]
         diag_params = _get_callable_params(ace_vm.run_verify_diagnose)
-        ccache = None
-        close_cc = False
-        try:
-            diag_kwargs: dict[str, Any] = {
-                "repo_root": cwd_resolved,
-                "cmd": cmd,
-                "branch_id": branch_id,
-                "timeout": timeout,
-                "root_cid": root_cid,
-                "max_bytes": 9200,
-            }
-            if "contract_cache" in diag_params:
-                ccache, close_cc = _get_hot_contract_cache(cwd_resolved)
+        diag_kwargs: dict[str, Any] = {
+            "repo_root": cwd_resolved,
+            "cmd": cmd,
+            "branch_id": branch_id,
+            "timeout": timeout,
+            "root_cid": root_cid,
+            "max_bytes": 9200,
+        }
+        if "contract_cache" in diag_params:
+            with _checkout_contract_cache(cwd_resolved) as ccache:
                 diag_kwargs["contract_cache"] = ccache
+                diag_text = ace_vm.run_verify_diagnose(**diag_kwargs)
+        else:
             diag_text = ace_vm.run_verify_diagnose(**diag_kwargs)
-        finally:
-            if close_cc and ccache is not None:
-                try:
-                    ccache.close()
-                except Exception:
-                    pass
         return [{
             "type": "text",
             "text": _clamp_text(str(diag_text), cap=MAX_MCP_UTF8_BYTES, meta=meta, label="exec:diagnose", allow_spill=False),
@@ -1501,7 +1572,8 @@ def _tool_exec(args: dict[str, Any], meta: dict[str, Any], req_id_key: str) -> l
                         _log_err(f"patch_verify mutations err: {exc}")
                     finally:
                         con.close()
-                _invalidate_repo_manifest_cache(repo_root)
+                changed_rels = [str(d.get("path") or "") for d in (res.get("diffs") or []) if d.get("path")]
+                _invalidate_repo_manifest_cache(repo_root, changed_rels=changed_rels)
 
             tag_hdr = "PATCH_VERIFY DRY_RUN OK" if is_dry_run else "PATCH_VERIFY OK"
             lines_out = [
@@ -1740,55 +1812,83 @@ REPO_KNOWLEDGE_MAX_ENTRIES = 200
 REPO_KNOWLEDGE_STALE_DECAY_SEC = 30.0 * 86400.0
 
 
+def _compute_anchor_symbol_hashes(abs_p: str, sym_part: str) -> tuple[str, str, bool]:
+    """Compute `(body_sha256, body_sha1, found)` for a symbol anchor using ace_outliner + ace_common."""
+    try:
+        res, text = ace_outliner.outline_file(abs_p)
+        matches = ace_outliner.find_symbols(res, sym_part)
+        if matches:
+            m = matches[0]
+            lines = text.splitlines()
+            lo = max(1, int(m.start_line))
+            hi = min(len(lines), max(lo, int(m.end_line)))
+            body = "\n".join(lines[lo - 1 : hi])
+            return ace_common.sha256_text_normalized(body), ace_common.sha1_text_normalized(body), True
+    except Exception:
+        pass
+    s256, s1, found = ace_common._extract_symbol_hashes_from_file(abs_p, sym_part)
+    if found:
+        return s256, s1, True
+    try:
+        b_sha1, ok1 = ace_outliner.compute_symbol_body_sha1(abs_p, sym_part)
+        if ok1:
+            return "", b_sha1, True
+    except Exception:
+        pass
+    return "", "", False
+
+
 def _check_repo_anchors_staleness(
-    anchors: list[tuple[str, str, str, str, int, int]],
+    anchors: list[tuple[str, str, str, str, str, int, int]],
     repo_root: str,
     mutations: dict[str, int],
     verified_at_ns: int,
+    *,
+    contract_cache: Any = None,
 ) -> tuple[list[str], bool]:
-    """Check symbol-granular body_sha1 (or file mtime/size) staleness for repo_knowledge anchors."""
+    """Check symbol-granular body_sha256 (with body_sha1 fallback) staleness for repo_knowledge anchors."""
     stale_msgs: list[str] = []
-    for rel_p, norm_p, sym_name, rec_sha1, rec_mtime, rec_size in anchors:
-        abs_p = norm_p if os.path.isabs(norm_p) else os.path.join(repo_root, rel_p)
-        try:
-            st = os.stat(abs_p)
-        except OSError:
-            stale_msgs.append(f"{rel_p}(missing)")
-            continue
-        file_changed = (st.st_mtime_ns != rec_mtime or st.st_size != rec_size or mutations.get(norm_p, 0) > verified_at_ns)
-        if not file_changed:
-            continue
-        if sym_name and rec_sha1:
-            cur_sha1, found = ace_outliner.compute_symbol_body_sha1(abs_p, sym_name)
-            if found and cur_sha1 == rec_sha1:
-                # Unrelated lines edited elsewhere in file — symbol body untouched -> NOT stale!
-                continue
-            stale_msgs.append(f"{rel_p}::{sym_name}({'missing' if not found else 'changed'})")
-        else:
-            stale_msgs.append(rel_p)
+    for rel_p, norm_p, sym_name, rec_sha256, rec_sha1, rec_mtime, rec_size in anchors:
+        ok_anc, reason = ace_common._verify_single_anchor(
+            repo_root,
+            rel_p,
+            norm_p,
+            sym_name,
+            rec_sha256,
+            rec_sha1,
+            rec_mtime,
+            rec_size,
+            mutations=mutations,
+            verified_at_ns=verified_at_ns,
+            contract_cache=contract_cache,
+        )
+        if not ok_anc and reason:
+            stale_msgs.append(reason)
     return stale_msgs, bool(stale_msgs)
 
 
 def _batch_fetch_repo_anchors(
     con: sqlite3.Connection,
     entry_ids: list[int],
-) -> dict[int, list[tuple[str, str, str, str, int, int]]]:
-    """Fetch `repo_knowledge_anchors` for `entry_ids` in batched IN(...) queries (0 N+1 SQL)."""
-    out: dict[int, list[tuple[str, str, str, str, int, int]]] = {}
+) -> dict[int, list[tuple[str, str, str, str, str, int, int]]]:
+    """Fetch `repo_knowledge_anchors` (incl. `body_sha256`) for `entry_ids` in batched IN(...) queries."""
+    out: dict[int, list[tuple[str, str, str, str, str, int, int]]] = {}
     if not entry_ids:
         return out
+    rka_cols = {r[1] for r in con.execute("PRAGMA table_info(repo_knowledge_anchors)").fetchall()}
+    sha256_expr = "COALESCE(body_sha256, '')" if "body_sha256" in rka_cols else "''"
     unique_ids = list(dict.fromkeys(int(x) for x in entry_ids))
     for i in range(0, len(unique_ids), 400):
         chunk = unique_ids[i : i + 400]
         qm = ",".join("?" for _ in chunk)
         rows = con.execute(
-            f"SELECT entry_id, rel_path, norm_path, symbol_name, body_sha1, file_mtime_ns, file_size "
+            f"SELECT entry_id, rel_path, norm_path, symbol_name, {sha256_expr}, body_sha1, file_mtime_ns, file_size "
             f"FROM repo_knowledge_anchors WHERE entry_id IN ({qm})",
             chunk,
         ).fetchall()
         for r in rows:
             out.setdefault(int(r[0]), []).append(
-                (str(r[1]), str(r[2]), str(r[3]), str(r[4]), int(r[5]), int(r[6]))
+                (str(r[1]), str(r[2]), str(r[3]), str(r[4] or ""), str(r[5] or ""), int(r[6]), int(r[7]))
             )
     return out
 
@@ -1800,16 +1900,19 @@ def _handle_repo_memory(
     con: sqlite3.Connection,
     raw_scope: str,
 ) -> list[dict[str, Any]]:
-    """Persistent Layer-2 Repo World Model inside ace_state.db (scope='repo' or 'repo:<path>')."""
+    """Persistent Layer-2 Repo World Model 2.0 inside ace_state.db (scope='repo' or 'repo:<path>')."""
     ace_common.ensure_ace_state_schema(con)
     scope_path = raw_scope[5:].strip() if raw_scope.lower().startswith("repo:") else ""
     ws_paths = meta.get("workspace_paths") or []
     base_root = _resolve_path(scope_path, meta) if scope_path else (ws_paths[0] if ws_paths else os.getcwd())
     repo_id, repo_root = ace_common.ace_repo_id(base_root)
+    pool_opt: ace_common.BufferedAceStatePool | None = None
     if not ace_common.is_ephemeral_repo_path(STATE_DB_PATH):
         try:
-            mutations = _get_state_pool().get_mutations_snapshot()
+            pool_opt = _get_state_pool()
+            mutations = pool_opt.get_mutations_snapshot()
         except Exception:
+            pool_opt = None
             mutations = _load_mutations_map(con)
     else:
         mutations = _load_mutations_map(con)
@@ -1831,7 +1934,7 @@ def _handle_repo_memory(
         if not files_arg:
             return [{"type": "text", "text": "ERROR: repo knowledge requires >=1 anchor in 'files' (e.g. ['src/foo.py::bar_fn'] or ['src/foo.py'])."}]
 
-        anchors_data: list[tuple[str, str, str, str, int, int]] = []
+        anchors_data: list[tuple[str, str, str, str, str, int, int]] = []
         for raw_a in files_arg[:12]:
             s = str(raw_a or "").strip()
             if not s:
@@ -1852,12 +1955,13 @@ def _handle_repo_memory(
                 mtime_ns, sz = st.st_mtime_ns, st.st_size
             except OSError:
                 return [{"type": "text", "text": f"ERROR: anchor path does not exist: {abs_p}"}]
+            b_sha256 = ""
             b_sha1 = ""
             if sym_part:
-                b_sha1, found = ace_outliner.compute_symbol_body_sha1(abs_p, sym_part)
+                b_sha256, b_sha1, found = _compute_anchor_symbol_hashes(abs_p, sym_part)
                 if not found:
                     return [{"type": "text", "text": f"ERROR: anchor symbol '{sym_part}' not found in '{rel_p}'."}]
-            anchors_data.append((rel_p, norm_p, sym_part, b_sha1, mtime_ns, sz))
+            anchors_data.append((rel_p, norm_p, sym_part, b_sha256, b_sha1, mtime_ns, sz))
 
         if not anchors_data:
             return [{"type": "text", "text": "ERROR: at least one valid anchor is required."}]
@@ -1884,11 +1988,11 @@ def _handle_repo_memory(
                 )
                 eid = int(cur.lastrowid)
                 verb_s = "saved"
-            for rel_p, norm_p, sym_part, b_sha1, mtime_ns, sz in anchors_data:
+            for rel_p, norm_p, sym_part, b_sha256, b_sha1, mtime_ns, sz in anchors_data:
                 con.execute(
-                    "INSERT INTO repo_knowledge_anchors(entry_id, rel_path, norm_path, symbol_name, body_sha1, file_mtime_ns, file_size) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    (eid, rel_p, norm_p, sym_part, b_sha1, mtime_ns, sz),
+                    "INSERT INTO repo_knowledge_anchors(entry_id, rel_path, norm_path, symbol_name, body_sha1, body_sha256, file_mtime_ns, file_size) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (eid, rel_p, norm_p, sym_part, b_sha1, b_sha256, mtime_ns, sz),
                 )
             cnt_row = con.execute("SELECT COUNT(*) FROM repo_knowledge WHERE repo_id=?", (repo_id,)).fetchone()
             if cnt_row and int(cnt_row[0]) > REPO_KNOWLEDGE_MAX_ENTRIES:
@@ -1902,7 +2006,7 @@ def _handle_repo_memory(
             return verb_s
 
         verb = ace_common.sqlite_write_immediate(con, STATE_DB_PATH, _do_put)
-        anc_str = ", ".join(f"{r}::{s}" if s else r for r, _, s, _, _, _ in anchors_data)
+        anc_str = ", ".join(f"{r}::{s}" if s else r for r, _, s, _, _, _, _ in anchors_data)
         return [{"type": "text", "text": f"REPO_MEMORY {verb}: [{kind}] {key} (repo={repo_id}, anchors=[{anc_str}])"}]
 
     if action == "delete":
@@ -1953,20 +2057,49 @@ def _handle_repo_memory(
         if not row:
             return [{"type": "text", "text": f"REPO_MEMORY key '{key}' not found in repo={repo_id}."}]
         eid, k, kind, val, gsha, ver_at = row
-        ancs = con.execute(
-            "SELECT rel_path, norm_path, symbol_name, body_sha1, file_mtime_ns, file_size FROM repo_knowledge_anchors WHERE entry_id=?",
-            (eid,),
-        ).fetchall()
+        ancs = _batch_fetch_repo_anchors(con, [int(eid)]).get(int(eid), [])
         stale_msgs, is_stale = _check_repo_anchors_staleness(ancs, repo_root, mutations, int(ver_at * 1e9))
         st_tag = f" [STALE: {', '.join(stale_msgs)}]" if is_stale else " [FRESH]"
-        anc_str = ", ".join(f"{r}::{s}" if s else r for r, _, s, _, _, _ in ancs)
+        anc_str = ", ".join(f"{r}::{s}" if s else r for r, _, s, _, _, _, _ in ancs)
         return [{"type": "text", "text": _clamp_text(f"[{kind}] {k}{st_tag} (repo={repo_id}, sha={gsha or '-'}, anchors=[{anc_str}]):\n{val}", meta=meta, label=f"repo:get:{key[:32]}")}]
 
-    # action == "brief" or "search" (pull-only, zero-spill <= BRIEF_HARD_CAP)
+    # action == "brief": Repo World Model 2.0 task-scoped retrieval (strictly <= 2,500 B, 0 spills, 0 false [WORLD_DRIFT])
     query = str(args.get("query") or "").strip()
+    if action == "brief":
+        if os.path.isdir(repo_root):
+            with _checkout_contract_cache(repo_root) as ccache:
+                wm = ace_common.query_world_model(
+                    repo_root,
+                    query=query,
+                    max_bytes=WORLD_MODEL_BRIEF_CAP,
+                    state_db_path=STATE_DB_PATH,
+                    contract_cache=ccache,
+                    pool=pool_opt,
+                )
+        else:
+            wm = ace_common.query_world_model(
+                repo_root,
+                query=query,
+                max_bytes=WORLD_MODEL_BRIEF_CAP,
+                state_db_path=STATE_DB_PATH,
+                pool=pool_opt,
+            )
+        rendered_md = str(wm.get("rendered_md") or "")
+        return [{
+            "type": "text",
+            "text": _clamp_text(
+                rendered_md,
+                cap=WORLD_MODEL_BRIEF_CAP,
+                meta=meta,
+                label="repo:brief",
+                allow_spill=False,
+            ),
+        }]
+
+    # action == "search" (repo_knowledge FTS + SHA-256 freshness ranking)
     limit_raw = args.get("limit")
     limit = max(1, min(int(limit_raw), 25)) if limit_raw is not None else 15
-    max_bytes = BRIEF_HARD_CAP if action == "brief" else 7_500
+    max_bytes = 7_500
 
     kind_prior = {"invariant": 1.35, "hotspot": 1.25, "contract": 1.20, "decision": 1.15, "recipe": 1.10, "fact": 1.0}
     candidates: list[tuple[int, str, str, str, str, float, float]] = []
@@ -1992,7 +2125,7 @@ def _handle_repo_memory(
             for r in all_rows:
                 hay = f"{r[1]} {r[2]} {r[3]}".lower()
                 hits = sum(1 for t in tokens if t.lower() in hay)
-                if hits > 0 or action == "brief":
+                if hits > 0:
                     candidates.append((int(r[0]), r[1], r[2], r[3], r[4], float(r[5]), 1.0 + hits * 1.5))
         else:
             for r in fts_hits:
@@ -2005,7 +2138,6 @@ def _handle_repo_memory(
         for r in rows:
             candidates.append((int(r[0]), r[1], r[2], r[3], r[4], float(r[5]), 1.0))
 
-    # Single batched anchor lookup (eliminates N+1 SQL queries)
     anchors_by_eid = _batch_fetch_repo_anchors(con, [c[0] for c in candidates])
 
     scored: list[tuple[float, str, str, str, list[str], list[str]]] = []
@@ -2017,46 +2149,17 @@ def _handle_repo_memory(
             continue
         fresh_mult = 0.35 if is_stale else 1.0
         final_sc = base_sc * kind_prior.get(kind, 1.0) * fresh_mult
-        anc_labels = [f"{r}::{s}" if s else r for r, _, s, _, _, _ in ancs[:3]]
+        anc_labels = [f"{r}::{s}" if s else r for r, _, s, _, _, _, _ in ancs[:3]]
         scored.append((final_sc, k, kind, val, stale_msgs, anc_labels))
 
     scored.sort(key=lambda x: x[0], reverse=True)
     out = [f"=== ACE REPO WORLD KNOWLEDGE (repo={repo_id}, root={os.path.basename(repo_root)}) ==="]
 
-    # Surface self-validated `repo_world_snapshots` on action="brief"
-    if action == "brief":
-        try:
-            snap_row = con.execute(
-                "SELECT git_head, repo_fp, summary_md, top_hubs_json, recipes_json, updated_at "
-                "FROM repo_world_snapshots WHERE repo_id=?",
-                (repo_id,),
-            ).fetchone()
-        except sqlite3.OperationalError:
-            snap_row = None
-        if snap_row:
-            snap_head, snap_fp, snap_md, _hubs_j, _recipes_j, _upd = snap_row
-            cur_head = ace_common.read_git_head_fast(repo_root, short=True)
-            cur_fp, _ = ace_common.compute_repo_fingerprint(repo_root)
-            is_fresh_world = (str(snap_head or "") == cur_head) and (str(snap_fp or "") == cur_fp)
-            if is_fresh_world:
-                out.append(f"--- Validated Repo World Snapshot [FRESH head={cur_head or '-'}] ---")
-                out.append(ace_common.clamp_utf8_bytes(str(snap_md or ""), max_bytes=2_600))
-            else:
-                out.append(
-                    f"--- Repo World Snapshot [WORLD_DRIFT: head {snap_head or '-'}->{cur_head or '-'}; "
-                    "run mcp_ace_graph(action='manifest') to refresh] ---"
-                )
-                out.append(ace_common.clamp_utf8_bytes(str(snap_md or ""), max_bytes=1_200))
-
     if not scored:
-        if len(out) == 1:
-            out.append("(no anchored repo knowledge entries saved yet; use action='put', scope='repo', files=['path::Sym'])")
-        else:
-            out.append("--- Anchored Repo Invariants (0) ---")
-            out.append("(none saved yet; use action='put', scope='repo', files=['path::Sym'])")
+        out.append("(no anchored repo knowledge entries matched; use action='put', scope='repo', files=['path::Sym'])")
         return [{
             "type": "text",
-            "text": _clamp_text("\n".join(out), cap=max_bytes, meta=meta, label=f"repo:{action}", allow_spill=(action != "brief")),
+            "text": _clamp_text("\n".join(out), cap=max_bytes, meta=meta, label="repo:search", allow_spill=True),
         }]
 
     out.append(f"--- Anchored Repo Knowledge ({len(scored)}) ---")
@@ -2075,7 +2178,7 @@ def _handle_repo_memory(
         shown += 1
     return [{
         "type": "text",
-        "text": _clamp_text("\n".join(out), cap=max_bytes, meta=meta, label=f"repo:{action}", allow_spill=(action != "brief")),
+        "text": _clamp_text("\n".join(out), cap=max_bytes, meta=meta, label="repo:search", allow_spill=True),
     }]
 
 
@@ -2336,32 +2439,25 @@ def _tool_memory(args: dict[str, Any], meta: dict[str, Any]) -> list[dict[str, A
                 else str(ace_pcsc.resolve_handoff_artifacts_dir(None, eff_root))
             )
             ph_params = _get_callable_params(ace_pcsc.pack_handoff)
-            ccache = None
-            close_cc = False
-            try:
-                ph_kwargs: dict[str, Any] = {
-                    "root_cid": eff_root,
-                    "repo_root": ws_root,
-                    "summary": note_extra,
-                    "focus_files": focus_arg,
-                    "max_bytes": 8_400,
-                    "artifacts_dir": art_dir,
-                    "con": con,
-                    "save": True,
-                }
-                if "contract_cache" in ph_params and os.path.isdir(ws_root):
-                    ccache, close_cc = _get_hot_contract_cache(ws_root)
-                    ph_kwargs["contract_cache"] = ccache
-                elif "cache" in ph_params and os.path.isdir(ws_root):
-                    ccache, close_cc = _get_hot_contract_cache(ws_root)
-                    ph_kwargs["cache"] = ccache
+            ph_kwargs: dict[str, Any] = {
+                "root_cid": eff_root,
+                "repo_root": ws_root,
+                "summary": note_extra,
+                "focus_files": focus_arg,
+                "max_bytes": 8_400,
+                "artifacts_dir": art_dir,
+                "con": con,
+                "save": True,
+            }
+            if ("contract_cache" in ph_params or "cache" in ph_params) and os.path.isdir(ws_root):
+                with _checkout_contract_cache(ws_root) as ccache:
+                    if "contract_cache" in ph_params:
+                        ph_kwargs["contract_cache"] = ccache
+                    else:
+                        ph_kwargs["cache"] = ccache
+                    res = ace_pcsc.pack_handoff(**ph_kwargs)
+            else:
                 res = ace_pcsc.pack_handoff(**ph_kwargs)
-            finally:
-                if close_cc and ccache is not None:
-                    try:
-                        ccache.close()
-                    except Exception:
-                        pass
             ho_id = res["handoff_id"]
             summary_md = res["summary_md"]
             ver = res["verification"]
@@ -2508,19 +2604,34 @@ def _tool_graph(args: dict[str, Any], meta: dict[str, Any]) -> list[dict[str, An
         raw_mb = call_args.get("max_bytes")
         req_mb = min(int(raw_mb), 4_500) if raw_mb is not None else min(ace_contracts.DEFAULT_MANIFEST_MAX_BYTES, 4_500)
         req_mb = max(512, req_mb)
-        fp_sha1, walked_files = ace_common.compute_repo_fingerprint(eff_root)
         reg = ace_common.get_hot_repo_registry()
-        cached_snap = reg.get(eff_root, "manifest_snap")
+        cached_md = reg.get(eff_root, ace_common.SLOT_MANIFEST_MD)
+        # Watcher-driven < 0.5 ms warm fast path using dedicated SLOT_MANIFEST_MD 4-tuple (Fixes B3)
         if (
-            isinstance(cached_snap, tuple)
-            and len(cached_snap) == 3
-            and cached_snap[0] == fp_sha1
-            and cached_snap[1] == req_mb
+            isinstance(cached_md, tuple)
+            and len(cached_md) == 4
+            and int(cached_md[2]) == req_mb
         ):
-            text = str(cached_snap[2])
+            c_gen = int(cached_md[0] or 0)
+            if c_gen > 0:
+                delta = ace_common.get_dirty_paths(eff_root, c_gen)
+                if delta.watch_active and delta.clean:
+                    return [{"type": "text", "text": _clamp_text(str(cached_md[3]), cap=MAX_MCP_UTF8_BYTES, meta=call_meta, label="graph:manifest", allow_spill=False)}]
+
+        watcher = ace_common.get_repo_watcher(eff_root)
+        gen_before = watcher.current_gen()[0] if watcher is not None else 0
+        fp_sha1, walked_files = ace_common.get_fast_repo_fingerprint(eff_root)
+        if (
+            isinstance(cached_md, tuple)
+            and len(cached_md) == 4
+            and str(cached_md[1]) == fp_sha1
+            and int(cached_md[2]) == req_mb
+        ):
+            text = str(cached_md[3])
+            if gen_before > 0 and int(cached_md[0] or 0) != gen_before:
+                reg.set(eff_root, ace_common.SLOT_MANIFEST_MD, (gen_before, fp_sha1, req_mb, text))
         else:
-            ccache, close_cc = _get_hot_contract_cache(eff_root)
-            try:
+            with _checkout_contract_cache(eff_root) as ccache:
                 bm_params = _get_callable_params(ace_contracts.build_manifest_graph)
                 bm_kwargs: dict[str, Any] = {}
                 if "cache" in bm_params:
@@ -2531,14 +2642,8 @@ def _tool_graph(args: dict[str, Any], meta: dict[str, Any]) -> list[dict[str, An
                     bm_kwargs["walked_files"] = walked_files
                 mdata = ace_contracts.build_manifest_graph(eff_root, **bm_kwargs)
                 text = ace_contracts.render_manifest_markdown(mdata, max_bytes=req_mb)
-            finally:
-                if close_cc:
-                    try:
-                        ccache.close()
-                    except Exception:
-                        pass
-            reg.set(eff_root, "manifest_snap", (fp_sha1, req_mb, text))
-            _upsert_repo_world_snapshot(eff_root, "manifest", str(text))
+            reg.set(eff_root, ace_common.SLOT_MANIFEST_MD, (gen_before, fp_sha1, req_mb, text))
+            _upsert_repo_world_snapshot_from_manifest(eff_root, mdata, str(text))
         return [{"type": "text", "text": _clamp_text(str(text), cap=MAX_MCP_UTF8_BYTES, meta=call_meta, label="graph:manifest", allow_spill=False)}]
 
     if act == "bundle":
@@ -2554,12 +2659,35 @@ def _tool_graph(args: dict[str, Any], meta: dict[str, Any]) -> list[dict[str, An
         call_args["max_bytes"] = req_mb
         clamp_cap = min(req_mb, MAX_MCP_UTF8_BYTES)
         allow_spill = False
-    elif act in ("ext_type", "verify"):
+    elif act in ("ext_type", "verify", "path"):
         allow_spill = False
-    text = ace_graph.handle_graph_tool(call_args, call_meta)
-    if act == "map":
-        eff_root = _resolve_graph_repo_root(call_args, call_meta)
-        _upsert_repo_world_snapshot(eff_root, "map", str(text))
+
+    eff_root = _resolve_graph_repo_root(call_args, call_meta)
+    reg = ace_common.get_hot_repo_registry()
+    with reg.checkout(eff_root, ace_common.SLOT_GRAPH_RO):
+        text = ace_graph.handle_graph_tool(call_args, call_meta)
+        # Resilient bridge if action='path' is invoked via specs/target before peer graph dispatcher updates
+        if act == "path" and isinstance(text, str) and text.startswith("ERROR:") and "unknown" in text.lower():
+            eng = _get_hot_graph_engine()
+            qp_fn = getattr(eng, "query_path", None) if eng is not None else None
+            if callable(qp_fn):
+                src_s = str(call_args.get("src") or "").strip()
+                dst_s = str(call_args.get("dst") or "").strip()
+                raw_t = str(call_args.get("target") or "").strip()
+                if (not src_s or not dst_s) and raw_t:
+                    if "->" in raw_t:
+                        src_s, dst_s = [p.strip() for p in raw_t.split("->", 1)]
+                    elif "," in raw_t:
+                        src_s, dst_s = [p.strip() for p in raw_t.split(",", 1)]
+                if (not src_s or not dst_s) and isinstance(call_args.get("specs"), list) and call_args["specs"]:
+                    sp0 = call_args["specs"][0]
+                    if isinstance(sp0, dict):
+                        src_s = src_s or str(sp0.get("src") or "").strip()
+                        dst_s = dst_s or str(sp0.get("dst") or "").strip()
+                if src_s and dst_s:
+                    max_d = max(1, min(int(call_args.get("depth") or 6), 8))
+                    res_p = qp_fn(eff_root, src_s, dst_s, max_depth=max_d, force_sync=bool(call_args.get("force_sync", False)))
+                    text = str(res_p.get("rendered") if isinstance(res_p, dict) else res_p)
     return [{"type": "text", "text": _clamp_text(str(text), cap=clamp_cap, meta=call_meta, label=f"graph:{act}", allow_spill=allow_spill)}]
 
 
@@ -2607,15 +2735,36 @@ def _tool_branch(args: dict[str, Any], meta: dict[str, Any]) -> list[dict[str, A
     v_cmd = str(args.get("verify_cmd") or "").strip()
     auto_merge = bool(args.get("auto_merge", False))
     timeout = max(1.0, min(float(args.get("timeout") or 120.0), 280.0))
+    conflict_mode = str(args.get("conflict_mode") or "").strip().lower()
+    if conflict_mode not in ("fail", "markers"):
+        conflict_mode = ""
 
     if act == "verify" and bid and (auto_merge or hasattr(ace_branch, "verify_and_maybe_merge")):
         vmm_fn = getattr(ace_branch, "verify_and_maybe_merge", None)
         if callable(vmm_fn):
-            res = vmm_fn(bid, verify_cmd=v_cmd, auto_merge=auto_merge, timeout=timeout)
+            vmm_params = _get_callable_params(vmm_fn)
+            vmm_kwargs: dict[str, Any] = {
+                "verify_cmd": v_cmd,
+                "auto_merge": auto_merge,
+                "timeout": timeout,
+            }
+            if "force" in vmm_params:
+                vmm_kwargs["force"] = bool(args.get("force", False))
+            if "dry_run" in vmm_params:
+                vmm_kwargs["dry_run"] = bool(args.get("dry_run", False))
+            if conflict_mode and "conflict_mode" in vmm_params:
+                vmm_kwargs["conflict_mode"] = conflict_mode
+            res = vmm_fn(bid, **vmm_kwargs)
         else:
             vres = ace_branch.run_branch_verify(bid, verify_cmd=v_cmd or None, timeout=timeout)
             if auto_merge and int(vres.get("verify_rc", 1)) == 0:
-                mres = ace_branch.merge_branch(bid, force=bool(args.get("force", False)))
+                mb_params = _get_callable_params(ace_branch.merge_branch)
+                mb_kw: dict[str, Any] = {"force": bool(args.get("force", False))}
+                if "dry_run" in mb_params:
+                    mb_kw["dry_run"] = bool(args.get("dry_run", False))
+                if conflict_mode and "conflict_mode" in mb_params:
+                    mb_kw["conflict_mode"] = conflict_mode
+                mres = ace_branch.merge_branch(bid, **mb_kw)
                 res = {
                     "ok": bool(mres.get("ok")),
                     "branch_id": bid,
@@ -2636,25 +2785,28 @@ def _tool_branch(args: dict[str, Any], meta: dict[str, Any]) -> list[dict[str, A
         text = ("ERROR: " + json.dumps(res, ensure_ascii=False)) if is_fail else json.dumps(res, ensure_ascii=False, indent=2)
         return [{"type": "text", "text": _clamp_text(text, cap=MAX_MCP_UTF8_BYTES, meta=meta, label=f"branch:{act}")}]
 
-    if act == "merge" and bid and v_cmd:
+    if act == "merge" and bid and (v_cmd or conflict_mode):
         mb_params = _get_callable_params(ace_branch.merge_branch)
-        if "verify_cmd" in mb_params:
-            res = ace_branch.merge_branch(
-                bid,
-                force=bool(args.get("force", False)),
-                dry_run=bool(args.get("dry_run", False)),
-                verify_cmd=v_cmd,
-            )
+        mb_kwargs: dict[str, Any] = {
+            "force": bool(args.get("force", False)),
+            "dry_run": bool(args.get("dry_run", False)),
+        }
+        if conflict_mode and "conflict_mode" in mb_params:
+            mb_kwargs["conflict_mode"] = conflict_mode
+        if v_cmd:
+            if "verify_cmd" in mb_params:
+                mb_kwargs["verify_cmd"] = v_cmd
+                if "timeout" in mb_params:
+                    mb_kwargs["timeout"] = timeout
+                res = ace_branch.merge_branch(bid, **mb_kwargs)
+            else:
+                vres = ace_branch.run_branch_verify(bid, verify_cmd=v_cmd, timeout=timeout)
+                if int(vres.get("verify_rc", 1)) != 0:
+                    text = "ERROR: " + json.dumps(vres, ensure_ascii=False)
+                    return [{"type": "text", "text": _clamp_text(text, cap=MAX_MCP_UTF8_BYTES, meta=meta, label="branch:merge")}]
+                res = ace_branch.merge_branch(bid, **mb_kwargs)
         else:
-            vres = ace_branch.run_branch_verify(bid, verify_cmd=v_cmd, timeout=timeout)
-            if int(vres.get("verify_rc", 1)) != 0:
-                text = "ERROR: " + json.dumps(vres, ensure_ascii=False)
-                return [{"type": "text", "text": _clamp_text(text, cap=MAX_MCP_UTF8_BYTES, meta=meta, label="branch:merge")}]
-            res = ace_branch.merge_branch(
-                bid,
-                force=bool(args.get("force", False)),
-                dry_run=bool(args.get("dry_run", False)),
-            )
+            res = ace_branch.merge_branch(bid, **mb_kwargs)
         if res.get("ok"):
             row = ace_branch.get_branch(bid)
             if row and row.get("repo_root"):
@@ -2675,7 +2827,7 @@ def _tool_branch(args: dict[str, Any], meta: dict[str, Any]) -> list[dict[str, A
     return [{"type": "text", "text": _clamp_text(text, cap=MAX_MCP_UTF8_BYTES, meta=meta, label=f"branch:{act}")}]
 
 
-# -------------------- MCP TOOL DEFINITIONS (6 Eager <= 3,316 B + 2 Lazy) --------------------
+# -------------------- MCP TOOL DEFINITIONS (6 Eager = 3,294 B <= 3,316 B + 2 Lazy) --------------------
 TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "read",
@@ -2757,12 +2909,12 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "graph",
-        "description": "AST/oracle: dossier|impact|query|bundle(specs,<=9.2KB)|map|status|verify|ext_type(.jar/.jmod)|manifest(mixins/shaders).",
+        "description": "AST/oracle: dossier|impact|path|query|bundle(<=9.2KB)|map|status|verify|ext_type|manifest.",
         "_meta": {"antigravity/alwaysLoad": True},
         "inputSchema": {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["dossier", "impact", "query", "bundle", "map", "status", "verify", "ext_type", "manifest"]},
+                "action": {"type": "string", "enum": ["dossier", "impact", "path", "query", "bundle", "map", "status", "verify", "ext_type", "manifest"]},
                 "target": {"type": "string"},
                 "path": {"type": "string"},
                 "depth": {"type": "integer"},
@@ -2822,6 +2974,8 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "reason": {"type": "string"},
                 "verify_cmd": {"type": "string"},
                 "auto_merge": {"type": "boolean"},
+                "dry_run": {"type": "boolean"},
+                "conflict_mode": {"type": "string", "enum": ["fail", "markers"]},
                 "force": {"type": "boolean"},
                 "limit": {"type": "integer"},
             },
@@ -2876,10 +3030,16 @@ def _handle_tool_call(req_id: Any, params: dict[str, Any]) -> None:
             tool_name == "memory"
             and str(tool_args.get("action") or "").strip().lower() == "brief"
         )
+        raw_scope_low = str(tool_args.get("scope") or "").strip().lower()
+        is_repo_brief = is_no_spill_brief and (raw_scope_low == "repo" or raw_scope_low.startswith("repo:"))
         for item in content:
             if isinstance(item, dict) and item.get("type") == "text":
                 txt = str(item.get("text") or "")
-                eff_cap = BRIEF_HARD_CAP if is_no_spill_brief else MAX_MCP_UTF8_BYTES
+                eff_cap = (
+                    WORLD_MODEL_BRIEF_CAP
+                    if is_repo_brief
+                    else (BRIEF_HARD_CAP if is_no_spill_brief else MAX_MCP_UTF8_BYTES)
+                )
                 if len(txt.encode("utf-8", errors="replace")) > eff_cap:
                     item["text"] = _clamp_text(
                         txt,
@@ -3035,26 +3195,39 @@ def main() -> int:
             pass
         if workers_drained:
             try:
+                ace_common.shutdown_all_watchers()
+            except Exception:
+                pass
+            try:
                 ace_common.get_hot_repo_registry().close_all()
             except Exception:
                 pass
             try:
-                _FTS_ENGINE.close()
+                if "ace_graph" in sys.modules:
+                    g_mod = sys.modules["ace_graph"]
+                    g_eng = getattr(g_mod, "_ENGINE", None)
+                    g_close = getattr(g_eng, "close", None) if g_eng is not None else None
+                    if callable(g_close):
+                        g_close()
             except Exception:
                 pass
             try:
                 if "ace_vm" in sys.modules:
                     vm_mod = sys.modules["ace_vm"]
-                    wp = getattr(vm_mod, "_WORKER_POOL", None)
-                    for m_name in ("shutdown_all", "shutdown", "close", "close_all"):
-                        fn_c = getattr(wp, m_name, None) if wp is not None else None
-                        if callable(fn_c):
-                            fn_c()
-                            break
+                    mod_sd = getattr(vm_mod, "shutdown_all", None)
+                    if callable(mod_sd):
+                        mod_sd()
+                    else:
+                        wp = getattr(vm_mod, "_WORKER_POOL", None)
+                        for m_name in ("shutdown_all", "shutdown", "close", "close_all"):
+                            fn_c = getattr(wp, m_name, None) if wp is not None else None
+                            if callable(fn_c):
+                                fn_c()
+                                break
             except Exception:
                 pass
             try:
-                _get_state_pool().close()
+                ace_common.close_all_state_pools()
             except Exception:
                 pass
         _remove_pid_file()

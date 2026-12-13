@@ -3,7 +3,7 @@
   <br>
   <br>
 
-  [![Release: v0.1.1](https://img.shields.io/badge/release-v0.1.1-0969da.svg)](https://github.com/Fitals/AntiLimity/releases/latest)
+  [![Release: v0.1.2](https://img.shields.io/badge/release-v0.1.2-0969da.svg)](https://github.com/Fitals/AntiLimity/releases/latest)
   [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
   [![Platform: Windows x64](https://img.shields.io/badge/platform-Windows%20x64-lightgrey.svg)](docs/TROUBLESHOOTING.md)
   [![Stack: C++20 | Python 3.10+](https://img.shields.io/badge/stack-C%2B%2B20%20%7C%20Python%203.10%2B-informational.svg)](docs/ARCHITECTURE.md)
@@ -14,7 +14,7 @@
 
   <p>
     <a href="#живое-сравнение">Демо</a> ·
-    <a href="#что-нового-в-v011">Что нового</a> ·
+    <a href="#что-нового-в-v012">Что нового</a> ·
     <a href="#замеры">Замеры</a> ·
     <a href="#архитектура">Архитектура</a> ·
     <a href="#быстрая-установка">Установка</a> ·
@@ -35,57 +35,60 @@
 
 - **Полная мощность модели:** никакого переключения на слабые модели и урезания рассуждений; окно `512k` полностью разблокировано.
 - **Строго локальная работа:** работает через официальные MCP (`stdio`) и Hooks Antigravity — без облачных прокси, без внешней телеметрии и без патчинга IDE.
-- **Экономия по первопричине:** заменяет циклы перечитывания файлов пакетными 15-языковыми Tree-sitter контрактами с guard-условиями, единым SQLite FTS5 поиском, AST-графами без слепых зон, атомарным `patch_verify` и нативными C++20 хуками (`~11–22 мс`).
+- **Экономия по первопричине:** объединяет Win32 `ReadDirectoryChangesW` watcher (`< 5 мс` в 5 000-файловых монорепах), 15-языковые контракты с AST-привязкой срезов, Structural FTS5 2.5, Graph 2.5, 3-way CoW на чистом Python и нативные C++20 WAL v10 хуки (`~12–26 мс`).
 
 ---
 
-## Что нового в `v0.1.1`
+## Что нового в `v0.1.2`
 
-- **Контракты 2.0 с guard-условиями и единый FTS5:** `-89.5%` объёма при диапазонном `read(mode="contract")` (сохраняются `[guards: ...]` и константы `const_val`), ускорение тёплого `grep` в `15.4x–16.2x` с rollup пропущенных файлов, ускорение тёплого `graph(manifest)` в `20.6x` и `-33.3%` общего объёма кеша на диске (`-49.1%` FTS5, `0` дублирующих `batch_fts` БД).
-- **Граф без слепых зон, Verifier 2.0 и 100% stdlib-фолбек:** полнота поиска статических FQN и `::` вызовов выросла с `0/3` до `3/3`, верификатор отчётов ловит `4/4` типовых промахов (`0%` ложных срабатываний на EN/RU), а встроенный Python-фолбек без колёс Tree-sitter даёт `8/8` (`100%` полноты и точности, `0` ложных срабатываний на приманках).
-- **Расширение C++20 хуков и защита от конкуренции SQLite:** ускорение в `6.6x–13.25x` на 5 новых нативных инструментах (`write_file`, `run_command`, `search_web`, `manage_task`, `send_message`) и постраничном `read_file` (`11.2–22.3 мс` p50), ускорение в `7.8x` p50 / `4.4x` p95 под 16-поточной нагрузкой процессов (`0/320` потерь) и 16-фикстурная многоязычная асинхронная проверка синтаксиса (`0` запусков Python на `.json`).
-- **Одношаговый CoW, PCSC без спиллов и безопасные обновления:** ускорение CoW `verify_and_maybe_merge` в `3.16x` + `dry_run` без записи на диск, тяжёлый 14-файловый PCSC `brief` без `@h:xx` спиллов (`3.9x` быстрее) + самопроверяемые `repo_world_snapshots`, диагностика `doctor.bat`, обновление `v0.1.0 -> v0.1.1` без потери данных и `uninstall.ps1 -KeepMemory`.
+- **Win32 `ReadDirectoryChangesW` Watcher и `< 5 мс` на 5 000-файловых монорепах:** чистый stdlib Win32 watcher (`0 WinError 32` при `rmtree`) ускоряет тёплый fingerprint в **`1 073x`** (`31.12 -> 0.029 мс`), тёплый `manifest` в **`170x`** (`80.93 -> 0.476 мс`; **`84.5x`** на 614-файловом репо), тёплый `dossier` в **`20.5x`** (`95.76 -> 4.68 мс`), тёплый `grep` в **`16.0x`** (`93.77 -> 5.87 мс`) и дельта-синхронизацию после правки файла в **`3.4x–7.5x`**.
+- **Нативный C++20 WAL v10, `O(delta)` курсор на 2 МБ и 6-форматные Tier-0 валидаторы без спавнов:** 3-уровневый `O(delta)` ридер транскрипта ускоряет `PreInvocation` на 2 МБ в **`19.8x`** (steady: `293.1 -> 14.8 мс`) и **`9.5x`** (2 КБ дельта: `307.9 -> 32.6 мс`); 4 новых нативных пути (`mcp_ace_memory`, `define_subagent`, PS5.1 `&&`, `PostInvocation`) ускорены в **`11.4x–24.1x`** (`0` спавнов Python); встроенные C++20 парсеры проверяют **`.json`, `.toml`, `.xml`, `.svg`, `.yaml`, `.yml`** с **`0` спавнов Python**; под 32-процессной нагрузкой WAL v10 p95 ускорен в **`8.8x`** (`1 479.9 -> 168.0 мс`, `0` потерь).
+- **AST-привязка срезов, Graph 2.5, Verifier 2.5 и Oracle 2.0:** общая обрезка по границам AST сократила сырые срезы посреди методов на **`-95.1%`** (`41 -> 2`, заменено на `47` чистых AST-снэпов с хвостом `[remaining]`); Graph 2.5 добавил `path`, `READS_FIELD`/`field_access` и `dossier(depth=2)`; Structural FTS5 2.5 добавил `def:`/`call:`/`comment:` и ускорение regex `|` в **`14.2x`**; Verifier 2.5 ловит **`6/6`** классов слепых дефектов (`0%` FP EN/RU, **`5.0x`** быстрее); Oracle 2.0 разбирает аннотации/`Record` в `.jar`, `.whl`/`.pyi` и `.d.ts` с защитой от zip-бомб (`6/6`).
+- **3-way CoW без `git.exe` + Gate 1.5, World Model 2.0, PCSC v2.2 и транзакционные апгрейды:** построчный 3-way CoW-мерж на чистом Python + AST-ворота Gate 1.5 до записи на диск + `conflict_mode="markers"` и точный откат; пул из 4 тёплых VM-воркеров (`BoundedSemaphore(4)`, ресайкл на `192 МиБ`); Repo World Model 2.0 (`<= 1.4 КБ` релевантный `brief`, `0` ложных `[WORLD_DRIFT]`) и PCSC v2.2 SHA-256 (`0` спиллов); `85` базовых + `105` endurance `SEC-1..10` векторов; транзакционное обновление `v0.1.0/v0.1.1 -> v0.1.2` с автооткатом, `-RollbackLastUpgrade`, 15-точечным `--doctor --deep` и `--gc-cache`.
 
 ---
 
 ## Замеры
 
 <div align="center">
-  <img src="docs/assets/benchmarks.svg" alt="Подтверждённые замеры AntiLimity v0.1.1 против Default Antigravity и v0.1.0" width="100%">
+  <img src="docs/assets/benchmarks.svg" alt="Подтверждённые замеры AntiLimity v0.1.2 против v0.1.1 и Default Antigravity" width="100%">
 </div>
 
 <details>
-<summary><strong>Полные таблицы замеров: против Default Antigravity, прогресс v0.1.1 vs v0.1.0, PCSC и формулы W1 / W2</strong></summary>
+<summary><strong>Полные таблицы замеров: однодневный A/B Task B (v0.1.2 vs v0.1.1), 5k монорепа, C++20 хуки, базы и формулы W1/W2</strong></summary>
 
 <br>
 
-### 1. Живой многофайловый набор на полной модели (сумма Task A + Task B)
+### 1. Контролируемый A/B в один день на тяжёлой Task B (`v0.1.1` против `v0.1.2`, оба `T1 cr=0`)
 
-| Конфигурация | Вызовы | Клифы `>200k` | Чтение KV-кеша (`cr`) | `W1` | `W2` | Время | Слепая оценка (макс. `90.0`) |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
-| Дефолтный Antigravity | `40` | `15` | `6 775 826` | `2 620 096` | `4 436 223` | `883с` (`14м 43с`) | `84.00 / 90.0` (`1` серьёзная галл.) |
-| Базовый профиль с тем же префиксом | `40` | `12` | `5 758 377` | `2 212 797` | `3 701 044` | `840с` (`14м 00с`) | `84.85 / 90.0` (`0` галл.) |
-| **AntiLimity `v0.1.0` (нативный, без verify)** | **`18`** | **`0`** | **`1 213 437`** | **`876 618`** | **`1 151 317`** | **`682с` (`11м 22с`)** | **`84.30 / 90.0`** (`0` галл.) |
-| **AntiLimity `v0.1.1` (L2-CLI + живой `verify`)** | `30` | `4` *(0 до verify)* | `3 364 770` | `1 535 420` | `2 306 551` | `950с` (`15м 50с`) | **`84.40 / 90.0`** (`221/221` Task A + `434/435` Task B строк) |
+| Метрика | Контроль `v0.1.1` | Кандидат `v0.1.2` | Подтверждённая дельта |
+| :--- | :---: | :---: | :--- |
+| **Ходы LLM / Пик контекста (клифы `>200k`)** | `16` · `230 197` (`5` клифов) | **`14` · `201 224` (`1` клиф)** | **`-12.5%` ходов · `-80.0%` клифов** |
+| **Взвешенная стоимость `W1` / `W2`** | `1 148 171` / `1 728 364` | **`842 059` / `1 181 129`** | **`-26.66%` W1 (`1.36x`) · `-31.66%` W2 (`1.46x`)** |
+| **Чтения KV-кеша (`cr`) / Мышление (`think`)** | `2 063 568` / `29 664` | **`1 431 032` / `22 694`** | **`-30.65%` CR · `-23.50%` thinking** |
+| **Время / Сырые срезы посреди методов** | `595.0с` / `41` сырой (`0` AST) | **`517.0с` / `2` сырых (`47` AST)** | **`-13.11%` времени (`-78с`) · `-95.12%` сырых срезов** |
+| **Двойная слепая оценка (макс. `60.0`)** | **`55.75 / 60.0`** (`0` галл., `98.1%` явных) | **`55.00 / 60.0`** (`0` галл., **`99.5%` явных**, `D4=11.50`) | **Элитный паритет (`-0.75` б.) · `181/182` явных ссылок** |
 
-- **`v0.1.0` (нативный) против дефолта:** `-66.5% W1` (`2.99x`), `-74.0% W2` (`3.85x`), `-82.1%` KV-кеша (`5.58x`), `15 -> 0` клифов, `-22.8%` времени (`-201с`), `0` галлюцинаций.
-- **`v0.1.1` L2-CLI (+`verify`) против дефолта:** `-41.4% W1`, `-48.0% W2`, `-11` клифов (`0` клифов до цикла verify), `+0.40` по слепой оценке (`84.40/90` против `84.00/90`), живой `graph(verify)` перехватил `3` реальные ошибки до финала. *(Включает накладные расходы CLI-моста, рост Turn-1 хоста на `+9.5k` токенов и добровольные циклы проверки; разбор в [docs/BENCHMARKS.md](docs/BENCHMARKS.md), раздел 4.2.)*
+### 2. Детерминированные замеры релизных ZIP (`v0.1.1` против `v0.1.2`, слой 1)
+
+| Замер | `v0.1.1` | `v0.1.2` | Подтверждённая дельта |
+| :--- | :---: | :---: | :--- |
+| **Eager MCP Wire Schema (6 инструментов)** | `3 316 Б` | **`3 294 Б`** | **`-22 Б`** (в рамках лимита `3 316 Б`) |
+| **5 000-файловая монорепа: fp / manifest / dossier / grep** | `31.1` / `80.9` / `95.8` / `93.8 мс` | **`0.029` / `0.48` / `4.68` / `5.87 мс`** | **`1 073x` / `170x` / `20.5x` / `16.0x`** (`0 WinError 32`) |
+| **614-файловый репо: `manifest` / `dossier` / regex `a\|b\|c`** | `41.0` / `79.9` / `227.0 мс` | **`0.485` / `4.76` / `16.05 мс`** | **ускорение в `84.5x` / `16.8x` / `14.2x`** |
+| **C++20 `PreInvocation` на 2 МБ (Steady / 2 КБ дельта)** | `293.1` / `307.9 мс` | **`14.84` / `32.56 мс`** | **`19.8x` / `9.5x` быстрее** (`O(delta)` точный EOF) |
+| **4 новых нативных хука и 6-форматный Tier-0** | `283–294 мс` · `18` спавнов `.toml`/`.xml` | **`11.8–25.6 мс` · `0` спавнов все 6 форм.** | **`11.4x–24.1x` быстрее · 0 спавнов Tier-0** |
+| **16- / 32-процессный SQLite WAL v10 (`p95`)** | `867.1` / `1 479.9 мс` (`0` потерь) | **`115.6` / `168.0 мс` (`0` потерь)** | **`7.5x` / `8.8x` быстрее p95** (`2.7x–2.9x` wall) |
+| **Verifier 2.5 / Oracle 2.0 / 3-Way CoW без `git.exe`** | `1/6` · `1/6` · падает без `git.exe` | **`6/6 (0% FP)` · `6/6` · pure-Py + Gate 1.5** | **Полное покрытие дефектов, архивов и CoW** |
+
+### 3. Исторические базы против Дефолтного Antigravity (Task A + Task B и Task D PCSC)
+
+- **Суммарно Task A + Task B (`v0.1.0` нативный против Дефолта):** `-66.5% W1` (`2.99x`), `-74.0% W2` (`3.85x`), `-82.1%` KV-кеша (`5.58x`), `15 -> 0` клифов, `-22.8%` времени (`-201с`), `84.30/90` (`0` галлюцинаций против `1` серьёзной в дефолте).
+- **Task B контролируемый `v0.1.2` против Дефолта:** `-60.3% W1` (`2.52x`), `-68.1% W2` (`3.13x`), `15 -> 1` клиф, `517с` против `567с` даже при росте Turn-1 на `+9.6k` токенов и через CLI-мост.
 - **Длинный многоэтапный аудит (Task D, PCSC handoff):** `12 -> 0` клифов, `-37.7% W1` (`1.61x`), `-45.5% W2` (`1.84x`), `13` найденных багов в Фазе 3 против `1` в контроле.
 
-### 2. Подтверждённый прогресс `v0.1.1` против `v0.1.0` (однодневный A/B и детерминированный слой 1)
-
-| Замер | `v0.1.0` | `v0.1.1` | Подтверждённая дельта |
-| :--- | :---: | :---: | :--- |
-| **Контролируемый A/B в один день** *(Turn-1 = `19 639 PT`)* | `9` ходов · `554.1k` CR · `518.8k` W2 · `332с` · `29.15/30` | **`7` ходов · `417.5k` CR · `481.1k` W2 · `307с` · `29.45/30`** | **`-22.2%` ходов, `-24.7%` CR, `-7.3%` W2, `-7.5%` времени, `+0.30` победа в слепом судействе** |
-| **Диапазонный `read(mode="contract")`** | `9 189 Б` (`1` срез) | **`962 Б`** (`0` срезов, guards) | **`-89.5%` байт** |
-| **Тёплый `grep` (3 зап. / rollup / терм) и `manifest`** | `361–485 мс` | **`22.3–31.5 мс`** | **ускорение в `15.4x–20.6x`** |
-| **Дисковый кеш `ace_cache/`** | `34.54 МБ` (`1` `batch_fts`) | **`23.04 МБ`** (`0` `batch_fts`) | **`-33.3%` всего (`-49.1%` FTS5)** |
-| **5 новых нативных хуков + постраничный `read_file` (`p50`)** | `144.9–159.6 мс` | **`11.2–22.3 мс`** | **ускорение в `6.6x–13.25x`** |
-| **16-процессная конкуренция SQLite (320 вызовов)** | `364.4 мс` p50 / `521.7 мс` p95 | **`46.9 мс` p50 / `119.5 мс` p95** | **`7.8x` p50, `4.4x` p95 (`0` потерь)** |
-| **FQN recall / промахи Verifier / 7-яз. stdlib-фолбек** | `0/3` · `0/4` · `0/8 (0%)` | **`3/3` · `4/4 (0% FP)` · `8/8 (100%)`** | **Паритет без слепых зон** |
-
 Формулы идентичны `payload/scripts/agy_quota_audit.py`:
-`W1 = mult * (1.0*in + 0.10*cr + 5.0*out)` · `W2 = mult * (1.0*in + 0.25*cr + 6.0*out)`, где `mult = 2.0` выше `200 000` токенов (`10x`/`12x` на вывод) и `1.0` иначе. Полная методология и границы замеров: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+`W1 = mult * (1.0*in + 0.10*cr + 5.0*out)` · `W2 = mult * (1.0*in + 0.25*cr + 6.0*out)`, где `mult = 2.0` выше `200 000` токенов (`10x`/`12x` на вывод) и `1.0` иначе. Полные таблицы, компромиссы и границы замеров: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 </details>
 
@@ -94,21 +97,21 @@
 ## Архитектура
 
 <div align="center">
-  <img src="docs/assets/architecture.svg" alt="Локальная архитектура AntiLimity v0.1.1" width="100%">
+  <img src="docs/assets/architecture.svg" alt="Локальная архитектура AntiLimity v0.1.2" width="100%">
 </div>
 
 <br>
 
 | Интерфейс | Уровень | Назначение |
 | :--- | :---: | :--- |
-| `mcp_ace_read` | Eager | Пакетное чтение 15-языковых контрактов (`[guards]`, `const_val`), `symbol` (тёплые callers), `outline`, `lines` (`@lines`) и `diff` с компактными заголовками и AST-даунгрейдом при нехватке бюджета. |
-| `mcp_ace_grep` | Eager | Единый SQLite FTS5 поиск без устаревания (`0` дублей `batch_fts`), триграммы + regex, живые теги enclosing-символов, `[comment]` и rollup пропущенных файлов. |
-| `mcp_ace_graph` | Eager | Граф вызовов без слепых зон (FQN, `::`, `OVERRIDES`), `dossier`, `impact`, `bundle`, полиглотный `manifest`, 15-языковой `verify` без ложных срабатываний и разбор `.jar`/`.jmod` (`ext_type`) без `javap`. |
-| `mcp_ace_exec` | Eager | Выполнение команд с нарезкой `stdout#N`, контекстный `diagnose` со встраиванием символа и атомарный `patch_verify` (`dry_run`, офлайн AST-проверка, 9 разрешённых семейств команд, откат по SHA-256). |
-| `mcp_ace_vm` | Eager | Прогретая песочница Python VM (`Win32 Job Object` + PEP 578, защита от ReDoS) с предзагруженным stdlib, `S.read_raw()`, `G.guards()` и `G.overrides()`. |
-| `mcp_ace_memory` | Eager | Самопроверяемая карта репозитория (`repo_world_snapshots`), инварианты с привязкой к символам и капсулы PCSC без спиллов (`pack_handoff <= 8 400 Б`, `brief <= 9 200 Б`, `0` спиллов). |
-| `branch` · `media` | Lazy (`0 Б`) | Инкрементальные CoW / `git worktree` ветки с одношаговым `verify_cmd` + `auto_merge` (`0` мусора `.pyc`) и экономные контакт-листы видео/скриншотов. |
-| `quota_guard_fast.exe` | Native C++20 | Статический `/MT` `/DEBUG:NONE` диспетчер (`12` нативных инструментов, `~11–22 мс` p50), адаптивная телеметрия `user_version=9`, автолечение битой БД и 2-уровневая асинхронная диагностика (`0` спавнов на `.json` + 14 языков AST). |
+| `mcp_ace_read` | Eager | Пакетные Контракты 2.5 на 15 языках (`[guards]`, `const_val`, `body_sha256`), AST-привязка срезов `lines` (`-95.1%` сырых срезов + хвост `[remaining]`), `symbol`, `outline`, `diff`, заголовки `<= 220 Б`. |
+| `mcp_ace_grep` | Eager | Structural FTS5 2.5 (`def:`/`call:`/`code:`/`comment:`/`path:`/`ext:`), `OR`-пушдаун для regex `|` (`14.2x`), ранжирование BM25 + code-tier, `O(k)` дельта-синк от Win32 watcher, теги символов и `[comment]`. |
+| `mcp_ace_graph` | Eager | Graph 2.5 (`dossier(depth=1..3)`, `impact`, кратчайший `path`, `READS_FIELD`/`field_access`, `bundle`), общий Manifest 2.5 (`S/O/I/R`, `tools/`), Verifier 2.5 (`6/6`, `0%` FP), Oracle 2.0 (`.jar`/`.whl`/`.pyi`/`.d.ts`). |
+| `mcp_ace_exec` | Eager | Выполнение команд с нарезкой `stdout#N`, контекстный `diagnose` со встраиванием символа и атомарный `patch_verify` (`dry_run`, офлайн AST, 9 семейств команд, защита манифестов SEC-9, откат по SHA-256). |
+| `mcp_ace_vm` | Eager | Ограниченный пул из 4 тёплых песочниц Python VM (`BoundedSemaphore(4)`, ресайкл `192 МиБ`, Win32 Job Object + PEP 578, защита от ReDoS) с `G.path()`, `G.field_access()`, `G.mixin_map()`, `S.ast_slice()`, `S.diff()`. |
+| `mcp_ace_memory` | Eager | Repo World Model 2.0 (релевантный `brief` под задачу, `0` ложных `[WORLD_DRIFT]`, SHA-256 инварианты символов) и капсулы PCSC v2.2 SHA-256 (`<= 8 400 Б` / `brief <= 9 200 Б`, `0` спиллов). |
+| `branch` · `media` | Lazy (`0 Б`) | Построчный 3-way CoW-мерж на чистом Python + AST-ворота Gate 1.5 + `conflict_mode="markers"` + `verify_cmd`/`auto_merge` (`0` `.pyc`) и защищённые контакт-листы медиа. |
+| `quota_guard_fast.exe` | Native C++20 | Статический `/MT` `/DEBUG:NONE` диспетчер (`14` нативных инструментов, строго 3 системные DLL), WAL `user_version=10` под 32 потока, 3-уровневый `O(delta)` курсор, анти-трэш и 6-форматные Tier-0 валидаторы без спавнов + 14 языков AST. |
 
 ---
 
@@ -118,16 +121,16 @@
 
 ### Готовый релизный архив (в 1 клик)
 
-1. Скачайте **`AntiLimity-v0.1.1-win64.zip`** и **`SHA256SUMS.txt`** со страницы [GitHub Releases](https://github.com/Fitals/AntiLimity/releases/latest).
+1. Скачайте **`AntiLimity-v0.1.2-win64.zip`** и **`SHA256SUMS.txt`** со страницы [GitHub Releases](https://github.com/Fitals/AntiLimity/releases/latest).
 2. Распакуйте в любую папку (кириллица и пробелы поддерживаются) и запустите **`install.bat`**.
 3. Выберите `[1] Clean Engine` (только движок) или `[2] Full Engineering Profile` (движок + инженерные правила), затем **перезапустите Antigravity IDE**.
 
-### Обновление без потери данных (`v0.1.0 -> v0.1.1`)
+### Транзакционное обновление (`v0.1.0 / v0.1.1 -> v0.1.2`)
 
-Повторный запуск **`install.bat`** поверх существующей установки `v0.1.0` обновляет систему безопасно:
-- Выполняет глубокое слияние ваших настроек в `quota_guard_config.json` с новыми значениями `v0.1.1`.
-- Запускает самопроверку в изолированном `ACE_CACHE_DIR`, не стирая живую базу памяти `ace_state.db` и инварианты репозитория.
-- Выполняет атомарную подмену `quota_guard_fast.exe` и проверенного по `MANIFEST.sha256` каталога `vendor_py312` даже при активной блокировке файла на Windows.
+Повторный запуск **`install.bat`** поверх существующей установки `v0.1.0` или `v0.1.1` обновляет систему безопасно и транзакционно:
+- Сохраняет исходный pre-install бэкап через цепочку обновлений и автоматически откатывает изменения при сбое копирования или самопроверки в изолированном `ACE_CACHE_DIR` (`uninstall.ps1 -RollbackLastUpgrade` откатывает только последний апгрейд).
+- Выполняет глубокое слияние пользовательских правок `quota_guard_config.json` с параметрами `v0.1.2`, не трогая живую память `ace_state.db` и инварианты репозитория.
+- Снимает флаг `ReadOnly` и атомарно подменяет заблокированный `quota_guard_fast.exe` и проверенный по `MANIFEST.sha256` каталог `vendor_py312`; при переходе `engineer -> clean` удаляет только неизменённые файлы профиля, сохраняя пользовательские правки.
 
 ### Из исходников (`git clone`)
 
@@ -140,25 +143,27 @@ cd AntiLimity
 Если установлен MSVC — `quota_guard_fast.exe` скомпилируется автоматически; без MSVC установщик переключится на чистый Python (`python -S -B`) и встроенные stdlib AST/лексические парсеры со `100%` полнотой.
 
 <details>
-<summary><strong>Тихая установка CLI, проверка SHA-256, диагностика doctor, аудит квоты и удаление (-KeepMemory)</strong></summary>
+<summary><strong>Тихая установка CLI, проверка SHA-256, глубокий doctor, очистка кеша, аудит квоты и удаление</strong></summary>
 
 ```powershell
 # Проверка целостности архива
-Get-FileHash .\AntiLimity-v0.1.1-win64.zip -Algorithm SHA256
+Get-FileHash .\AntiLimity-v0.1.2-win64.zip -Algorithm SHA256
 
 # Неинтерактивная установка или обновление (clean | engineer)
 powershell -NoProfile -ExecutionPolicy Bypass -File .\installer\install.ps1 -Profile clean -NonInteractive -NoRestart
 
-# 10-точечная локальная диагностика здоровья (поддерживает --fix и --json)
-.\installer\doctor.bat
+# 15-точечная глубокая диагностика здоровья (поддерживает --deep, --fix, --json и --gc-cache)
+.\installer\doctor.bat --deep
+.\installer\doctor.bat --gc-cache
 
 # Просмотр телеметрии экономии (поддерживает --compare и --tools)
 .\installer\check_quota_audit.bat
 
-# Полный откат (восстанавливает резервную копию до установки)
+# Полный откат (восстанавливает исходный бэкап до установки)
 .\installer\uninstall.bat
 
-# Удаление с сохранением памяти репозитория и инвариантов (ace_state.db)
+# Откат только последнего апгрейда или удаление с сохранением памяти ace_state.db
+powershell -NoProfile -ExecutionPolicy Bypass -File .\installer\uninstall.ps1 -RollbackLastUpgrade
 powershell -NoProfile -ExecutionPolicy Bypass -File .\installer\uninstall.ps1 -KeepMemory
 ```
 
@@ -170,8 +175,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\installer\uninstall.ps1 -K
 
 - **100% чистый код в Git:** без `.exe`, `.pyd` и `.dll` в истории; релизные архивы собираются воспроизводимо с `SHA256SUMS.txt` и детерминированным `vendor_py312/MANIFEST.sha256`.
 - **Поверхность из 3 системных DLL (`/DEBUG:NONE`):** `quota_guard_fast.exe` (`/MT`) импортирует строго `winsqlite3.dll`, `bcrypt.dll` и `KERNEL32.dll` — без сетевых библиотек и без встроенных `.pdb` путей.
-- **Изоляция песочниц и fail-closed паритет:** `ace_vm` использует белые списки AST, Win32 Job Objects, PEP 578 и таймауты ReDoS; `patch_verify` и `merge_branch` блокируют атаки через reparse/TOCTOU/ADS/подмену врапперов/CWD-hijack, очищают секреты окружения в подпроцессах проверки и держат паритет C++/Python на `65+` fuzz-векторах с лимитом 512 ключей JSON.
-- **Только локальное хранение:** базы SQLite WAL, единые индексы FTS5 и логи не покидают `%USERPROFILE%\.gemini\`.
+- **Песочницы `SEC-1..10` и 4-слойный fail-closed паритет:** `ace_vm` применяет белые списки AST, `BoundedSemaphore(4)`, Win32 Job Objects, PEP 578 и таймауты ReDoS; `patch_verify`, `merge_branch`, `ace_ext_oracle` и `quota_media_sheets` блокируют reparse/TOCTOU/тильду/UNC/ADS/device/подмену врапперов/контрабанду билд-манифестов/zip-бомбы/ведущий `-`, проверено на **`85` базовых + `105` endurance `SEC-1..10` векторах** и паритете C++/Python.
+- **Только локальное хранение:** базы SQLite WAL, индексы FTS5 и капсулы PCSC v2.2 не покидают `%USERPROFILE%\.gemini\`.
 
 <details>
 <summary><strong>Структура репозитория и сборка/тесты из исходников</strong></summary>
@@ -183,14 +188,14 @@ AntiLimity/
 ├── installer/                    # Установщик, деинсталлятор, doctor, локальный аудитор квоты
 ├── payload/                      # MCP-сервер ACE, QuotaGuard C++20/Python, профили, правила, скиллы
 ├── scripts/                      # Сборщик релизного архива и сканер гигиены репозитория/ZIP
-└── tests/                        # Тесты ядра (7), E2E установщика (7 сценариев), ворота Tier A (G1-G9)
+└── tests/                        # Тесты ядра (7), E2E установщика (8), Tier A (G1-G9), endurance (E1-E10)
 ```
 
 ```powershell
 # 1. Статическая проверка гигиены, версий, кодировок, синтаксиса и утечек
 python -B scripts/check_repo_hygiene.py
 
-# 2. Тесты ядра MCP, песочниц безопасности, PCSC и QuotaGuard (7/7)
+# 2. Тесты ядра MCP, песочниц безопасности (85 SEC-1..10 векторов), PCSC и QuotaGuard (7/7)
 python -B tests/test_core_and_security.py
 
 # 3. Подготовка gitignored build/prebuilt/ (C++20 бинарник MSVC + офлайн-колёса Tree-sitter для Python 3.12)
@@ -202,10 +207,11 @@ python -B -m pip install --only-binary=:all: --no-compile --target build/prebuil
   tree-sitter-javascript==0.25.0 tree-sitter-json==0.24.8 tree-sitter-kotlin==1.1.0 `
   tree-sitter-lua==0.5.0 tree-sitter-python==0.25.0 tree-sitter-rust==0.24.2 tree-sitter-typescript==0.23.2
 
-# 4. Сборка Release ZIP + SHA256SUMS.txt, E2E установщика (7/7) и стресс-ворота Tier A (G1-G9)
+# 4. Сборка Release ZIP + SHA256SUMS.txt, E2E (8/8), Tier A (G1-G9) и Endurance (E1-E10)
 python -B scripts/build_release.py --prebuilt-dir build/prebuilt
-python -B tests/test_installer_e2e.py --zip dist/AntiLimity-v0.1.1-win64.zip
-python -B tests/test_v011_stress_and_gates.py --exe build/prebuilt/quota_guard_fast.exe --zip dist/AntiLimity-v0.1.1-win64.zip
+python -B tests/test_installer_e2e.py --zip dist/AntiLimity-v0.1.2-win64.zip
+python -B tests/test_v011_stress_and_gates.py --exe build/prebuilt/quota_guard_fast.exe --zip dist/AntiLimity-v0.1.2-win64.zip
+python -B tests/test_v012_endurance_and_gates.py --exe build/prebuilt/quota_guard_fast.exe --zip dist/AntiLimity-v0.1.2-win64.zip
 ```
 
 </details>

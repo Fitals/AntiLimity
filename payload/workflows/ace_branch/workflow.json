@@ -1,6 +1,6 @@
 {
   "name": "ace_branch",
-  "description": "AntiLimity v0.1.1 (ACE) Branch-and-Merge isolated orchestration library (investigate, implement, compete).",
+  "description": "AntiLimity v0.1.2 (ACE) Branch-and-Merge isolated orchestration library (investigate, implement, compete).",
   "entry": "__init__.py",
   "args": {
     "type": "object",
@@ -77,6 +77,12 @@
         "type": "boolean",
         "default": false,
         "description": "Explicitly allow upfront src/ CoW staging if <= 25 MB."
+      },
+      "conflict_mode": {
+        "type": "string",
+        "enum": ["fail", "markers"],
+        "default": "fail",
+        "description": "3-way merge conflict handling: 'fail' (default atomic abort with structured hunks) or 'markers' (write standard conflict markers)."
       }
     },
     "required": ["goal"]

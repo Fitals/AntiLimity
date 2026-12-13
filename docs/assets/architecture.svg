@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 368" width="960" height="368" role="img" aria-label="AntiLimity v0.1.1 Local Architecture">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 368" width="960" height="368" role="img" aria-label="AntiLimity v0.1.2 Local Architecture">
   <defs>
     <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
       <stop offset="0%" stop-color="#0D1117"/>
@@ -29,7 +29,7 @@
     .box-t { font-size: 13px; font-weight: 700; fill: #F0F6FC; }
     .box-s { font-size: 10px; fill: #9CA3AF; }
     .chip { font-size: 9.5px; font-weight: 600; fill: #E6EDF3; }
-    .edge { font-size: 10px; fill: #8B949E; }
+    .edge { font-size: 9.5px; fill: #8B949E; }
     .badge-b { font-size: 10px; font-weight: 700; fill: #58A6FF; }
     .badge-g { font-size: 10px; font-weight: 700; fill: #3FB950; }
     .badge-y { font-size: 10px; font-weight: 700; fill: #F2CC60; }
@@ -40,7 +40,7 @@
   <rect x="1" y="1" width="958" height="3" rx="1.5" fill="url(#agStripe)"/>
 
   <!-- Header -->
-  <text x="26" y="33" class="f h">AntiLimity v0.1.1 — 100% Local Execution Topology</text>
+  <text x="26" y="33" class="f h">AntiLimity v0.1.2 — 100% Local Execution Topology</text>
   <text x="26" y="50" class="f sub">Official Google Antigravity Hooks + stdio MCP · Zero Cloud Proxy · Zero IDE Patching</text>
 
   <!-- Left Column: Antigravity IDE -->
@@ -58,42 +58,42 @@
 
   <!-- Arrows IDE -> QuotaGuard & ACE -->
   <path d="M 212 142 L 282 142" stroke="#4285F4" stroke-width="1.8" fill="none" marker-end="url(#arrBlue)"/>
-  <text x="247" y="134" text-anchor="middle" class="m edge">Hooks JSON</text>
+  <text x="250" y="134" text-anchor="middle" class="m edge">Hooks JSON</text>
 
   <path d="M 212 252 L 282 252" stroke="#34A853" stroke-width="1.8" fill="none" marker-end="url(#arrGreen)"/>
-  <text x="247" y="244" text-anchor="middle" class="m edge">stdio RPC</text>
+  <text x="250" y="244" text-anchor="middle" class="m edge">stdio RPC</text>
 
   <!-- Middle Top: QuotaGuard Native C++20 -->
   <rect x="288" y="80" width="332" height="112" rx="10" fill="#161B22" stroke="#1F6FEB" stroke-opacity="0.65"/>
   <text x="304" y="102" class="f box-t">QuotaGuard Native Dispatcher</text>
   <text x="604" y="102" text-anchor="end" class="m badge-b">C++20 /MT</text>
-  <text x="304" y="120" class="m box-s">12 native tools (~11-22 ms) + Python fail-closed</text>
+  <text x="304" y="120" class="m box-s">14 native tools · O(delta) 2MB cursor</text>
 
-  <rect x="304" y="132" width="108" height="22" rx="4" fill="#0D1117" stroke="#262C36"/>
-  <text x="358" y="147" text-anchor="middle" class="m chip">Pre-Cliff L1/L2</text>
-  <rect x="418" y="132" width="88" height="22" rx="4" fill="#0D1117" stroke="#262C36"/>
-  <text x="462" y="147" text-anchor="middle" class="m chip">16-Way WAL</text>
+  <rect x="304" y="132" width="96" height="22" rx="4" fill="#0D1117" stroke="#262C36"/>
+  <text x="352" y="147" text-anchor="middle" class="m chip">WAL v10 32w</text>
+  <rect x="408" y="132" width="96" height="22" rx="4" fill="#0D1117" stroke="#262C36"/>
+  <text x="456" y="147" text-anchor="middle" class="m chip">6-Ext Tier-0</text>
   <rect x="512" y="132" width="92" height="22" rx="4" fill="#0D1117" stroke="#262C36"/>
   <text x="558" y="147" text-anchor="middle" class="m chip">14-Lang AST</text>
-  <text x="304" y="176" class="m box-s">3 OS DLLs · /DEBUG:NONE · 0-spawn JSON check</text>
+  <text x="304" y="176" class="m box-s">3 OS DLLs · /DEBUG:NONE · 0-spawn 6-ext</text>
 
   <!-- Middle Bottom: ACE MCP Server -->
   <rect x="288" y="204" width="332" height="120" rx="10" fill="#161B22" stroke="#2EA043" stroke-opacity="0.65"/>
   <text x="304" y="226" class="f box-t">ACE Semantic MCP Server</text>
-  <text x="604" y="226" text-anchor="end" class="m badge-g">3,316 B eager</text>
-  <text x="304" y="244" class="m box-s">6 eager · 2 lazy (0 B) · &lt;= 9,600 B hard cap</text>
+  <text x="604" y="226" text-anchor="end" class="m badge-g">3,294 B eager</text>
+  <text x="304" y="244" class="m box-s">6 eager · 2 lazy (0 B) · &lt;= 9,600 B cap</text>
 
-  <rect x="304" y="256" width="52" height="22" rx="4" fill="#0D1117" stroke="#262C36"/>
-  <text x="330" y="271" text-anchor="middle" class="m chip">read</text>
-  <rect x="362" y="256" width="52" height="22" rx="4" fill="#0D1117" stroke="#262C36"/>
-  <text x="388" y="271" text-anchor="middle" class="m chip">grep</text>
-  <rect x="420" y="256" width="56" height="22" rx="4" fill="#0D1117" stroke="#262C36"/>
-  <text x="448" y="271" text-anchor="middle" class="m chip">graph</text>
-  <rect x="482" y="256" width="50" height="22" rx="4" fill="#0D1117" stroke="#262C36"/>
-  <text x="507" y="271" text-anchor="middle" class="m chip">exec</text>
-  <rect x="538" y="256" width="66" height="22" rx="4" fill="#0D1117" stroke="#262C36"/>
-  <text x="571" y="271" text-anchor="middle" class="m chip">mem / vm</text>
-  <text x="304" y="300" class="m box-s">Lazy: branch (1-shot CoW) · media (sheets)</text>
+  <rect x="304" y="256" width="50" height="22" rx="4" fill="#0D1117" stroke="#262C36"/>
+  <text x="329" y="271" text-anchor="middle" class="m chip">read</text>
+  <rect x="361" y="256" width="50" height="22" rx="4" fill="#0D1117" stroke="#262C36"/>
+  <text x="386" y="271" text-anchor="middle" class="m chip">grep</text>
+  <rect x="418" y="256" width="54" height="22" rx="4" fill="#0D1117" stroke="#262C36"/>
+  <text x="445" y="271" text-anchor="middle" class="m chip">graph</text>
+  <rect x="479" y="256" width="50" height="22" rx="4" fill="#0D1117" stroke="#262C36"/>
+  <text x="504" y="271" text-anchor="middle" class="m chip">exec</text>
+  <rect x="536" y="256" width="68" height="22" rx="4" fill="#0D1117" stroke="#262C36"/>
+  <text x="570" y="271" text-anchor="middle" class="m chip">mem / vm</text>
+  <text x="304" y="300" class="m box-s">Lazy: branch (3-way CoW) · media (sheets)</text>
 
   <!-- Arrows Middle -> Right Subsystems -->
   <path d="M 620 136 L 674 136" stroke="#FBBC05" stroke-width="1.8" fill="none" marker-end="url(#arrGold)"/>
@@ -102,21 +102,21 @@
 
   <!-- Right Column Top: Local SQLite WAL & Telemetry -->
   <rect x="680" y="80" width="254" height="112" rx="10" fill="#161B22" stroke="#D29922" stroke-opacity="0.6"/>
-  <text x="696" y="102" class="f box-t">Local SQLite WAL State</text>
-  <text x="920" y="102" text-anchor="end" class="m badge-y">~/.gemini</text>
-  <text x="696" y="122" class="m box-s">· state.db (WAL + triplet self-heal)</text>
-  <text x="696" y="140" class="m box-s">· ace_state.db (world + 0-spill PCSC)</text>
-  <text x="696" y="158" class="m box-s">· unified FTS5 + contracts + graph</text>
-  <text x="696" y="176" class="m box-s">· file-level fp + TTL handle reaper</text>
+  <text x="696" y="102" class="f box-t">Local SQLite WAL</text>
+  <text x="918" y="102" text-anchor="end" class="m badge-y">~/.gemini</text>
+  <text x="696" y="122" class="m box-s">· state.db (WAL v10 + self-heal)</text>
+  <text x="696" y="140" class="m box-s">· ace_state.db (World 2.0 + PCSC)</text>
+  <text x="696" y="158" class="m box-s">· FTS5 2.5 + Contracts + Graph</text>
+  <text x="696" y="176" class="m box-s">· Win32 Watcher (&lt; 5ms warm SLA)</text>
 
   <!-- Right Column Bottom: Semantic & Sandbox Engines -->
   <rect x="680" y="204" width="254" height="120" rx="10" fill="#161B22" stroke="#30363D"/>
-  <text x="696" y="226" class="f box-t">Semantic &amp; Isolation Engines</text>
-  <text x="696" y="246" class="m box-s">· 15-lang contracts + 100% stdlib</text>
-  <text x="696" y="264" class="m box-s">· FQN/:: graph + Verifier 2.0 (0 FP)</text>
-  <text x="696" y="282" class="m box-s">· patch_verify (dry_run + 9 fams)</text>
-  <text x="696" y="300" class="m box-s">· Pre-warmed Job-Obj VM + JVMS §4</text>
+  <text x="696" y="226" class="f box-t">Semantic &amp; Isolation Core</text>
+  <text x="696" y="246" class="m box-s">· AST-snap Contracts + Manifest</text>
+  <text x="696" y="264" class="m box-s">· Graph 2.5 + Verifier 2.5 (6/6)</text>
+  <text x="696" y="282" class="m box-s">· Pure-Py 3-Way CoW + Gate 1.5</text>
+  <text x="696" y="300" class="m box-s">· 4x Job-Obj VM + Oracle 2.0</text>
 
   <!-- Footer -->
-  <text x="26" y="348" class="m sub">All telemetry, unified FTS5 indexes, and capsules stay strictly local on disk. Spec: docs/ARCHITECTURE.md</text>
+  <text x="26" y="348" class="m sub">All WAL databases, FTS5 indexes, and PCSC v2.2 capsules stay strictly local. Spec: docs/ARCHITECTURE.md</text>
 </svg>

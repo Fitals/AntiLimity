@@ -3,7 +3,7 @@
   <br>
   <br>
 
-  [![Release: v0.1.1](https://img.shields.io/badge/release-v0.1.1-0969da.svg)](https://github.com/Fitals/AntiLimity/releases/latest)
+  [![Release: v0.1.2](https://img.shields.io/badge/release-v0.1.2-0969da.svg)](https://github.com/Fitals/AntiLimity/releases/latest)
   [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
   [![Platform: Windows x64](https://img.shields.io/badge/platform-Windows%20x64-lightgrey.svg)](docs/TROUBLESHOOTING.md)
   [![Stack: C++20 | Python 3.10+](https://img.shields.io/badge/stack-C%2B%2B20%20%7C%20Python%203.10%2B-informational.svg)](docs/ARCHITECTURE.md)
@@ -14,7 +14,7 @@
 
   <p>
     <a href="#live-comparison">Live Demo</a> ·
-    <a href="#whats-new-in-v011">What's New</a> ·
+    <a href="#whats-new-in-v012">What's New</a> ·
     <a href="#benchmarks">Benchmarks</a> ·
     <a href="#architecture">Architecture</a> ·
     <a href="#quick-install">Install</a> ·
@@ -35,57 +35,60 @@
 
 - **Full model intelligence:** zero model downgrading, zero thinking caps, full `512k` context window unlocked.
 - **Strictly local:** runs through official Antigravity MCP (`stdio`) and Hooks — zero cloud proxy, zero outbound network calls, zero IDE patching.
-- **Root-cause quota reduction:** replaces repeated raw file reads with 15-language guard-enriched Tree-sitter contract cards, unified SQLite FTS5 trigram grep, zero-blindspot AST graphs, atomic `patch_verify`, and `~11–22 ms` C++20 hooks.
+- **Root-cause quota reduction:** combines a Win32 `ReadDirectoryChangesW` watcher (`< 5 ms` warm monorepo SLA), 15-language AST-snapped contract cards, Structural FTS5 2.5, Graph 2.5, pure-Python 3-way CoW merge, and `~12–26 ms` C++20 WAL v10 hooks.
 
 ---
 
-## What's New in `v0.1.1`
+## What's New in `v0.1.2`
 
-- **Guard-Enriched Contracts 2.0 & Unified FTS5:** `-89.5%` range-scoped `read(mode="contract")` payload (preserving control-flow `[guards: ...]` and literal `const_val`), `15.4x–16.2x` faster warm `grep` with omitted-file rollups, `20.6x` faster warm `graph(manifest)`, and `-33.3%` total (`-49.1%` FTS5) cache disk footprint (`0` duplicate `batch_fts` DBs).
-- **Zero-Blindspot Graph, Verifier 2.0 & 100% Stdlib Fallback:** `3/3` static FQN & `::` caller recall (`0/3 -> 3/3`), `4/4` deterministic citation-slip catches (`0%` FP on EN/RU), and `8/8` (`100%` recall/precision, `0` decoy FP) pure-Python fallback on Python 3.10–3.14 without Tree-sitter wheels.
-- **Expanded C++20 Hooks & 16-Way Contention Immunity:** `6.6x–13.25x` faster across 5 newly-native tools (`write_file`, `run_command`, `search_web`, `manage_task`, `send_message`) + paginated `read_file` (`11.2–22.3 ms` p50), `7.8x` faster p50 / `4.4x` faster p95 under 16-way parallel SQLite load (`0/320` drops), and 16-fixture multi-language async post-edit diagnostics (`0` Python spawns on `.json`).
-- **One-Shot CoW, Zero-Spill PCSC & Safe Upgrades:** `3.16x` faster CoW `verify_and_maybe_merge` + zero-mutation `dry_run`, zero-spill 14-file PCSC `brief` (`3.9x` faster) + self-validating `repo_world_snapshots`, 10-point `doctor.bat`, zero-data-loss `v0.1.0 -> v0.1.1` upgrades, and `uninstall.ps1 -KeepMemory`.
+- **Win32 `ReadDirectoryChangesW` Watcher & `< 5 ms` 5,000-File Monorepo SLA:** Pure-stdlib overlapped Win32 watcher (`0 WinError 32` on `rmtree`) cuts 5,000-file warm fingerprints **`1,073x`** (`31.12 -> 0.029 ms`), warm `manifest` **`170x`** (`80.93 -> 0.476 ms`; **`84.5x`** on 614-file repo), warm `dossier` **`20.5x`** (`95.76 -> 4.68 ms`), warm `grep` **`16.0x`** (`93.77 -> 5.87 ms`), and 1-file NTFS delta sync **`3.4x–7.5x`**.
+- **Native C++20 WAL v10, `O(delta)` 2 MB Cursor & 6-Ext Zero-Spawn Tier-0 Validators:** Three-tier `O(delta)` transcript reader speeds `PreInvocation` on 2 MB transcripts **`19.8x`** steady (`293.1 -> 14.8 ms`) and **`9.5x`** active delta (`307.9 -> 32.6 ms`); 4 newly-native paths (`mcp_ace_memory`, `define_subagent`, PS5.1 `&&` rewrite, `PostInvocation`) run **`11.4x–24.1x`** faster (`0` Python spawns); in-process C++20 Tier-0 parsers validate **`.json`, `.toml`, `.xml`, `.svg`, `.yaml`, `.yml`** with **`0` Python spawns**; 32-way SQLite WAL v10 bursts drop p95 **`8.8x`** (`1,479.9 -> 168.0 ms`, `0` drops).
+- **AST-Boundary Snapping, Graph 2.5, Verifier 2.5 & Oracle 2.0:** Shared AST-boundary truncation cuts raw mid-method slices **`-95.1%`** (`41 -> 2`, replaced by `47` clean AST snaps + `[remaining]` trailers); Graph 2.5 adds `path`, selective `READS_FIELD`/`field_access`, and `dossier(depth=2)`; Structural FTS5 2.5 adds `def:`/`call:`/`comment:` + **`14.2x`** regex `|` OR pushdown; Verifier 2.5 catches **`6/6`** blind defect classes (`0%` FP EN/RU, **`5.0x`** faster); Oracle 2.0 resolves `.jar` annotations/`Record`, `.whl`/`.pyi`, and `.d.ts` with zip-bomb immunity (`6/6`).
+- **Pure-Python 3-Way CoW + Gate 1.5, World Model 2.0, PCSC v2.2 & Transactional Ops:** Zero-subprocess 3-way CoW line merge + Gate 1.5 pre-merge AST syntax block + `conflict_mode="markers"` & exact revert; bounded 4-worker warm VM pool (`BoundedSemaphore(4)`, `192 MiB` recycle); Repo World Model 2.0 (`<= 1.4 KB` task-ranked `brief`, `0` false `[WORLD_DRIFT]`) & PCSC v2.2 SHA-256 (`0` spills); `85` core + `105` endurance `SEC-1..10` vectors; transactional `v0.1.0/v0.1.1 -> v0.1.2` upgrade with auto-rollback, `-RollbackLastUpgrade`, 15-point `--doctor --deep`, and `--gc-cache`.
 
 ---
 
 ## Benchmarks
 
 <div align="center">
-  <img src="docs/assets/benchmarks.svg" alt="AntiLimity v0.1.1 verified benchmarks vs Default Antigravity and v0.1.0" width="100%">
+  <img src="docs/assets/benchmarks.svg" alt="AntiLimity v0.1.2 verified benchmarks vs v0.1.1 and Default Antigravity" width="100%">
 </div>
 
 <details>
-<summary><strong>Full benchmark tables: vs. Default Antigravity, v0.1.1 vs. v0.1.0 upgrades, PCSC &amp; W1/W2 formulas</strong></summary>
+<summary><strong>Full benchmark tables: v0.1.2 vs. v0.1.1 Same-Day Task B A/B, 5k Monorepo, Native Hooks, Live Baselines &amp; W1/W2 formulas</strong></summary>
 
 <br>
 
-### 1. Live Full-Model Multi-File Suite (Combined Task A + Task B)
+### 1. Same-Day Controlled Full-Model Task B A/B (`v0.1.1` vs. `v0.1.2`, Exact `T1 cr=0`)
 
-| Configuration | Calls | `>200k` Calls | KV Cache Read (`cr`) | `W1` | `W2` | Wall-Clock | Blind Quality (max `90.0`) |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
-| Default Antigravity | `40` | `15` | `6,775,826` | `2,620,096` | `4,436,223` | `883s` (`14m 43s`) | `84.00 / 90.0` (`1` severe hall.) |
-| Matched-Prefix Baseline | `40` | `12` | `5,758,377` | `2,212,797` | `3,701,044` | `840s` (`14m 00s`) | `84.85 / 90.0` (`0` hall.) |
-| **AntiLimity `v0.1.0` (Live Native, no verify)** | **`18`** | **`0`** | **`1,213,437`** | **`876,618`** | **`1,151,317`** | **`682s` (`11m 22s`)** | **`84.30 / 90.0`** (`0` hall.) |
-| **AntiLimity `v0.1.1` (L2-CLI + live `verify`)** | `30` | `4` *(0 pre-verify)* | `3,364,770` | `1,535,420` | `2,306,551` | `950s` (`15m 50s`) | **`84.40 / 90.0`** (`221/221` Task A + `434/435` Task B line cites) |
+| Metric | Control `v0.1.1` | Candidate `v0.1.2` | Verified Delta |
+| :--- | :---: | :---: | :--- |
+| **LLM Turns / Peak PT (`>200k` Cliffs)** | `16` · `230,197` (`5` cliffs) | **`14` · `201,224` (`1` cliff)** | **`-12.5%` turns · `-80.0%` cliffs** |
+| **Weighted Cost `W1` / `W2`** | `1,148,171` / `1,728,364` | **`842,059` / `1,181,129`** | **`-26.66%` W1 (`1.36x`) · `-31.66%` W2 (`1.46x`)** |
+| **KV-Cache Reads (`cr`) / Thinking (`think`)** | `2,063,568` / `29,664` | **`1,431,032` / `22,694`** | **`-30.65%` CR · `-23.50%` thinking** |
+| **Wall-Clock / Raw Mid-Method Cuts** | `595.0s` / `41` raw (`0` snap) | **`517.0s` / `2` raw (`47` AST snap)** | **`-13.11%` wall (`-78s`) · `-95.12%` raw cuts** |
+| **Double-Blind Quality (max `60.0`)** | **`55.75 / 60.0`** (`0` hall., `98.1%` explicit) | **`55.00 / 60.0`** (`0` hall., **`99.5%` explicit**, `D4=11.50`) | **Elite parity (`-0.75` pts) · `181/182` explicit cites** |
 
-- **`v0.1.0` Live Native vs. Default:** `-66.5% W1` (`2.99x`), `-74.0% W2` (`3.85x`), `-82.1%` KV-cache (`5.58x`), `15 -> 0` cliffs, `-22.8%` time (`-201s`), `0` hallucinations.
-- **`v0.1.1` L2-CLI (+live `verify`) vs. Default:** `-41.4% W1`, `-48.0% W2`, `-11` cliff calls (`0` cliffs pre-verify), `+0.40` blind quality (`84.40/90` vs. `84.00/90`), catching `3` real pre-final errors via `graph(verify)`. *(Includes CLI bridge overhead, `+9.5k` host Turn-1 growth, and voluntary verify loops; see [docs/BENCHMARKS.md](docs/BENCHMARKS.md) Section 4.2.)*
+### 2. Layer 1 Deterministic Shipping-ZIP Upgrades (`v0.1.1` vs. `v0.1.2`)
+
+| Benchmark | `v0.1.1` | `v0.1.2` | Verified Delta |
+| :--- | :---: | :---: | :--- |
+| **MCP Eager Wire Schema (6 tools)** | `3,316 B` | **`3,294 B`** | **`-22 B`** (`<= 3,316 B` cap) |
+| **5,000-File Monorepo Warm fp / manifest / dossier / grep** | `31.1` / `80.9` / `95.8` / `93.8 ms` | **`0.029` / `0.48` / `4.68` / `5.87 ms`** | **`1,073x` / `170x` / `20.5x` / `16.0x`** (`0 WinError 32`) |
+| **614-File Warm `manifest` / `dossier` / regex `a\|b\|c`** | `41.0` / `79.9` / `227.0 ms` | **`0.485` / `4.76` / `16.05 ms`** | **`84.5x` / `16.8x` / `14.2x` faster** |
+| **Native C++20 `PreInvocation` 2 MB (Steady / 2 KB Delta)** | `293.1` / `307.9 ms` | **`14.84` / `32.56 ms`** | **`19.8x` / `9.5x` faster** (`O(delta)` EOF exact) |
+| **4 Newly-Native Hooks & 6-Ext Tier-0 Validators** | `283–294 ms` · `18` spawns `.toml`/`.xml` | **`11.8–25.6 ms` · `0` spawns all 6 exts** | **`11.4x–24.1x` faster · zero-spawn Tier-0** |
+| **16-Way / 32-Way Concurrent SQLite WAL v10 (`p95`)** | `867.1` / `1,479.9 ms` (`0` drops) | **`115.6` / `168.0 ms` (`0` drops)** | **`7.5x` / `8.8x` faster p95** (`2.7x–2.9x` wall) |
+| **Verifier 2.5 / External Oracle 2.0 / Pure-Py 3-Way CoW** | `1/6` · `1/6` · fails w/o `git.exe` | **`6/6 (0% FP)` · `6/6` · pure-Py + Gate 1.5** | **Full defect, polyglot & git-free coverage** |
+
+### 3. Historical Live Native Baselines vs. Default Antigravity (Task A + Task B & Task D PCSC)
+
+- **Combined Task A + Task B (`v0.1.0` Live Native vs. Default Antigravity):** `-66.5% W1` (`2.99x`), `-74.0% W2` (`3.85x`), `-82.1%` KV-cache (`5.58x`), `15 -> 0` cliffs, `-22.8%` time (`-201s`), `84.30/90` (`0` hallucinations vs. `1` severe in Default).
+- **Task B Controlled `v0.1.2` vs. Default Antigravity:** `-60.3% W1` (`2.52x`), `-68.1% W2` (`3.13x`), `15 -> 1` cliffs, `517s` vs. `567s` even under `+9.6k` larger host Turn-1 prompt and CLI bridge.
 - **Long multi-stage audit (Task D, PCSC handoff):** `12 -> 0` cliffs, `-37.7% W1` (`1.61x`), `-45.5% W2` (`1.84x`), `13` concrete Phase-3 bugs vs. `1` in continuous control.
 
-### 2. Verified `v0.1.1` vs. `v0.1.0` Direct Upgrades (Same-Day Controlled A/B & Engine Layer 1)
-
-| Benchmark | `v0.1.0` | `v0.1.1` | Verified Delta |
-| :--- | :---: | :---: | :--- |
-| **Same-Day Controlled A/B** *(exact `19,639 PT` Turn-1)* | `9` turns · `554.1k` CR · `518.8k` W2 · `332s` · `29.15/30` | **`7` turns · `417.5k` CR · `481.1k` W2 · `307s` · `29.45/30`** | **`-22.2%` turns, `-24.7%` CR, `-7.3%` W2, `-7.5%` wall, `+0.30` blind win** |
-| **Range-Scoped `read(mode="contract")`** | `9,189 B` (`1` cut) | **`962 B`** (`0` cuts, guards) | **`-89.5%` bytes** |
-| **Warm `grep` (3q / rollup / single) & `manifest`** | `361–485 ms` | **`22.3–31.5 ms`** | **`15.4x–20.6x` faster** |
-| **Unified `ace_cache/` Disk Footprint** | `34.54 MB` (`1` `batch_fts`) | **`23.04 MB`** (`0` `batch_fts`) | **`-33.3%` total (`-49.1%` FTS5)** |
-| **5 Newly-Native Hooks + Paginated `read_file` (`p50`)** | `144.9–159.6 ms` | **`11.2–22.3 ms`** | **`6.6x–13.25x` faster** |
-| **16-Way Parallel SQLite Contention (320 calls)** | `364.4 ms` p50 / `521.7 ms` p95 | **`46.9 ms` p50 / `119.5 ms` p95** | **`7.8x` p50, `4.4x` p95 (`0` drops)** |
-| **FQN Recall / Verifier Slips / 7-Lang Stdlib Fallback** | `0/3` · `0/4` · `0/8 (0%)` | **`3/3` · `4/4 (0% FP)` · `8/8 (100%)`** | **Zero-blindspot parity** |
-
 Formulas matching `payload/scripts/agy_quota_audit.py`:
-`W1 = mult * (1.0*in + 0.10*cr + 5.0*out)` · `W2 = mult * (1.0*in + 0.25*cr + 6.0*out)` where `mult = 2.0` above `200,000` prompt tokens (`10x`/`12x` output) and `1.0` otherwise. Full methodology & boundaries: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+`W1 = mult * (1.0*in + 0.10*cr + 5.0*out)` · `W2 = mult * (1.0*in + 0.25*cr + 6.0*out)` where `mult = 2.0` above `200,000` prompt tokens (`10x`/`12x` output) and `1.0` otherwise. Full raw counters, trade-offs & measurement boundaries: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 </details>
 
@@ -94,21 +97,21 @@ Formulas matching `payload/scripts/agy_quota_audit.py`:
 ## Architecture
 
 <div align="center">
-  <img src="docs/assets/architecture.svg" alt="AntiLimity v0.1.1 local architecture" width="100%">
+  <img src="docs/assets/architecture.svg" alt="AntiLimity v0.1.2 local architecture" width="100%">
 </div>
 
 <br>
 
 | Interface | Tier | Role |
 | :--- | :---: | :--- |
-| `mcp_ace_read` | Eager | Batched 15-lang guard-enriched `contract` (`const_val`, `[guards]`), `symbol` (warm callers), `outline`, `lines` (`@lines`), and `diff` with compact breadcrumbs and AST overflow downgrade. |
-| `mcp_ace_grep` | Eager | Unified zero-staleness SQLite FTS5 trigram + regex multi-query search (`0` duplicate DBs) with live enclosing-symbol tags, `[comment]` tags, and omitted-file rollups. |
-| `mcp_ace_graph` | Eager | Zero-blindspot FQN/`::`/`OVERRIDES` `dossier`, `impact`, `bundle`, polyglot monorepo `manifest`, 15-lang zero-FP `verify`, and ephemeral-read `JVMS §4` `.jar`/`.jmod` `ext_type`. |
-| `mcp_ace_exec` | Eager | Command runner with `stdout#N` slicing, context-window inline-symbol `diagnose`, and atomic `patch_verify` (`dry_run`, Tier-1 offline AST check, 9 allowlisted command families, SHA-256 rollback). |
-| `mcp_ace_vm` | Eager | Pre-warmed sandboxed Python VM (`Win32 Job Object` + PEP 578, ReDoS-bounded) with pre-injected stdlib, `S.read_raw()`, `G.guards()`, and `G.overrides()`. |
-| `mcp_ace_memory` | Eager | Self-validating Repo World Model (`repo_world_snapshots`), symbol-anchored invariants, and non-spilling Proof-Carrying State Capsules (`pack_handoff <= 8,400 B` / `brief <= 9,200 B`, `0` spills). |
-| `branch` · `media` | Lazy (`0 B`) | Incremental CoW / `git worktree` branches with one-shot `verify_cmd` + `auto_merge` (`0` `.pyc` drift) and token-lean local video/screenshot contact sheets. |
-| `quota_guard_fast.exe` | Native C++20 | Static-CRT `/MT` `/DEBUG:NONE` dispatcher (`12` native tools, `~11–22 ms` p50), adaptive `user_version=9` pre-cliff telemetry, corrupt-DB triplet self-heal, and 2-tier async diagnostics (`0` spawns on `.json` + 14-lang AST). |
+| `mcp_ace_read` | Eager | Batched 15-lang Contracts 2.5 (`[guards]`, `const_val`, `body_sha256`), AST-boundary-snapped `lines` (`-95.1%` raw cuts + `[remaining]` trailers), `symbol`, `outline`, `diff`, `<= 220 B` capped headers. |
+| `mcp_ace_grep` | Eager | Structural FTS5 2.5 (`def:`/`call:`/`code:`/`comment:`/`path:`/`ext:`), regex `|` OR pushdown (`14.2x`), BM25 + code-tier ranking, `O(k)` Win32 watcher delta sync, enclosing-symbol + `[comment]` tags. |
+| `mcp_ace_graph` | Eager | Graph 2.5 (`dossier(depth=1..3)`, `impact`, shortest `path`, `READS_FIELD`/`field_access`, `bundle`), de-hardcoded Manifest 2.5 (`S/O/I/R` hooks, `tools/`), Verifier 2.5 (`6/6`, `0%` FP), Polyglot Oracle 2.0 (`.jar`/`.whl`/`.pyi`/`.d.ts`). |
+| `mcp_ace_exec` | Eager | Command runner with `stdout#N` slicing, inline-symbol `diagnose`, and atomic `patch_verify` (`dry_run`, offline AST check, 9 allowlisted command families, SEC-9 manifest tamper block, SHA-256 rollback). |
+| `mcp_ace_vm` | Eager | Bounded 4-worker warm sandboxed Python VM (`BoundedSemaphore(4)`, `192 MiB` recycle, Win32 Job Object + PEP 578, ReDoS-bounded) with `G.path()`, `G.field_access()`, `G.mixin_map()`, `S.ast_slice()`, and `S.diff()`. |
+| `mcp_ace_memory` | Eager | Repo World Model 2.0 (relevance-ranked task-scoped `brief`, `0` false `[WORLD_DRIFT]`, per-symbol SHA-256 invariants) and PCSC v2.2 SHA-256 continuity capsules (`<= 8,400 B` / `brief <= 9,200 B`, `0` spills). |
+| `branch` · `media` | Lazy (`0 B`) | Pure-Python 3-way CoW line merge + Gate 1.5 AST syntax gate + `conflict_mode="markers"` + `verify_cmd`/`auto_merge` (`0` `.pyc` drift), and hardened local video/screenshot contact sheets. |
+| `quota_guard_fast.exe` | Native C++20 | Static-CRT `/MT` `/DEBUG:NONE` dispatcher (`14` native matchers, strictly 3 OS DLLs), WAL `user_version=10` 32-way immunity, 3-tier `O(delta)` transcript cursor, semantic anti-thrash, and 6-ext zero-spawn Tier-0 validators + 14-lang AST. |
 
 ---
 
@@ -118,16 +121,16 @@ Formulas matching `payload/scripts/agy_quota_audit.py`:
 
 ### Prebuilt Release Archive (1-Click)
 
-1. Download **`AntiLimity-v0.1.1-win64.zip`** and **`SHA256SUMS.txt`** from [GitHub Releases](https://github.com/Fitals/AntiLimity/releases/latest).
+1. Download **`AntiLimity-v0.1.2-win64.zip`** and **`SHA256SUMS.txt`** from [GitHub Releases](https://github.com/Fitals/AntiLimity/releases/latest).
 2. Extract anywhere (Unicode/Cyrillic paths and spaces supported) and run **`install.bat`**.
 3. Pick `[1] Clean Engine` (tools only) or `[2] Full Engineering Profile` (tools + engineering rules), then **restart Antigravity IDE**.
 
-### Zero-Data-Loss Upgrade (`v0.1.0 -> v0.1.1`)
+### Transactional Upgrade (`v0.1.0 / v0.1.1 -> v0.1.2`)
 
-Re-running **`install.bat`** over an existing `v0.1.0` installation upgrades cleanly without data loss:
-- Deep-merges your custom `quota_guard_config.json` overrides with `v0.1.1` defaults.
-- Runs its post-install self-test against an isolated `ACE_CACHE_DIR`, never wiping live `ace_state.db` memory or repo invariants.
-- Atomically rename-swaps locked `quota_guard_fast.exe` and `MANIFEST.sha256`-verified `vendor_py312`.
+Re-running **`install.bat`** over an existing `v0.1.0` or `v0.1.1` installation upgrades transactionally without data loss:
+- Preserves original pre-install backup across multi-hop upgrades and rolls back automatically if staging or the isolated `ACE_CACHE_DIR` self-test fails (`uninstall.ps1 -RollbackLastUpgrade` rolls back just the latest upgrade).
+- Deep-merges custom `quota_guard_config.json` overrides with `v0.1.2` defaults and never wipes live `ace_state.db` memory or repo invariants.
+- Clears `ReadOnly` flags and atomically swaps locked `quota_guard_fast.exe` and `MANIFEST.sha256`-verified `vendor_py312`; cleanly removes old profile rules on `engineer -> clean` switches while keeping user-edited files intact.
 
 ### From Source (`git clone`)
 
@@ -140,25 +143,27 @@ cd AntiLimity
 Auto-compiles `quota_guard_fast.exe` if MSVC is present, or falls back cleanly to pure-Python (`python -S -B`) hooks + 100%-recall stdlib AST/lexical parsers.
 
 <details>
-<summary><strong>Silent CLI install, SHA-256 check, health doctor, telemetry audit &amp; uninstall (-KeepMemory)</strong></summary>
+<summary><strong>Silent CLI install, SHA-256 check, deep health doctor, cache GC, quota audit &amp; uninstall</strong></summary>
 
 ```powershell
 # Verify archive integrity
-Get-FileHash .\AntiLimity-v0.1.1-win64.zip -Algorithm SHA256
+Get-FileHash .\AntiLimity-v0.1.2-win64.zip -Algorithm SHA256
 
 # Non-interactive install or upgrade (clean | engineer)
 powershell -NoProfile -ExecutionPolicy Bypass -File .\installer\install.ps1 -Profile clean -NonInteractive -NoRestart
 
-# Run 10-point local health doctor (supports --fix and --json)
-.\installer\doctor.bat
+# Run 15-point deep health doctor (supports --deep, --fix, --json, and --gc-cache)
+.\installer\doctor.bat --deep
+.\installer\doctor.bat --gc-cache
 
 # Inspect live session savings (supports --compare and --tools)
 .\installer\check_quota_audit.bat
 
-# Clean full rollback (restores pre-install backup)
+# Clean full rollback (restores original pre-install backup)
 .\installer\uninstall.bat
 
-# Uninstall while keeping ace_state.db repository memory & invariants
+# Roll back only the latest upgrade, or uninstall while keeping ace_state.db memory
+powershell -NoProfile -ExecutionPolicy Bypass -File .\installer\uninstall.ps1 -RollbackLastUpgrade
 powershell -NoProfile -ExecutionPolicy Bypass -File .\installer\uninstall.ps1 -KeepMemory
 ```
 
@@ -170,8 +175,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\installer\uninstall.ps1 -K
 
 - **100% pure source in Git:** zero `.exe`, `.pyd`, or `.dll` committed; release ZIPs ship reproducibly with `SHA256SUMS.txt` and deterministic `vendor_py312/MANIFEST.sha256`.
 - **3-DLL static-CRT surface (`/DEBUG:NONE`):** `quota_guard_fast.exe` (`/MT`) imports strictly `winsqlite3.dll`, `bcrypt.dll`, and `KERNEL32.dll` — zero networking DLLs and zero embedded `.pdb` paths.
-- **Hardened sandboxes & fail-closed parity:** `ace_vm` enforces AST allowlists, Win32 Job Objects, PEP 578 hooks, and ReDoS kills; `patch_verify` & `merge_branch` block reparse/TOCTOU/ADS/wrapper-tampering/CWD-hijack vectors, strip credential env vars from verification subprocesses, and maintain C++/Python parity across `65+` fuzz vectors and a 512-key JSON DoS cap.
-- **Local-only state:** all SQLite WAL databases, unified FTS5 indexes, and logs stay strictly under `%USERPROFILE%\.gemini\`.
+- **Hardened `SEC-1..10` sandboxes & 4-way fail-closed parity:** `ace_vm` enforces AST allowlists, `BoundedSemaphore(4)`, Win32 Job Objects, PEP 578 hooks, and ReDoS kills; `patch_verify`, `merge_branch`, `ace_ext_oracle`, and `quota_media_sheets` block reparse/TOCTOU/tilde/UNC/ADS/device/wrapper-tampering/build-manifest-smuggling/zip-bomb/leading-`-` vectors, verified across **`85` core + `105` endurance `SEC-1..10` vectors** and C++/Python parity.
+- **Local-only state:** all SQLite WAL databases, FTS5 indexes, and PCSC v2.2 capsules stay strictly under `%USERPROFILE%\.gemini\`.
 
 <details>
 <summary><strong>Repository layout &amp; build/test commands from source</strong></summary>
@@ -183,14 +188,14 @@ AntiLimity/
 ├── installer/                    # Windows 1-click installer, uninstaller, doctor, quota auditor
 ├── payload/                      # ACE MCP server, QuotaGuard C++20/Python, profiles, rules, skills
 ├── scripts/                      # Release packager & repository/binary/ZIP hygiene scanner
-└── tests/                        # Core/security (7 suites), installer E2E (7 scenarios), Tier A gates (G1-G9)
+└── tests/                        # Core/security (7), installer E2E (8), Tier A (G1-G9), endurance (E1-E10)
 ```
 
 ```powershell
 # 1. Static hygiene, version consistency, encoding, syntax, and leak checks
 python -B scripts/check_repo_hygiene.py
 
-# 2. Core MCP, security sandbox, PCSC, and QuotaGuard test suite (7/7)
+# 2. Core MCP, security sandbox (85 SEC-1..10 vectors), PCSC, and QuotaGuard suite (7/7)
 python -B tests/test_core_and_security.py
 
 # 3. Populate gitignored build/prebuilt/ (MSVC C++20 binary + Python 3.12 Tree-sitter wheels)
@@ -202,10 +207,11 @@ python -B -m pip install --only-binary=:all: --no-compile --target build/prebuil
   tree-sitter-javascript==0.25.0 tree-sitter-json==0.24.8 tree-sitter-kotlin==1.1.0 `
   tree-sitter-lua==0.5.0 tree-sitter-python==0.25.0 tree-sitter-rust==0.24.2 tree-sitter-typescript==0.23.2
 
-# 4. Build Release ZIP + SHA256SUMS.txt & run E2E installer (7/7) + Tier A stress/gates (G1-G9)
+# 4. Build Release ZIP + SHA256SUMS.txt & run E2E (8/8), Tier A (G1-G9) & Endurance (E1-E10)
 python -B scripts/build_release.py --prebuilt-dir build/prebuilt
-python -B tests/test_installer_e2e.py --zip dist/AntiLimity-v0.1.1-win64.zip
-python -B tests/test_v011_stress_and_gates.py --exe build/prebuilt/quota_guard_fast.exe --zip dist/AntiLimity-v0.1.1-win64.zip
+python -B tests/test_installer_e2e.py --zip dist/AntiLimity-v0.1.2-win64.zip
+python -B tests/test_v011_stress_and_gates.py --exe build/prebuilt/quota_guard_fast.exe --zip dist/AntiLimity-v0.1.2-win64.zip
+python -B tests/test_v012_endurance_and_gates.py --exe build/prebuilt/quota_guard_fast.exe --zip dist/AntiLimity-v0.1.2-win64.zip
 ```
 
 </details>

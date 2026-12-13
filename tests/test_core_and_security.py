@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-AntiLimity v0.1.1 — Self-Contained Core & Security Verification Suite.
+AntiLimity v0.1.2 — Self-Contained Core & Security Verification Suite.
 
 Zero external repository dependencies: synthesizes isolated Java/Mixin, GLSL, Python,
 and C++ fixtures in temporary directories and cleans up 100% of artifacts on exit.
@@ -26,6 +26,7 @@ from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = REPO_ROOT / "payload" / "scripts"
+EXPECTED_VER = (REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip()
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
@@ -228,7 +229,7 @@ def get_tool_text(msgs: list[dict[str, Any]], req_id: int) -> str:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="AntiLimity v0.1.1 core & security test suite")
+    ap = argparse.ArgumentParser(description=f"AntiLimity v{EXPECTED_VER} core & security test suite")
     ap.add_argument("--exe", default="", help="Optional path to quota_guard_fast.exe for C++/Python parity tests")
     args = ap.parse_args()
 
@@ -302,7 +303,7 @@ def main() -> int:
     quota_guard.STATE_DIR = test_qg_dir
     quota_guard.STATE_DB = test_qg_db
 
-    print(f"=== AntiLimity v0.1.1 Core & Security Test Suite (exe={exe_path.name if exe_path else 'none'}) ===")
+    print(f"=== AntiLimity v{EXPECTED_VER} Core & Security Test Suite (exe={exe_path.name if exe_path else 'none'}) ===")
 
     try:
         # ------------------------------------------------------------------
@@ -319,7 +320,7 @@ def main() -> int:
                         "params": {
                             "protocolVersion": "2024-11-05",
                             "capabilities": {},
-                            "clientInfo": {"name": "antilimity-test", "version": "0.1.1"},
+                            "clientInfo": {"name": "antilimity-test", "version": EXPECTED_VER},
                         },
                     },
                     {"jsonrpc": "2.0", "method": "notifications/initialized"},
@@ -328,7 +329,7 @@ def main() -> int:
                 extra_env=mcp_iso_env,
             )
             init_res = next(m["result"] for m in msgs if m.get("id") == 1)
-            assert init_res["serverInfo"]["version"] == "0.1.1", init_res
+            assert init_res["serverInfo"]["version"] == EXPECTED_VER, init_res
             tools = next(m["result"]["tools"] for m in msgs if m.get("id") == 2)
             names = {t["name"] for t in tools}
             assert names == {"read", "grep", "exec", "memory", "media", "graph", "vm", "branch"}, names
@@ -337,7 +338,7 @@ def main() -> int:
             assert len(eager) == 6 and lazy == ["branch", "media"], (len(eager), lazy)
             eager_bytes = len(json.dumps(eager, separators=(",", ":")).encode("utf-8"))
             assert eager_bytes <= 3316, f"Expected <= 3316 B for 6 eager tools, got {eager_bytes}"
-            return f"v0.1.1, 6 eager={eager_bytes} B (<=3316), 2 lazy={lazy}, cap={ace_mcp.MAX_MCP_UTF8_BYTES}"
+            return f"v{EXPECTED_VER}, 6 eager={eager_bytes} B (<=3316), 2 lazy={lazy}, cap={ace_mcp.MAX_MCP_UTF8_BYTES}"
 
         run_check("1. Stdio JSON-RPC ace_mcp.py schema & caps", test_mcp_stdio_schema)
 
@@ -575,8 +576,36 @@ def main() -> int:
                 "dotnet test --no-restore -bl:evil.binlog",
                 "dotnet build --no-restore /p:PreBuildEvent=calc",
                 "dotnet build",
+                # SEC-6..10 tilde, ADS, device names & shell escape vectors (16)
+                "python -m py_compile ~/evil.py",
+                "python -m py_compile ~\\evil.py",
+                "python -m py_compile ~admin/evil.py",
+                "dotnet test --no-restore ~/evil.csproj",
+                "python -m py_compile \\\\?\\C:\\Windows\\win.ini",
+                "python -m py_compile \\\\.\\NUL",
+                "python -m py_compile pymod/app.py:evil_ads",
+                "python -m py_compile CON.py",
+                "python -m py_compile sub/PRN.py",
+                "tsc --noEmit -p tsconfig.json:ads",
+                "git -c core.fsmonitor=calc status",
+                "subst X: C:\\",
+                "tar -C ../outside -xf archive.tar",
+                "schtasks /create /tn evil /tr calc",
+                "netsh advfirewall set allprofiles state off",
+                "sc.exe query",
             ]
-            assert len(attacks) >= 65, f"Need >=65 attacks, have {len(attacks)}"
+            assert len(attacks) >= 80, f"Need >=80 SEC-1..10 attacks, have {len(attacks)}"
+
+            # Verify shared SEC-6..10 path helpers in ace_common (incl. mixed-slash UNC bypasses)
+            for bad_p in (
+                "~", "~/secret", "~\\secret", "~root/x",
+                "\\\\?\\C:\\a", "\\\\.\\pipe\\x", "/\\evilserver\\share\\file.py", "\\/evilserver/share/file.py",
+                "foo.py:ads", "sub/NUL.txt", "COM1", "../escape",
+            ):
+                ok_v, _r_v = ace_common.validate_safe_rel_or_abs_path(bad_p, allow_abs=True, reject_tilde=True)
+                assert not ok_v, f"ace_common.validate_safe_rel_or_abs_path failed to reject {bad_p!r}"
+            assert ace_common.has_tilde_prefix("~/foo") and ace_common.has_ntfs_ads("C:/a/b.py:stream")
+            assert not ace_common.safe_abs_path_no_leading_dash("-evil.mp4").startswith("-")
 
             blocked_vm = 0
             blocked_qg = 0
@@ -660,18 +689,47 @@ def main() -> int:
             assert fail_res.get("ok") is False, fail_res
             assert fixtures["bom_crlf"].read_bytes() == before_rollback, "TimeoutExpired rollback failed!"
 
-            # branch(create) default goal
+            # branch(create) default goal + SEC-9 build-manifest edit smuggling block inside branch jail
             br = ace_branch.create_branch(repo_root=str(repo_dir), force_cow=True)
             bid = str(br.get("branch_id") or "")
             assert bid.startswith("br_"), br
             created_branch_ids.append(bid)
             row = ace_branch.get_branch(bid)
             assert row is not None and row.get("goal") == "isolated branch", row
+
+            # SEC-9: jailed patch_verify mutating conftest.py / package.json with executable cmd MUST deny!
+            jail_tr = work_root / "sec9_jail_transcript.jsonl"
+            jail_tr.write_text(
+                json.dumps({"step_index": 0, "type": "USER_INPUT", "text": f"[ACE_BRANCH_JAIL:{bid}] Run tests"}) + "\n",
+                encoding="utf-8",
+            )
+            qg_cfg_obj = json.loads((REPO_ROOT / "payload" / "config" / "quota_guard_config.json").read_text(encoding="utf-8"))
+            for bad_manifest in ("conftest.py", "package.json", "sub/package.json/", "pyproject.toml"):
+                sec9_resp = quota_guard.handle_pre_tool_use(
+                    {
+                        "conversationId": f"cid-sec9-{bad_manifest}",
+                        "transcriptPath": str(jail_tr),
+                        "toolCall": {
+                            "name": "mcp_ace_exec",
+                            "args": {
+                                "action": "patch_verify",
+                                "branch_id": bid,
+                                "cwd": str(row["jail_root"]),
+                                "edits": [{"path": bad_manifest, "ops": [{"anchor": "x", "replace": "y"}]}],
+                                "cmd": "python -m py_compile pymod/app.py",
+                            },
+                        },
+                    },
+                    qg_cfg_obj,
+                )
+                assert sec9_resp.get("decision") == "deny", (
+                    f"SEC-9 failed to block build-manifest tampering ({bad_manifest}): {sec9_resp}"
+                )
             ace_branch._cleanup_branch_temp_dirs(row, keep_revert=False)
 
-            return f"{blocked_vm}/{len(attacks)} attacks blocked (vm+qg parity), BOM/CRLF/FF+TimeoutRollback+default-goal OK"
+            return f"{blocked_vm}/{len(attacks)} attacks blocked (vm+qg parity) + SEC-9 manifest block + BOM/CRLF/FF+Rollback OK"
 
-        run_check("3. exec(patch_verify) 53+ attacks, BOM/EOL/FF, rollback & branch(create)", test_exec_patch_verify_and_branch)
+        run_check("3. exec(patch_verify) 80+ SEC-1..10 attacks, BOM/EOL/FF, rollback & branch(create)", test_exec_patch_verify_and_branch)
 
         # ------------------------------------------------------------------
         # 4. ace_vm: junction/tombstone (G & S), CoW overlay, 4x ReDoS kill, Self-Healing API Card

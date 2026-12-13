@@ -1,17 +1,20 @@
 #!/usr/bin/env python3
-"""AntiLimity v0.1.1 Proof-Carrying State Capsule (PCSC v2.1) & Zero-Token Out-of-Band Recovery.
+"""AntiLimity v0.1.2 Proof-Carrying State Capsule (PCSC v2.2) & Zero-Token Out-of-Band Recovery.
 
 Capabilities:
   - pack_handoff(...) / build_pcsc(...): Promote ALL seen_files (`lines`, `symbol`,
     `contract`, `read_file`, `outline`) + focus_files via AST `enclosing_symbols_for_range()`
-    with exact `[Lstart-Lend]` + `body_sha1`, auto-embed 0-LLM-token Core Contract Cards
+    with exact `[Lstart-Lend]` + per-symbol `body_sha256` (and legacy `body_sha1`),
+    integrate Repo World Model 2.0 verified invariants + modified-symbols/active-invariants/
+    unresolved-blockers sections, auto-embed 0-LLM-token Core Contract Cards
     (with `[guards: ...]` & literal/flag `const_val`), factor shared path prefixes (`@base:`),
     evict duplicate JSON from Markdown (stored in SQLite `handoff_capsules`), write full
     10-card capsule atomically to `<artifacts_dir>/ACE_HANDOFF_<id>.md`, and enforce
     STRICT HARD <= 8,400 B inline cutoff (guaranteeing <= 9,200 B brief with 0 `@h:xx` spills!).
   - extract_out_of_band(cid, ...): Recover structured state from cold/stale Antigravity
     conversations with ZERO LLM tokens spent.
-  - verify_pcsc(handoff_id_or_text, ...): Pre-flight re-verify all body_sha1, mtime/size,
+  - verify_pcsc(handoff_id_or_text, ...): Pre-flight re-verify all per-symbol `body_sha256`
+    (with transparent `body_sha1` fallback for v1.0/v2.0/v2.1 capsules), mtime/size,
     and Git HEAD anchors from SQLite `handoff_capsules` / `handoffs` (<15 ms warm).
 """
 
@@ -41,8 +44,8 @@ import ace_common
 import ace_contracts
 import ace_outliner
 
-PCSC_SCHEMA_VERSION = "2.1"
-MAX_PCSC_INLINE_BYTES = 8_400  # STRICT HARD CUTOFF (PCSC v2.1 <= 8,400 B -> guaranteed <= 9,200 B brief, 0 @h:xx spills!)
+PCSC_SCHEMA_VERSION = "2.2"
+MAX_PCSC_INLINE_BYTES = 8_400  # STRICT HARD CUTOFF (PCSC v2.2 <= 8,400 B -> guaranteed <= 9,200 B brief, 0 @h:xx spills!)
 MAX_PCSC_FULL_ARTIFACT_BYTES = 12_200
 
 
@@ -73,8 +76,8 @@ _SECRET_RE = re.compile(
     r"(?:oauth_token|access_token|refresh_token|api_key|client_secret|password|cookie)\s*[:=]\s*['\"]?[^\s'\",;}{]{8,}"
     r")"
 )
-_MANIFEST_FENCE_RE = re.compile(r"```json\s*(\{[^\n]*\"pcsc\"\s*:\s*\"[12]\.[01]\"[\s\S]*?\})\s*```")
-_PCSC2_TAG_RE = re.compile(r"<!--\s*PCSC/2\.[01]\s+id=([A-Za-z0-9_-]+)\b")
+_MANIFEST_FENCE_RE = re.compile(r"```json\s*(\{[^\n]*\"pcsc\"\s*:\s*\"[12]\.[0-9]+\"[\s\S]*?\})\s*```")
+_PCSC2_TAG_RE = re.compile(r"<!--\s*PCSC/2\.[0-9]+\s+id=([A-Za-z0-9_-]+)\b")
 _EXIT_CODE_RE = re.compile(r"Command exited with code (-?\d+)")
 _ACE_EXEC_RE = re.compile(r"EXEC run_id=(\S+)\s+(rc=(-?\d+)|TIMEOUT)")
 _ACE_DIAGNOSE_RE = re.compile(r"(?m)^\[ace_diagnose\s+([^\]]+)\]")
@@ -466,10 +469,10 @@ def _render_pcsc_v2_card(
 
         is_key_inner = (not t.get("is_nested")) or (t in key_inners)
         prefix = "  in " if t.get("is_nested") else ""
-        sha6 = str(t.get("body_sha1") or "")[:6]
+        sha_tag = str(t.get("body_sha256") or "")[:16] or str(t.get("body_sha1") or "")[:6]
         tline = (
             f"{prefix}{mods_s} {t['kind']} `{t['qualname']}`{ext_s}{impl_s}{mx_s}"
-            f"[L{t['start_line']}-{t['end_line']}:{sha6}] {cl_tag}"
+            f"[L{t['start_line']}-{t['end_line']}:{sha_tag}] {cl_tag}"
         )
         if strict_cap and used + _utf8_len(tline) + 1 > card_byte_budget:
             break
@@ -791,16 +794,228 @@ def _rel_display_path(abs_path: str, repo_root: str) -> str:
     return abs_path.replace("\\", "/")
 
 
+def _acquire_hot_contract_cache(
+    repo_root: str | Path,
+    contracts_db_path: str | Path | None = None,
+) -> tuple[ace_contracts.ContractCache | None, bool]:
+    """Acquire thread-safe ContractCache via ace_contracts.get_hot_contract_cache() (Fixes B2)."""
+    if contracts_db_path is not None:
+        try:
+            return ace_contracts.ContractCache(repo_root, db_path=contracts_db_path), True
+        except Exception:
+            return None, False
+    fn = getattr(ace_contracts, "get_hot_contract_cache", None)
+    if callable(fn):
+        try:
+            return fn(repo_root)
+        except Exception:
+            return None, False
+    if ace_common.is_ephemeral_repo_path(repo_root):
+        try:
+            return ace_contracts.ContractCache(repo_root), True
+        except Exception:
+            return None, False
+    try:
+        cc = ace_common.get_hot_repo_registry().get_or_create(
+            repo_root,
+            ace_common.SLOT_CONTRACT_CACHE,
+            lambda: ace_contracts.ContractCache(repo_root),
+        )
+        return cc, False
+    except Exception:
+        return None, False
+
+
+def _read_lines_for_hash(abs_path: str, lines_cache: dict[str, list[str] | None]) -> list[str] | None:
+    if abs_path in lines_cache:
+        return lines_cache[abs_path]
+    try:
+        raw = Path(abs_path).read_bytes()
+        text = raw.decode("utf-8", errors="replace")
+        lines = text.splitlines()
+        lines_cache[abs_path] = lines
+        return lines
+    except OSError:
+        lines_cache[abs_path] = None
+        return None
+
+
+def _body_sha256_for_span(
+    abs_path: str,
+    start_line: int,
+    end_line: int,
+    lines_cache: dict[str, list[str] | None],
+) -> str:
+    """Return full 64-hex normalized SHA-256 of lines [start_line..end_line] (1-based inclusive)."""
+    if not abs_path or start_line <= 0:
+        return ""
+    lines = _read_lines_for_hash(abs_path, lines_cache)
+    if not lines:
+        return ""
+    s_idx = max(0, int(start_line) - 1)
+    e_idx = min(len(lines), max(int(end_line or start_line), int(start_line)))
+    if s_idx >= len(lines) or e_idx <= s_idx:
+        return ""
+    body = "\n".join(lines[s_idx:e_idx])
+    return ace_common.sha256_text_normalized(body, full=True)
+
+
+def _sha256_matches(recorded: str, current_full: str) -> bool:
+    rec = (recorded or "").strip().lower()
+    cur = (current_full or "").strip().lower()
+    if not rec or not cur:
+        return False
+    if rec == cur:
+        return True
+    if len(rec) == 16 and cur.startswith(rec):
+        return True
+    if len(cur) == 16 and rec.startswith(cur):
+        return True
+    return False
+
+
+def _symbol_line_and_hashes_outliner(
+    abs_path: str,
+    symbol_name: str,
+    outline_cache: dict[str, tuple[Any, str] | None],
+) -> tuple[int, int, str, str, bool]:
+    """Return (start_line, end_line, body_sha1, body_sha256_full, found) via ace_outliner."""
+    q = (symbol_name or "").strip()
+    if not q or not abs_path or not os.path.isfile(abs_path):
+        return 0, 0, "", "", False
+    if abs_path not in outline_cache:
+        try:
+            outline_cache[abs_path] = ace_outliner.outline_file(abs_path)
+        except Exception:
+            outline_cache[abs_path] = None
+    cached = outline_cache[abs_path]
+    if cached is None:
+        return 0, 0, "", "", False
+    res, text = cached
+    matches = ace_outliner.find_symbols(res, q)
+    if not matches:
+        return 0, 0, "", "", False
+    ql = q.lower()
+    strict = [
+        s for s in matches
+        if s.qualname.lower() == ql
+        or s.name.lower() == ql
+        or s.qualname.lower().endswith("." + ql)
+        or s.qualname.lower().endswith("::" + ql)
+    ]
+    if not strict:
+        return 0, 0, "", "", False
+    sym = strict[0]
+    lines = text.splitlines()
+    start_idx = max(0, sym.start_line - 1)
+    end_idx = min(len(lines), max(sym.end_line, sym.start_line))
+    body = "\n".join(lines[start_idx:end_idx])
+    return (
+        int(sym.start_line),
+        int(max(sym.end_line, sym.start_line)),
+        ace_common.sha1_text_normalized(body),
+        ace_common.sha256_text_normalized(body, full=True),
+        True,
+    )
+
+
+def _symbol_line_and_hashes(
+    abs_path: str,
+    symbol_name: str,
+    outline_cache: dict[str, tuple[Any, str] | None],
+    lines_cache: dict[str, list[str] | None],
+    *,
+    repo_root: str = "",
+    rel_path: str = "",
+    graph_synced: set[str] | None = None,
+    expected_sha256: str = "",
+    expected_sha1: str = "",
+) -> tuple[int, int, str, str, bool]:
+    """Return (start_line, end_line, body_sha1, body_sha256_full, found) across Contract/Graph/Outliner."""
+    q = (symbol_name or "").strip()
+    if not q or not abs_path or not os.path.isfile(abs_path):
+        return 0, 0, "", "", False
+
+    # 1. Try ace_contracts directly for exact AST span (matches pack_handoff contract promotion!)
+    if Path(abs_path).suffix.lower() in ace_contracts.EXT_TO_LANG:
+        try:
+            cd = ace_contracts.extract_contract(abs_path, repo_root or None)
+            q_low = q.lower()
+            candidates: list[tuple[int, int, str, str]] = []
+            for cls in cd.get("classes") or []:
+                if cls["name"].lower() == q_low or cls["qualname"].lower() == q_low:
+                    sl, el = int(cls["start_line"]), int(cls["end_line"])
+                    b256 = _body_sha256_for_span(abs_path, sl, el, lines_cache) or str(cls.get("body_sha256") or "")
+                    candidates.append((sl, el, str(cls.get("body_sha1") or ""), b256))
+                for m in cls.get("methods") or []:
+                    if m["name"].lower() == q_low or m["qualname"].lower() == q_low or m["qualname"].lower().endswith("." + q_low):
+                        sl, el = int(m["start_line"]), int(m["end_line"])
+                        b256 = _body_sha256_for_span(abs_path, sl, el, lines_cache) or str(m.get("body_sha256") or "")
+                        candidates.append((sl, el, str(m.get("body_sha1") or ""), b256))
+            for fn_k in ("functions", "glsl_functions"):
+                for fn in cd.get(fn_k) or []:
+                    fn_qn = str(fn.get("qualname") or fn.get("name") or "")
+                    fn_nm = str(fn.get("name") or "")
+                    if fn_nm.lower() == q_low or fn_qn.lower() == q_low or fn_qn.lower().endswith("." + q_low):
+                        sl, el = int(fn["start_line"]), int(fn["end_line"])
+                        b256 = _body_sha256_for_span(abs_path, sl, el, lines_cache) or str(fn.get("body_sha256") or "")
+                        candidates.append((sl, el, str(fn.get("body_sha1") or ""), b256))
+            if candidates:
+                if expected_sha256:
+                    for sl, el, b1, b256 in candidates:
+                        if _sha256_matches(expected_sha256, b256):
+                            return sl, el, b1, b256, True
+                if expected_sha1:
+                    for sl, el, b1, b256 in candidates:
+                        if b1 and b1 == expected_sha1:
+                            return sl, el, b1, b256, True
+                sl0, el0, b10, b2560 = candidates[0]
+                if not expected_sha256 and not expected_sha1:
+                    return sl0, el0, b10, b2560, True
+                # Check outliner before concluding body changed (handles decorator span diffs cleanly)
+                osl, oel, ob1, ob256, ofound = _symbol_line_and_hashes_outliner(abs_path, q, outline_cache)
+                if ofound and ((expected_sha256 and _sha256_matches(expected_sha256, ob256)) or (expected_sha1 and ob1 == expected_sha1)):
+                    return osl, oel, ob1, ob256, True
+                return sl0, el0, b10, b2560, True
+        except Exception:
+            pass
+
+    # 2. Try ace_outliner (exact start/end lines -> exact SHA-256 + SHA-1)
+    osl, oel, ob1, ob256, ofound = _symbol_line_and_hashes_outliner(abs_path, q, outline_cache)
+    if ofound:
+        if (not expected_sha256 and not expected_sha1) or (
+            expected_sha256 and _sha256_matches(expected_sha256, ob256)
+        ) or (expected_sha1 and ob1 == expected_sha1):
+            return osl, oel, ob1, ob256, True
+
+    # 3. Fallback to ace_graph (handles JSON keys, custom nodes, etc.)
+    gln, gsha1, gfound = _symbol_line_and_sha1_graph(
+        abs_path,
+        q,
+        repo_root=repo_root,
+        rel_path=rel_path,
+        graph_synced=graph_synced,
+        expected_sha1=expected_sha1,
+    )
+    if gfound:
+        g256 = _body_sha256_for_span(abs_path, gln, gln, lines_cache) if gln else ""
+        return gln, gln, gsha1, g256, True
+    if ofound:
+        return osl, oel, ob1, ob256, True
+    return 0, 0, "", "", False
+
+
 def _verify_anchor_list(
     anchors: list[dict[str, Any]],
     repo_root: str,
     mutations: dict[str, int] | None = None,
     recorded_at_ns: int = 0,
 ) -> dict[str, Any]:
-    """Pre-flight verify every anchor (<15 ms on unchanged files). Mutates status/reason in-place."""
+    """Pre-flight verify every anchor (<15 ms on unchanged files) using body_sha256 first with body_sha1 fallback."""
     t0 = time.perf_counter()
     mut_map = mutations or {}
     outline_cache: dict[str, tuple[Any, str] | None] = {}
+    lines_cache: dict[str, list[str] | None] = {}
     graph_synced: set[str] = set()
     fresh = stale = missing = unknown = 0
     results: list[dict[str, Any]] = []
@@ -812,11 +1027,13 @@ def _verify_anchor_list(
         abs_p = p_raw if os.path.isabs(p_raw) else (os.path.abspath(os.path.join(repo_root, p_raw)) if repo_root else os.path.abspath(p_raw))
         norm_p = ace_common.norm_path_key(abs_p)
         sym = str(anc.get("symbol") or anc.get("s") or "").strip()
-        rec_sha1 = str(anc.get("body_sha1") or anc.get("sha1") or "").strip()
+        rec_sha256 = str(anc.get("body_sha256") or anc.get("sha256") or "").strip().lower()
+        rec_sha1 = str(anc.get("body_sha1") or anc.get("sha1") or "").strip().lower()
         rec_mtime = int(anc.get("mtime_ns") if anc.get("mtime_ns") is not None else (anc.get("m") or 0))
         rec_size = int(anc.get("size") if anc.get("size") is not None else (anc.get("sz") if anc.get("sz") is not None else -1))
         rec_line = int(anc.get("line") if anc.get("line") is not None else (anc.get("l") or 0))
         disp_p = str(anc.get("path") or anc.get("p") or _rel_display_path(abs_p, repo_root))
+        hash_alg = "sha256" if rec_sha256 else ("sha1" if rec_sha1 else "stat")
 
         try:
             st = os.stat(abs_p)
@@ -824,14 +1041,14 @@ def _verify_anchor_list(
             missing += 1
             anc["status"] = "MISSING"
             anc["reason"] = "file_missing"
-            results.append({"path": disp_p, "symbol": sym, "line": rec_line, "status": "MISSING", "reason": "file_missing"})
+            results.append({"path": disp_p, "symbol": sym, "line": rec_line, "status": "MISSING", "reason": "file_missing", "hash_alg": hash_alg})
             continue
 
         if anc.get("symbol_missing"):
             stale += 1
             anc["status"] = "STALE"
             anc["reason"] = "symbol_missing"
-            results.append({"path": disp_p, "symbol": sym, "line": rec_line, "status": "STALE", "reason": "symbol_missing"})
+            results.append({"path": disp_p, "symbol": sym, "line": rec_line, "status": "STALE", "reason": "symbol_missing", "hash_alg": hash_alg})
             continue
 
         file_changed = False
@@ -840,52 +1057,60 @@ def _verify_anchor_list(
                 file_changed = True
             elif recorded_at_ns > 0 and mut_map.get(norm_p, 0) > recorded_at_ns:
                 file_changed = True
-        elif sym and rec_sha1:
-            # No stat baseline recorded, but symbol SHA-1 exists -> verify symbol directly via Graph v2
+        elif sym and (rec_sha256 or rec_sha1):
+            # No stat baseline recorded, but symbol hash exists -> verify symbol directly
             file_changed = True
         else:
-            # File-only anchor (or symbol without SHA-1) with no stat baseline -> NEVER claim false FRESH!
+            # File-only anchor (or symbol without hash) with no stat baseline -> NEVER claim false FRESH!
             unknown += 1
             anc["status"] = "UNKNOWN"
             anc["reason"] = "no_baseline"
-            results.append({"path": disp_p, "symbol": sym, "line": rec_line, "status": "UNKNOWN", "reason": "no_baseline"})
+            results.append({"path": disp_p, "symbol": sym, "line": rec_line, "status": "UNKNOWN", "reason": "no_baseline", "hash_alg": hash_alg})
             continue
 
         if not file_changed:
             fresh += 1
             anc["status"] = "FRESH"
             anc["reason"] = ""
-            results.append({"path": disp_p, "symbol": sym, "line": rec_line, "status": "FRESH", "reason": ""})
+            results.append({"path": disp_p, "symbol": sym, "line": rec_line, "status": "FRESH", "reason": "", "hash_alg": hash_alg})
             continue
 
-        if sym and rec_sha1:
-            cur_line, cur_sha1, found = _symbol_line_and_sha1(
+        if sym and (rec_sha256 or rec_sha1):
+            cur_line, _cur_end, cur_sha1, cur_sha256, found = _symbol_line_and_hashes(
                 abs_p,
                 sym,
                 outline_cache,
+                lines_cache,
                 repo_root=repo_root,
                 rel_path=disp_p,
                 graph_synced=graph_synced,
+                expected_sha256=rec_sha256,
                 expected_sha1=rec_sha1,
             )
-            if found and cur_sha1 == rec_sha1:
+            matched = False
+            if found:
+                if rec_sha256:
+                    matched = _sha256_matches(rec_sha256, cur_sha256)
+                elif rec_sha1:
+                    matched = bool(cur_sha1 and cur_sha1.lower() == rec_sha1)
+            if matched:
                 fresh += 1
                 anc["status"] = "FRESH"
                 anc["reason"] = ""
                 if cur_line:
                     anc["line"] = cur_line
-                results.append({"path": disp_p, "symbol": sym, "line": cur_line or rec_line, "status": "FRESH", "reason": ""})
+                results.append({"path": disp_p, "symbol": sym, "line": cur_line or rec_line, "status": "FRESH", "reason": "", "hash_alg": hash_alg})
             else:
                 stale += 1
                 reason = "symbol_missing" if not found else "symbol_body_changed"
                 anc["status"] = "STALE"
                 anc["reason"] = reason
-                results.append({"path": disp_p, "symbol": sym, "line": cur_line or rec_line, "status": "STALE", "reason": reason})
+                results.append({"path": disp_p, "symbol": sym, "line": cur_line or rec_line, "status": "STALE", "reason": reason, "hash_alg": hash_alg})
         else:
             stale += 1
             anc["status"] = "STALE"
             anc["reason"] = "file_modified"
-            results.append({"path": disp_p, "symbol": sym, "line": rec_line, "status": "STALE", "reason": "file_modified"})
+            results.append({"path": disp_p, "symbol": sym, "line": rec_line, "status": "STALE", "reason": "file_modified", "hash_alg": hash_alg})
 
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     return {
@@ -958,6 +1183,8 @@ def _render_pcsc_v2_markdown(
     negative_proofs: list[str],
     decisions_and_facts: list[str],
     repo_invariants: list[str],
+    modified_symbols: list[str],
+    world_model_meta: dict[str, Any] | None,
     runs: list[dict[str, Any]],
     branches: list[dict[str, Any]],
     handles: list[dict[str, Any]],
@@ -966,10 +1193,10 @@ def _render_pcsc_v2_markdown(
     max_tokens: int,
     max_bytes: int = MAX_PCSC_INLINE_BYTES,
 ) -> tuple[str, str, dict[str, Any]]:
-    """Assemble PCSC v2 Markdown (ZERO duplicate JSON in MD!):
-      1. `inline_md`: STRICT HARD <= min(max_bytes, 9,400 B) cutoff (GATE 2B P0-1 & Guardrail #4!)
+    """Assemble PCSC v2.2 Markdown (ZERO duplicate JSON in MD!):
+      1. `inline_md`: STRICT HARD <= min(max_bytes, 8,400 B) cutoff (<= 9,200 B brief, 0 `@h:xx` spills!)
       2. `full_capsule_md`: full ~11.8 KB 10-card capsule for atomic `<artifacts_dir>/ACE_HANDOFF_<id>.md`
-      3. `manifest`: full structured JSON persisted ONLY in SQLite `handoff_capsules`!
+      3. `manifest`: full structured JSON (with 64-hex `sha256` anchors) persisted ONLY in SQLite `handoff_capsules`!
     """
     inline_cap = min(MAX_PCSC_INLINE_BYTES, max(1_200, int(max_bytes or MAX_PCSC_INLINE_BYTES)))
     if max_tokens and int(max_tokens) > 0:
@@ -990,6 +1217,8 @@ def _render_pcsc_v2_markdown(
             item["l"] = int(a["line"])
         if a.get("end_line"):
             item["el"] = int(a["end_line"])
+        if a.get("body_sha256"):
+            item["sha256"] = a["body_sha256"]
         if a.get("body_sha1"):
             item["sha1"] = a["body_sha1"]
         if a.get("note"):
@@ -997,7 +1226,7 @@ def _render_pcsc_v2_markdown(
         compact_anchors.append(item)
 
     now_ns = int(time.time_ns())
-    symbol_anchored_files = len({a["path"] for a in anchors if a.get("symbol") and a.get("body_sha1")})
+    symbol_anchored_files = len({a["path"] for a in anchors if a.get("symbol") and (a.get("body_sha256") or a.get("body_sha1"))})
     total_anchor_files = len({a["path"] for a in anchors})
     manifest: dict[str, Any] = {
         "pcsc": PCSC_SCHEMA_VERSION,
@@ -1019,6 +1248,8 @@ def _render_pcsc_v2_markdown(
         "handles": [{"id": h["handle_id"], "k": h["kind"], "ln": h["line_count"]} for h in handles[:10]],
         "branches": [{"id": b["branch_id"], "st": b["status"]} for b in branches[:6]],
     }
+    if world_model_meta:
+        manifest["world_model"] = world_model_meta
 
     now_iso = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     git_hdr = (
@@ -1026,15 +1257,18 @@ def _render_pcsc_v2_markdown(
         if git_info.get("is_git")
         else "git=none"
     )
+    wm_badge = ""
+    if isinstance(world_model_meta, dict) and world_model_meta.get("found"):
+        wm_badge = " | **World**: `FRESH`" if world_model_meta.get("fresh") else " | **World**: `DRIFT`"
     unk_cnt = int(ver_info.get("unknown") or 0)
     unk_part = f", {unk_cnt} UNKNOWN" if unk_cnt else ""
     header_lines = [
         f"# PCSC v{PCSC_SCHEMA_VERSION} Proof-Carrying State Capsule (`{ho_id}`)",
-        f"- **Source**: `{source_mode}` | `cid={root_cid}` | `ts={now_iso}` | **{git_hdr}**",
+        f"- **Source**: `{source_mode}` | `cid={root_cid}` | `ts={now_iso}` | **{git_hdr}**{wm_badge}",
         f"- **Repo**: `{repo_root or '-'}` (`{repo_id or '-'}`) | **Verify**: `{ver_info['fresh']}/{ver_info['total']} FRESH`, "
         f"`{ver_info['stale']} STALE`, `{ver_info['missing']} MISSING`{unk_part} ({ver_info['elapsed_ms']:.2f} ms; "
-        f"{symbol_anchored_files}/{max(1, total_anchor_files)} AST-anchored; 0 dup JSON, 0 LLM tok)",
-        "- **Stage-2 Rule**: Anchors & contract cards below are SHA-1 verified — do NOT re-read full Stage-1 markdown prose or FRESH files unless editing or auditing an unlisted line range.",
+        f"{symbol_anchored_files}/{max(1, total_anchor_files)} AST-SHA256-anchored; 0 dup JSON, 0 LLM tok)",
+        "- **Stage-2 Rule**: Anchors & contract cards below are SHA-256 verified — do NOT re-read full Stage-1 markdown prose or FRESH files unless editing or auditing an unlisted line range.",
     ]
     if artifact_path:
         header_lines.append(f"- **Full 10-Card Capsule Artifact**: `{artifact_path}`")
@@ -1085,8 +1319,8 @@ def _render_pcsc_v2_markdown(
         sym_s = f"::{p0['symbol']}" if p0.get("symbol") else ""
         sl = int(p0.get("line") or 0)
         el = int(p0.get("end_line") or sl)
-        sha6 = str(p0.get("body_sha1") or "")[:6]
-        span_s = f"[L{sl}-{el}:{sha6}]" if (sl and sha6) else (f"[L{sl}-{el}]" if sl else "")
+        sha_disp = str(p0.get("body_sha256") or "")[:16] or str(p0.get("body_sha1") or "")[:6]
+        span_s = f"[L{sl}-{el}:{sha_disp}]" if (sl and sha_disp) else (f"[L{sl}-{el}]" if sl else "")
         extra_syms = [
             f"{str(a['symbol']).split('.')[-1]}:L{a.get('line', 0)}-{a.get('end_line', a.get('line', 0))}"
             for a in alist[1:3]
@@ -1100,14 +1334,16 @@ def _render_pcsc_v2_markdown(
 
     pref_note = f" (`@base: {common_pref}`)" if common_pref else ""
     extra_sections: list[tuple[str, list[str]]] = []
+    if modified_symbols:
+        extra_sections.append((f"MODIFIED SYMBOLS ({len(modified_symbols)})", modified_symbols[:12]))
     if open_tasks:
         extra_sections.append((f"OPEN TASKS ({len(open_tasks)})", [f"- [ ] {_clean_oneline(t, 220)}" for t in open_tasks[:12]]))
     if negative_proofs:
-        extra_sections.append((f"NEGATIVE PROOFS & BLOCKERS ({len(negative_proofs)})", [f"- [RULED OUT] {_clean_oneline(n, 220)}" for n in negative_proofs[:10]]))
+        extra_sections.append((f"UNRESOLVED BLOCKERS & NEGATIVE PROOFS ({len(negative_proofs)})", [f"- [BLOCKER] {_clean_oneline(n, 220)}" for n in negative_proofs[:10]]))
+    if repo_invariants:
+        extra_sections.append((f"ACTIVE INVARIANTS ({len(repo_invariants)})", repo_invariants[:12]))
     if decisions_and_facts:
         extra_sections.append((f"VERIFIED STATE & DECISIONS ({len(decisions_and_facts)})", decisions_and_facts[:16]))
-    if repo_invariants:
-        extra_sections.append((f"REPO INVARIANTS ({len(repo_invariants)})", repo_invariants[:10]))
     if runs:
         extra_sections.append((
             f"EXECUTION CERTIFICATES ({len(runs)})",
@@ -1441,11 +1677,16 @@ def build_pcsc(
         except sqlite3.OperationalError:
             pass
 
-        # 6. Gather repo_knowledge + symbol anchors for repo_id
+        # 6. Gather repo_knowledge + symbol anchors (with body_sha256) for repo_id
         rk_invariants: list[str] = []
+        rk_seen_keys: set[str] = set()
         rk_anchors_raw: list[dict[str, Any]] = []
         if repo_id:
             try:
+                rka_cols = {
+                    r[1] for r in db.execute("PRAGMA table_info(repo_knowledge_anchors)").fetchall()
+                }
+                sha256_sel = "COALESCE(body_sha256, '')" if "body_sha256" in rka_cols else "''"
                 rk_rows = db.execute(
                     "SELECT id, key, kind, value, verified_at FROM repo_knowledge "
                     "WHERE repo_id=? ORDER BY CASE kind "
@@ -1454,13 +1695,14 @@ def build_pcsc(
                     (repo_id,),
                 ).fetchall()
                 for eid, k, kind, val, ver_at in rk_rows:
+                    rk_seen_keys.add(str(k).lower())
                     rk_invariants.append(f"- [{kind}] **{k}**: {_clean_oneline(val, 180)}")
                     anc_rows = db.execute(
-                        "SELECT rel_path, norm_path, symbol_name, body_sha1, file_mtime_ns, file_size "
+                        f"SELECT rel_path, norm_path, symbol_name, body_sha1, {sha256_sel}, file_mtime_ns, file_size "
                         "FROM repo_knowledge_anchors WHERE entry_id=? LIMIT 4",
                         (eid,),
                     ).fetchall()
-                    for rel_p, norm_p, sym_n, b_sha1, f_mt, f_sz in anc_rows:
+                    for rel_p, norm_p, sym_n, b_sha1, b_sha256, f_mt, f_sz in anc_rows:
                         abs_p = norm_p if os.path.isabs(str(norm_p)) else os.path.join(canon_repo, str(rel_p))
                         rk_anchors_raw.append({
                             "path": str(rel_p),
@@ -1468,6 +1710,7 @@ def build_pcsc(
                             "symbol": str(sym_n or ""),
                             "line": 0,
                             "body_sha1": str(b_sha1 or ""),
+                            "body_sha256": str(b_sha256 or ""),
                             "mtime_ns": int(f_mt or 0),
                             "size": int(f_sz if f_sz is not None else -1),
                             "note": f"rk:{k}",
@@ -1486,30 +1729,68 @@ def build_pcsc(
             "diff_stat": git_diff_stat,
         }
 
-        # 8. Assemble unified deduplicated Proof-Carrying Anchors + AST Contract Cards (PCSC v2)
+        # 8. Assemble unified deduplicated Proof-Carrying Anchors (per-symbol SHA-256) + AST Contract Cards (PCSC v2.2)
         anchors: list[dict[str, Any]] = []
         seen_anc_keys: set[tuple[str, str]] = set()
         outline_cache: dict[str, tuple[Any, str] | None] = {}
+        lines_cache: dict[str, list[str] | None] = {}
         graph_synced: set[str] = set()
         contracts_map: dict[str, dict[str, Any]] = {}
         contract_order: list[str] = []
         ccache: ace_contracts.ContractCache | None = None
         ccache_owned = False
         if canon_repo and os.path.isdir(canon_repo):
+            ccache, ccache_owned = _acquire_hot_contract_cache(canon_repo, contracts_db_path=contracts_db_path)
+
+        # Query Repo World Model 2.0 (verified invariants & canonical freshness)
+        world_model_meta: dict[str, Any] | None = None
+        if canon_repo and os.path.isdir(canon_repo):
             try:
-                if contracts_db_path is None and not ace_common.is_ephemeral_repo_path(canon_repo):
-                    ccache = ace_common.get_hot_repo_registry().get_or_create(
-                        canon_repo,
-                        "contract_cache",
-                        lambda: ace_contracts.ContractCache(canon_repo),
-                    )
-                    ccache_owned = False
+                eff_sdb: Path | None = None
+                if own_con:
+                    eff_sdb = _resolve_state_db()
                 else:
-                    ccache = ace_contracts.ContractCache(canon_repo, db_path=contracts_db_path)
-                    ccache_owned = True
+                    try:
+                        db_list = db.execute("PRAGMA database_list").fetchall()
+                        for _seq, dname, dfile in db_list:
+                            if dname == "main" and dfile:
+                                eff_sdb = Path(dfile)
+                                break
+                    except Exception:
+                        eff_sdb = None
+                if eff_sdb is not None and eff_sdb.is_file():
+                    wm = ace_common.query_world_model(
+                        canon_repo,
+                        query=summary or "",
+                        max_bytes=1_200,
+                        state_db_path=eff_sdb,
+                        contract_cache=ccache,
+                    )
+                    if isinstance(wm, dict):
+                        world_model_meta = {
+                            "found": bool(wm.get("found")),
+                            "fresh": bool(wm.get("fresh")),
+                            "git_head": str(wm.get("git_head") or ""),
+                            "repo_fp": str(wm.get("repo_fp") or ""),
+                        }
+                        for inv in (wm.get("invariants") or [])[:8]:
+                            if not isinstance(inv, dict):
+                                continue
+                            inv_k = str(inv.get("key") or inv.get("symbol") or "").strip()
+                            inv_v = str(inv.get("value") or inv.get("summary") or "").strip()
+                            if not inv_k and not inv_v:
+                                continue
+                            if inv_k and inv_k.lower() in rk_seen_keys:
+                                continue
+                            if inv_k:
+                                rk_seen_keys.add(inv_k.lower())
+                            inv_st = str(inv.get("status") or "FRESH").upper()
+                            inv_kind = str(inv.get("kind") or "invariant")
+                            rk_invariants.append(
+                                f"- [{inv_kind}/{inv_st}] **{inv_k or 'world'}**: {_clean_oneline(inv_v, 180)}"
+                            )
             except Exception:
-                ccache = None
-                ccache_owned = False
+                world_model_meta = None
 
         def _get_file_contract(abs_p: str, disp_p: str) -> dict[str, Any] | None:
             if disp_p in contracts_map:
@@ -1537,6 +1818,7 @@ def build_pcsc(
             start_line: int,
             end_line: int,
             body_sha1: str,
+            body_sha256: str,
             mtime_ns: int,
             sz: int,
             note: str = "",
@@ -1546,6 +1828,13 @@ def build_pcsc(
             if key in seen_anc_keys:
                 return
             seen_anc_keys.add(key)
+            eff_sha256 = str(body_sha256 or "").strip()
+            if not eff_sha256 and sym_name and start_line > 0 and not sym_missing:
+                eff_sha256 = _body_sha256_for_span(abs_p, start_line, end_line or start_line, lines_cache)
+            elif len(eff_sha256) == 16 and sym_name and start_line > 0 and not sym_missing:
+                full_256 = _body_sha256_for_span(abs_p, start_line, end_line or start_line, lines_cache)
+                if full_256:
+                    eff_sha256 = full_256
             anchors.append({
                 "path": disp_p,
                 "abs_path": abs_p,
@@ -1553,6 +1842,7 @@ def build_pcsc(
                 "line": int(start_line or 0),
                 "end_line": int(end_line or start_line or 0),
                 "body_sha1": body_sha1,
+                "body_sha256": eff_sha256,
                 "mtime_ns": mtime_ns,
                 "size": sz,
                 "note": note,
@@ -1575,7 +1865,7 @@ def build_pcsc(
                 mtime_ns = st.st_mtime_ns
                 sz = st.st_size
             except OSError:
-                _append_promoted_anchor(abs_p, disp_p, sym_part, 0, 0, "", 0, -1, note=note)
+                _append_promoted_anchor(abs_p, disp_p, sym_part, 0, 0, "", "", 0, -1, note=note)
                 return
 
             cd = _get_file_contract(abs_p, disp_p)
@@ -1583,31 +1873,52 @@ def build_pcsc(
                 line_no = 0
                 end_no = 0
                 b_sha1 = ""
+                b_sha256 = ""
                 found = False
                 if cd is not None:
                     q_low = sym_part.lower()
-                    for sym in ace_contracts.enclosing_symbols_for_range(cd, None, None):
-                        pass
-                    # Search all classes & methods in contract first
+                    # Search all classes, methods & functions in contract first
                     for cls in cd.get("classes") or []:
                         if cls["name"].lower() == q_low or cls["qualname"].lower() == q_low:
-                            line_no, end_no, b_sha1, found = cls["start_line"], cls["end_line"], cls.get("body_sha1", ""), True
+                            line_no, end_no = int(cls["start_line"]), int(cls["end_line"])
+                            b_sha1 = str(cls.get("body_sha1") or "")
+                            b_sha256 = str(cls.get("body_sha256") or "") or _body_sha256_for_span(abs_p, line_no, end_no, lines_cache)
+                            found = True
                             sym_part = cls["qualname"]
                             break
                         for m in cls.get("methods") or []:
                             if m["name"].lower() == q_low or m["qualname"].lower() == q_low or m["qualname"].lower().endswith("." + q_low):
-                                line_no, end_no, b_sha1, found = m["start_line"], m["end_line"], m.get("body_sha1", ""), True
+                                line_no, end_no = int(m["start_line"]), int(m["end_line"])
+                                b_sha1 = str(m.get("body_sha1") or "")
+                                b_sha256 = str(m.get("body_sha256") or "") or _body_sha256_for_span(abs_p, line_no, end_no, lines_cache)
+                                found = True
                                 sym_part = m["qualname"]
                                 break
                         if found:
                             break
+                    if not found:
+                        for fn_k in ("functions", "glsl_functions"):
+                            for fn in cd.get(fn_k) or []:
+                                fn_qn = str(fn.get("qualname") or fn.get("name") or "")
+                                fn_nm = str(fn.get("name") or "")
+                                if fn_nm.lower() == q_low or fn_qn.lower() == q_low or fn_qn.lower().endswith("." + q_low):
+                                    line_no, end_no = int(fn["start_line"]), int(fn["end_line"])
+                                    b_sha1 = str(fn.get("body_sha1") or "")
+                                    b_sha256 = str(fn.get("body_sha256") or "") or _body_sha256_for_span(abs_p, line_no, end_no, lines_cache)
+                                    found = True
+                                    sym_part = fn_qn or fn_nm
+                                    break
+                            if found:
+                                break
                 if not found:
-                    line_no, b_sha1, found = _symbol_line_and_sha1(
-                        abs_p, sym_part, outline_cache, repo_root=canon_repo, rel_path=disp_p, graph_synced=graph_synced
+                    line_no, end_no, b_sha1, b_sha256, found = _symbol_line_and_hashes(
+                        abs_p, sym_part, outline_cache, lines_cache,
+                        repo_root=canon_repo, rel_path=disp_p, graph_synced=graph_synced,
                     )
-                    end_no = line_no
                 _append_promoted_anchor(
-                    abs_p, disp_p, sym_part, line_no, end_no, b_sha1 if found else "", mtime_ns, sz,
+                    abs_p, disp_p, sym_part, line_no, end_no,
+                    b_sha1 if found else "", b_sha256 if found else "",
+                    mtime_ns, sz,
                     note=note, sym_missing=not found,
                 )
                 return
@@ -1621,20 +1932,24 @@ def build_pcsc(
                 combined_syms = list(primary_syms) + [ps for ps in promoted_syms if ps not in primary_syms]
                 if combined_syms:
                     for ps in combined_syms[:3]:
+                        ps_sl = int(ps.get("start_line") or 1)
+                        ps_el = int(ps.get("end_line") or ps_sl)
+                        ps_256 = str(ps.get("body_sha256") or "") or _body_sha256_for_span(abs_p, ps_sl, ps_el, lines_cache)
                         _append_promoted_anchor(
                             abs_p,
                             disp_p,
                             ps["qualname"],
-                            int(ps.get("start_line") or 1),
-                            int(ps.get("end_line") or ps.get("start_line") or 1),
+                            ps_sl,
+                            ps_el,
                             str(ps.get("body_sha1") or ""),
+                            ps_256,
                             mtime_ns,
                             sz,
                             note=note or (f"seen:{seen_mode}" if seen_mode else "ast_promoted"),
                         )
                     return
 
-            _append_promoted_anchor(abs_p, disp_p, "", 0, 0, "", mtime_ns, sz, note=note)
+            _append_promoted_anchor(abs_p, disp_p, "", 0, 0, "", "", mtime_ns, sz, note=note)
 
         # Priority 1: explicit focus_files
         focus_rels_ordered: list[str] = []
@@ -1763,6 +2078,25 @@ def build_pcsc(
             resolved_art_dir = resolve_handoff_artifacts_dir(None, eff_root)
         artifact_path_str = str(resolved_art_dir / f"ACE_HANDOFF_{ho_id}.md") if resolved_art_dir is not None else ""
 
+        # Collect modified symbols summary from dirty/edited/mutated anchors
+        modified_symbols: list[str] = []
+        seen_mod_syms: set[str] = set()
+        for anc in anchors:
+            nt = str(anc.get("note") or "")
+            np_k = ace_common.norm_path_key(str(anc.get("abs_path") or anc.get("path") or ""))
+            is_mod = nt.startswith(("git:", "edited")) or (np_k in mutations)
+            if not is_mod:
+                continue
+            sym_s = f"::{anc['symbol']}" if anc.get("symbol") else ""
+            sl_i = int(anc.get("line") or 0)
+            el_i = int(anc.get("end_line") or sl_i)
+            sha_t = str(anc.get("body_sha256") or "")[:16] or str(anc.get("body_sha1") or "")[:6]
+            span_t = f"[L{sl_i}-{el_i}:{sha_t}]" if (sl_i and sha_t) else (f"[L{sl_i}-{el_i}]" if sl_i else "")
+            lbl = f"- `{anc['path']}{sym_s}`{span_t}" + (f" ({nt})" if nt else "")
+            if lbl not in seen_mod_syms:
+                seen_mod_syms.add(lbl)
+                modified_symbols.append(lbl)
+
         summary_md, full_capsule_md, manifest = _render_pcsc_v2_markdown(
             ho_id=ho_id,
             root_cid=eff_root,
@@ -1781,6 +2115,8 @@ def build_pcsc(
             negative_proofs=neg_out,
             decisions_and_facts=decisions_out,
             repo_invariants=rk_invariants,
+            modified_symbols=modified_symbols,
+            world_model_meta=world_model_meta,
             runs=runs,
             branches=branches,
             handles=handles,
@@ -1928,7 +2264,7 @@ def pack_handoff(
     contracts_db_path: str | Path | None = None,
     save: bool = True,
 ) -> dict[str, Any]:
-    """Canonical AntiLimity v0.1.1 PCSC v2.1 pack_handoff entrypoint (strict <= 8,400 B inline + atomic disk artifact)."""
+    """Canonical AntiLimity v0.1.2 PCSC v2.2 pack_handoff entrypoint (strict <= 8,400 B inline + atomic disk artifact)."""
     return build_pcsc(
         root_cid=root_cid,
         repo_root=repo_root,
@@ -2456,7 +2792,7 @@ def extract_out_of_band(
     cid: str,
     repo_root: str = "",
     max_tokens: int = 3200,
-    max_bytes: int = 8800,
+    max_bytes: int = MAX_PCSC_INLINE_BYTES,
     *,
     save: bool = True,
 ) -> dict[str, Any]:
@@ -2629,7 +2965,7 @@ def verify_pcsc(
     *,
     db_path: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Re-verify all body_sha1, file mtime/size, and Git HEAD anchors of a PCSC v1/v2 capsule (<15 ms)."""
+    """Re-verify all per-symbol body_sha256 (with body_sha1 legacy fallback), file mtime/size, and Git HEAD anchors (<15 ms)."""
     t0 = time.perf_counter()
     ho_id, manifest = _extract_manifest_from_input(handoff_id_or_text, db_path=db_path)
     if manifest is None:
@@ -2720,7 +3056,7 @@ def format_verify_report(ver: dict[str, Any]) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="AntiLimity v0.1.1 PCSC v2.1 Proof-Carrying State Capsule CLI")
+    ap = argparse.ArgumentParser(description="AntiLimity v0.1.2 PCSC v2.2 Proof-Carrying State Capsule CLI")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p_ext = sub.add_parser("extract", help="Zero-token out-of-band PCSC extraction from a conversation ID")
@@ -2735,7 +3071,7 @@ def main(argv: list[str] | None = None) -> int:
     p_ver.add_argument("--repo", default="", help="Optional repo root override")
     p_ver.add_argument("--json", action="store_true", help="Emit JSON result")
 
-    p_bld = sub.add_parser("build", help="Build live PCSC v2.1 capsule from ace_state.db")
+    p_bld = sub.add_parser("build", help="Build live PCSC v2.2 capsule from ace_state.db")
     p_bld.add_argument("root_cid", help="Root conversation ID")
     p_bld.add_argument("--repo", default="", help="Repo root path")
     p_bld.add_argument("--summary", default="", help="Executive summary")

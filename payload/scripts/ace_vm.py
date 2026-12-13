@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""ACE-VM (AntiLimity v0.1.1) — Neuro-Symbolic Code-World Execution Engine.
+"""ACE-VM (AntiLimity v0.1.2) — Neuro-Symbolic Code-World Execution Engine.
 
 Architecture:
-  1. Warm persistent CPython worker pool (`sys.executable -I -B -X utf8 ace_vm.py --worker`)
-     with async pre-warming, 180 s idle TTL reaper, OS-level Win32 Job Object isolation
+  1. Bounded 4-worker warm persistent CPython pool (`sys.executable -I -B -X utf8 ace_vm.py --worker`)
+     with `BoundedSemaphore(4)` concurrency cap, 192 MiB working-set recycle, async pre-warming,
+     180 s idle TTL reaper, OS-level Win32 Job Object isolation
      (`KILL_ON_JOB_CLOSE | ACTIVE_PROCESS=1 | PROCESS_MEMORY=256 MiB`), stripped secret-free
      environment, and hard wall-clock timeouts.
   2. Zero-ms AST pre-flight validator + restricted worker builtins + pre-injected sealed
@@ -271,12 +272,12 @@ FORBIDDEN_DUNDERS: frozenset[str] = frozenset({
 
 API_METHODS_CATALOG: dict[str, list[str]] = {
     "G": [
-        "find", "callers", "callees", "impact", "mixins", "mixin_audit", "shaders",
-        "json_configs", "field_writes", "field_refs", "tests_for",
+        "find", "callers", "callees", "impact", "path", "mixins", "mixin_audit", "mixin_map",
+        "shaders", "json_configs", "field_writes", "field_refs", "field_access", "tests_for",
         "verify_exhaustive", "enclosing", "files", "contracts", "guards",
         "overrides", "includes", "count",
     ],
-    "S": ["grep", "read", "read_raw", "symbol", "files", "json_load"],
+    "S": ["grep", "read", "read_raw", "ast_slice", "diff", "symbol", "files", "json_load"],
     "P": [
         "hashline_edit", "symbol_replace", "batch_replace",
         "verify_and_diagnose", "falsify",
@@ -297,12 +298,14 @@ SELF_HEALING_API_CARD: str = (
     "API CARD (pre-injected host-broker proxies & sealed stdlib — NO os/pathlib/open/dir needed):\n"
     "  Pre-injected: G, S, P, C, H, Sym, SymSet, collections (Counter, defaultdict, deque, OrderedDict), re, json, math, itertools, functools\n"
     "  G: find(query,kind,lang,path,limit), callers(target,depth), callees(target,depth), impact(target,depth), "
-    "mixins(target='',limit=100), mixin_audit(target=''), shaders(target,limit), json_configs(target,key), "
-    "field_writes(target), field_refs(target,kind), tests_for(target), verify_exhaustive(target,scope), enclosing(path,line), "
+    "path(src,dst,max_depth=6,kinds=None), mixins(target='',limit=100), mixin_audit(target=''), mixin_map(target=''), "
+    "shaders(target,limit), json_configs(target,key), field_writes(target), field_refs(target,kind), "
+    "field_access(target,kind='all',limit=100), tests_for(target), verify_exhaustive(target,scope), enclosing(path,line), "
     "files(glob=None,limit=500), contracts(paths=None,glob=None), guards(rel_or_sym), overrides(sym,limit=25), "
     "includes(target='',glob=None), count(pat,glob=None,regex=False,per_file=False)\n"
     "  S: read(path,start=1,end=None,hashline=True,numbered=True) [.raw for unprefixed text], "
-    "read_raw(path,start=1,end=None), grep(pat,path=None,regex=False,limit=80), symbol(path,name), files(glob=None), json_load(path)\n"
+    "read_raw(path,start=1,end=None), ast_slice(path,start=1,end=None,max_bytes=8000), "
+    "diff(path='',ref='HEAD',max_bytes=8000), grep(pat,path=None,regex=False,limit=80), symbol(path,name), files(glob=None), json_load(path)\n"
     "  P/C/H: P.hashline_edit/symbol_replace/batch_replace/verify_and_diagnose(cmd)/falsify | "
     "C.add/table/cite/prove_zero/write_artifact/audit_artifact/emit | H.put/get/keys\n"
     "  Safe stdlib imports: " + ", ".join(sorted(SAFE_IMPORTS))
@@ -1158,9 +1161,30 @@ def _make_guest_proxy_classes() -> tuple[type, type, type, type, type, type]:
             res = _call_rpc(self, "g_impact", {"target": target, "depth": depth, "limit": limit})
             return _wrap_sym_dict(res, ("direct_callers", "transitive_callers", "affected_tests", "resolved"))
 
+        def path(
+            self,
+            src: str,
+            dst: str,
+            max_depth: int = 6,
+            kinds: list[str] | None = None,
+        ) -> dict[str, Any]:
+            return _call_rpc(
+                self,
+                "g_path",
+                {
+                    "src": str(src),
+                    "dst": str(dst),
+                    "max_depth": int(max_depth),
+                    "kinds": list(kinds) if kinds is not None else None,
+                },
+            )
+
         def mixins(self, target: str = "", limit: int = 100) -> SymSet:
             res = _call_rpc(self, "g_mixins", {"target": target, "limit": limit})
             return SymSet(res)
+
+        def mixin_map(self, target: str = "") -> dict[str, Any]:
+            return _call_rpc(self, "g_mixin_map", {"target": str(target)})
 
         def shaders(self, target: str = "", limit: int = 150) -> dict[str, Any]:
             res = _call_rpc(self, "g_shaders", {"target": target, "limit": limit})
@@ -1176,7 +1200,23 @@ def _make_guest_proxy_classes() -> tuple[type, type, type, type, type, type]:
 
         def field_refs(self, target: str, kind: str = "all", limit: int = 100) -> dict[str, Any]:
             res = _call_rpc(self, "g_field_refs", {"target": target, "kind": kind, "limit": limit})
-            return _wrap_sym_dict(res, ("refs",))
+            return _wrap_sym_dict(res, ("refs", "reads", "writes", "resets"))
+
+        def field_access(
+            self,
+            target: str = "",
+            kind: str = "all",
+            limit: int = 100,
+            *,
+            field: str = "",
+        ) -> dict[str, Any]:
+            eff_target = str(target or field)
+            res = _call_rpc(
+                self,
+                "g_field_access",
+                {"target": eff_target, "kind": str(kind), "limit": int(limit)},
+            )
+            return _wrap_sym_dict(res, ("field_nodes", "reads", "writes", "resets", "refs"))
 
         def tests_for(self, target: str) -> SymSet:
             res = _call_rpc(self, "g_tests_for", {"target": target})
@@ -1276,6 +1316,38 @@ def _make_guest_proxy_classes() -> tuple[type, type, type, type, type, type]:
                 {"path": path, "start": start, "end": end, "hashline": False, "numbered": False},
             )
             return ReadResult(res) if isinstance(res, dict) else ReadResult({"text": str(res or ""), "lines": []})
+
+        def ast_slice(
+            self,
+            path: str,
+            start: int | str = 1,
+            end: int | None = None,
+            max_bytes: int = 8000,
+        ) -> ReadResult:
+            res = _call_rpc(
+                self,
+                "s_ast_slice",
+                {
+                    "path": str(path),
+                    "start": start,
+                    "end": int(end) if end is not None else None,
+                    "max_bytes": int(max_bytes),
+                },
+            )
+            return ReadResult(res) if isinstance(res, dict) else ReadResult({"text": str(res or ""), "lines": []})
+
+        def diff(
+            self,
+            path: str = "",
+            ref: str = "HEAD",
+            max_bytes: int = 8000,
+        ) -> str:
+            res = _call_rpc(
+                self,
+                "s_diff",
+                {"path": str(path), "ref": str(ref), "max_bytes": int(max_bytes)},
+            )
+            return str(res or "")
 
         def symbol(self, path: str, sym_name: str, hashline: bool = True, numbered: bool = True) -> ReadResult:
             res = _call_rpc(
@@ -2009,11 +2081,22 @@ import ace_fts  # noqa: E402
 import ace_graph  # noqa: E402
 import ace_outliner  # noqa: E402
 
+def _resolve_worker_pool_max() -> int:
+    raw = str(os.environ.get("ACE_VM_POOL_MAX", "4") or "4").strip()
+    try:
+        val = int(raw)
+    except ValueError:
+        val = 4
+    return min(4, max(2, val))
+
+
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-WORKER_MEMORY_LIMIT_BYTES = 256 * 1024 * 1024  # 256 MiB per worker
+WORKER_MEMORY_LIMIT_BYTES = 256 * 1024 * 1024  # 256 MiB JobObject hard ceiling per worker
+WORKER_RECYCLE_RSS_BYTES = 192 * 1024 * 1024   # 192 MiB soft working-set recycle ceiling
 WORKER_MAX_EXECS = 500
 WORKER_IDLE_TTL_SEC = 180.0
-WORKER_POOL_MAX_IDLE = 4
+WORKER_POOL_MAX_ACTIVE = _resolve_worker_pool_max()
+WORKER_POOL_MAX_IDLE = WORKER_POOL_MAX_ACTIVE
 HANDLE_MAX_SPILL_ROWS = 200
 HANDLE_MAX_SPILL_BYTES = 50 * 1024 * 1024
 HEAP_MAX_VALUE_BYTES = 4 * 1024 * 1024
@@ -2290,6 +2373,21 @@ if sys.platform == "win32":
     _JOB_OBJECT_EXTENDED_LIMIT_INFO_CLASS = 9
     _PROCESS_SET_QUOTA = 0x0100
     _PROCESS_TERMINATE = 0x0001
+    _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+
+    class _PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+        _fields_ = [
+            ("cb", _wt.DWORD),
+            ("PageFaultCount", _wt.DWORD),
+            ("PeakWorkingSetSize", ctypes.c_size_t),
+            ("WorkingSetSize", ctypes.c_size_t),
+            ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+            ("PagefileUsage", ctypes.c_size_t),
+            ("PeakPagefileUsage", ctypes.c_size_t),
+        ]
 
     class _IO_COUNTERS(ctypes.Structure):
         _fields_ = [
@@ -2337,8 +2435,41 @@ if sys.platform == "win32":
     _K32.TerminateJobObject.restype = _wt.BOOL
     _K32.CloseHandle.argtypes = [_wt.HANDLE]
     _K32.CloseHandle.restype = _wt.BOOL
+    _GET_PROC_MEM_INFO: Any = getattr(_K32, "K32GetProcessMemoryInfo", None)
+    if _GET_PROC_MEM_INFO is None:
+        try:
+            _psapi = ctypes.WinDLL("psapi", use_last_error=True)
+            _GET_PROC_MEM_INFO = getattr(_psapi, "GetProcessMemoryInfo", None)
+        except Exception:
+            _GET_PROC_MEM_INFO = None
+    if _GET_PROC_MEM_INFO is not None:
+        _GET_PROC_MEM_INFO.argtypes = [_wt.HANDLE, ctypes.POINTER(_PROCESS_MEMORY_COUNTERS), _wt.DWORD]
+        _GET_PROC_MEM_INFO.restype = _wt.BOOL
 else:
     _K32 = None
+    _GET_PROC_MEM_INFO = None
+
+
+def _get_process_working_set_bytes(pid: int) -> int:
+    """Query Win32 WorkingSetSize for `pid` with guaranteed CloseHandle() (0 handle leaks)."""
+    if _K32 is None or _GET_PROC_MEM_INFO is None or pid <= 0:
+        return 0
+    hproc = _K32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+    if not hproc:
+        return 0
+    try:
+        pmc = _PROCESS_MEMORY_COUNTERS()
+        pmc.cb = ctypes.sizeof(pmc)
+        if _GET_PROC_MEM_INFO(hproc, ctypes.byref(pmc), pmc.cb):
+            return int(pmc.WorkingSetSize)
+    except Exception:
+        return 0
+    finally:
+        try:
+            _K32.CloseHandle(hproc)
+        except Exception:
+            pass
+    return 0
 
 
 class _Win32JobSandbox:
@@ -2523,6 +2654,11 @@ class _VmWorker:
     def recv_json(self, timeout: float) -> dict[str, Any] | None:
         return self._rx_queue.get(timeout=max(0.001, timeout))
 
+    def working_set_bytes(self) -> int:
+        if self.dead or self.proc.poll() is not None:
+            return 0
+        return _get_process_working_set_bytes(self.proc.pid)
+
     def is_healthy(self) -> bool:
         if self.dead:
             return False
@@ -2564,15 +2700,23 @@ class _VmWorkerPool:
         self,
         max_idle: int = WORKER_POOL_MAX_IDLE,
         idle_ttl_sec: float = WORKER_IDLE_TTL_SEC,
+        max_active: int = WORKER_POOL_MAX_ACTIVE,
+        recycle_rss_bytes: int = WORKER_RECYCLE_RSS_BYTES,
     ) -> None:
         self._lock = threading.Lock()
         self._idle: list[_VmWorker] = []
-        self._max_idle = max(1, int(max_idle))
+        self._active_workers: set[_VmWorker] = set()
+        self._max_active = max(1, int(max_active))
+        self._max_idle = max(1, min(int(max_idle), self._max_active))
         self._idle_ttl_sec = max(0.05, float(idle_ttl_sec))
+        self._recycle_rss_bytes = max(32 * 1024 * 1024, int(recycle_rss_bytes))
+        self._active_sem = threading.BoundedSemaphore(self._max_active)
         self._shutdown = False
         self._stop_ev = threading.Event()
         self._reaper_thread: threading.Thread | None = None
         self._prewarm_started = False
+        self._recycled_rss = 0
+        self._recycled_execs = 0
 
     def _ensure_reaper_started_locked(self) -> None:
         if self._reaper_thread is not None and self._reaper_thread.is_alive():
@@ -2636,41 +2780,115 @@ class _VmWorkerPool:
         t.start()
         return True
 
-    def acquire(self) -> tuple[_VmWorker, bool]:
-        """Return (worker, was_warm)."""
+    def acquire(self, timeout: float | None = None) -> tuple[_VmWorker, bool]:
+        """Acquire a bounded worker slot (`BoundedSemaphore(max_active)`). Returns (worker, was_warm)."""
+        if timeout is None:
+            got_slot = self._active_sem.acquire()
+        else:
+            got_slot = self._active_sem.acquire(timeout=max(0.05, float(timeout)))
+        if not got_slot:
+            raise TimeoutError(
+                f"ACE-VM worker pool saturated (max_active={self._max_active}); "
+                f"timed out after {float(timeout or 0.0):.2f}s waiting for a slot."
+            )
+
         to_kill: list[_VmWorker] = []
         chosen: _VmWorker | None = None
-        now = time.time()
-        with self._lock:
-            while self._idle:
-                w = self._idle.pop()
-                if (now - w.last_used_at) <= self._idle_ttl_sec and w.is_healthy():
-                    chosen = w
-                    break
-                to_kill.append(w)
-        for w in to_kill:
-            w.terminate()
-        if chosen is not None:
-            return chosen, True
-        return _VmWorker(), False
+        try:
+            now = time.time()
+            with self._lock:
+                if self._shutdown:
+                    raise RuntimeError("ACE-VM worker pool is shut down")
+                while self._idle:
+                    w = self._idle.pop()
+                    if (now - w.last_used_at) <= self._idle_ttl_sec and w.is_healthy():
+                        chosen = w
+                        self._active_workers.add(chosen)
+                        break
+                    to_kill.append(w)
+            for w in to_kill:
+                w.terminate()
+            if chosen is not None:
+                return chosen, True
 
-    def release(self, worker: _VmWorker) -> None:
+            fresh = _VmWorker()
+            with self._lock:
+                if self._shutdown:
+                    fresh.terminate()
+                    raise RuntimeError("ACE-VM worker pool is shut down")
+                self._active_workers.add(fresh)
+            return fresh, False
+        except Exception:
+            for w in to_kill:
+                w.terminate()
+            self._active_sem.release()
+            raise
+
+    def release(self, worker: _VmWorker, *, keep: bool = True) -> None:
+        """Return healthy worker to idle pool (recycling if exec_count >= limit or RSS > 192 MiB) and release slot."""
         worker.last_used_at = time.time()
-        with self._lock:
-            if self._shutdown or not worker.is_healthy() or len(self._idle) >= self._max_idle:
+        should_terminate = not keep
+        if not should_terminate:
+            if worker.exec_count >= WORKER_MAX_EXECS:
+                should_terminate = True
+                with self._lock:
+                    self._recycled_execs += 1
+            elif not worker.is_healthy():
+                should_terminate = True
+            else:
+                rss = worker.working_set_bytes()
+                if rss > self._recycle_rss_bytes:
+                    should_terminate = True
+                    with self._lock:
+                        self._recycled_rss += 1
+
+        was_active = False
+        try:
+            with self._lock:
+                was_active = worker in self._active_workers
+                self._active_workers.discard(worker)
+                if should_terminate or self._shutdown or len(self._idle) >= self._max_idle:
+                    should_terminate = True
+                else:
+                    self._idle.append(worker)
+                    self._ensure_reaper_started_locked()
+            if should_terminate:
                 worker.terminate()
-                return
-            self._idle.append(worker)
-            self._ensure_reaper_started_locked()
+        finally:
+            if was_active:
+                self._active_sem.release()
+
+    def stats(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "max_active": self._max_active,
+                "max_idle": self._max_idle,
+                "active": len(self._active_workers),
+                "idle": len(self._idle),
+                "idle_ttl_sec": self._idle_ttl_sec,
+                "recycle_rss_bytes": self._recycle_rss_bytes,
+                "recycled_rss": self._recycled_rss,
+                "recycled_execs": self._recycled_execs,
+                "shutdown": self._shutdown,
+            }
 
     def shutdown_all(self) -> None:
         self._stop_ev.set()
         with self._lock:
             self._shutdown = True
-            workers = list(self._idle)
+            idle_workers = list(self._idle)
             self._idle.clear()
-        for w in workers:
+            active_workers = list(self._active_workers)
+            reaper = self._reaper_thread
+        for w in idle_workers:
             w.terminate()
+        for w in active_workers:
+            w.terminate()
+        if reaper is not None and reaper.is_alive() and threading.current_thread() is not reaper:
+            try:
+                reaper.join(timeout=1.0)
+            except Exception:
+                pass
 
 
 _WORKER_POOL = _VmWorkerPool()
@@ -3649,7 +3867,7 @@ def _extract_error_sites(output_text: str) -> list[tuple[str, int, str]]:
 
 
 # ============================================================================
-# AntiLimity v0.1.1 HARDENED PATH-JAIL, ATOMIC PATCH+VERIFY & SAFE READ-ONLY GUEST `G`
+# AntiLimity v0.1.2 HARDENED PATH-JAIL, ATOMIC PATCH+VERIFY & SAFE READ-ONLY GUEST `G`
 # ============================================================================
 
 _FILE_ATTRIBUTE_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
@@ -3756,13 +3974,13 @@ def _norm_tombstone_key(rel: str) -> str:
 
 
 def _validate_jailed_path(raw_path: str, active_root: Path, *, allow_root: bool = False) -> tuple[Path, str]:
-    """Validate path strictly inside active_root; reject drive-relative, ADS, '..', reserved names, symlinks & junctions."""
+    """Validate path strictly inside active_root; reject trailing slash on file paths, tilde, drive-relative, ADS, '..', reserved names, symlinks & junctions."""
     s = str(raw_path or "").strip()
-    if not s or "\x00" in s or "\r" in s or "\n" in s:
-        raise PermissionError(f"PATH_JAIL_VIOLATION: invalid path {raw_path!r}")
-
-    if s.startswith("\\\\?\\") or s.startswith("\\\\.\\") or s.startswith("//?/") or s.startswith("//./"):
-        raise PermissionError(f"PATH_JAIL_VIOLATION: device path rejected: {raw_path!r}")
+    ok_safe, safe_reason = ace_common.validate_safe_rel_or_abs_path(s, allow_abs=True, reject_tilde=True)
+    if not ok_safe:
+        raise PermissionError(f"PATH_JAIL_VIOLATION: {safe_reason} rejected: {raw_path!r}")
+    if not allow_root and s.endswith(("/", "\\")):
+        raise PermissionError(f"PATH_JAIL_VIOLATION: trailing slash rejected for file path: {raw_path!r}")
 
     if len(s) >= 2 and s[0].isalpha() and s[1] == ":":
         if len(s) == 2 or s[2] not in ("\\", "/"):
@@ -4050,11 +4268,19 @@ def _validate_and_split_cmd(
         raise ValueError("Empty cmd argv")
 
     exe_tok = tokens[0]
+    if ace_common.has_tilde_prefix(exe_tok):
+        raise PermissionError(f"CMD_JAIL_VIOLATION: tilde '~' executable rejected: {exe_tok!r}")
     family, resolved_exe, bare_exe_low = _classify_cmd_exe(exe_tok, root_abs, real_root, repo_abs, real_repo)
 
     for tok in tokens[1:]:
         if "\x00" in tok or _SHELL_META_RE.search(tok):
             raise PermissionError(f"CMD_JAIL_VIOLATION: shell metacharacter in arg {tok!r}")
+        if ace_common.has_tilde_prefix(tok):
+            raise PermissionError(f"CMD_JAIL_VIOLATION: tilde '~' prefix rejected in arg {tok!r}")
+        if "=" in tok:
+            _, _eq_val = tok.split("=", 1)
+            if ace_common.has_tilde_prefix(_eq_val):
+                raise PermissionError(f"CMD_JAIL_VIOLATION: tilde '~' prefix rejected in flag value {tok!r}")
 
     def _check_arg_path_val(val: str, orig_tok: str) -> None:
         if not val:
@@ -4598,8 +4824,37 @@ PATCH_VERIFY_SCHEMA_HINT = (
 )
 
 
+_PV_BUILD_MANIFESTS: frozenset[str] = frozenset({
+    "package.json",
+    "conftest.py",
+    "pyproject.toml",
+    "setup.py",
+    "setup.cfg",
+    "cargo.toml",
+    "build.rs",
+    "build.gradle",
+    "build.gradle.kts",
+    "settings.gradle",
+    "settings.gradle.kts",
+    "pom.xml",
+    "cmakelists.txt",
+    "makefile",
+    "justfile",
+})
+
+
+def _is_build_manifest_path(rel_or_path: str) -> bool:
+    """SEC-9: Return True if path targets a build/test manifest whose edit could execute code during cmd."""
+    base_low = os.path.basename(str(rel_or_path or "").replace("\\", "/").rstrip("/")).lower()
+    if not base_low:
+        return False
+    if base_low in _PV_BUILD_MANIFESTS:
+        return True
+    return base_low.startswith("build.gradle")
+
+
 class AtomicPatchAndVerify:
-    """Zero-echo declarative multi-file transactional editor + fused compiler/test verifier (AntiLimity v0.1.1)."""
+    """Zero-echo declarative multi-file transactional editor + fused compiler/test verifier (AntiLimity v0.1.2)."""
 
     _DIAG_RE = re.compile(
         r"(?i)(?:SyntaxError|IndentationError|TabError|AssertionError|FAILED|FAIL:|ERROR:|"
@@ -5038,6 +5293,11 @@ class AtomicPatchAndVerify:
                 if not raw_path or not isinstance(ops, list) or not ops:
                     raise ValueError(f"Each edit entry requires non-empty 'path' and 'ops'.\n{PATCH_VERIFY_SCHEMA_HINT}")
                 abs_p, rel = self._resolve_jailed(raw_path)
+                if not is_dry_run and validated_argv is not None and (_is_build_manifest_path(raw_path) or _is_build_manifest_path(rel)):
+                    raise PermissionError(
+                        f"SECURITY_GATE (SEC-9): build-manifest tampering blocked when executing verify command: "
+                        f"'{rel}' cannot be edited together with cmd={cmd!r} (edit separately without cmd or use dry_run)."
+                    )
                 norm_key = os.path.normcase(str(abs_p))
                 if norm_key in seen_paths:
                     raise ValueError(f"Duplicate file in edits batch: {raw_path} (merge ops into one entry)")
@@ -5311,7 +5571,7 @@ _REGEX_COUNT_WORKER_CODE = (
 
 
 class SafeReadOnlyGuestG:
-    """Hardened, read-only, CoW-overlay, jail-enforced AntiLimity v0.1.1 `G` helpers backed by AST-exact ace_contracts."""
+    """Hardened, read-only, CoW-overlay, jail-enforced AntiLimity v0.1.2 `G` helpers backed by AST-exact ace_contracts."""
 
     _ALWAYS_SKIP_DIRS = frozenset({
         ".git", ".hg", ".svn", ".gradle", "node_modules", "__pycache__",
@@ -5885,6 +6145,144 @@ class SafeReadOnlyGuestG:
 # HOST EXECUTION BROKER (In-Process `G`, `S`, `P`, `C`, `H` Implementation)
 # ============================================================================
 
+def _acquire_hot_contract_cache(repo_root: str | Path) -> tuple[ace_contracts.ContractCache | None, bool]:
+    """Return (ContractCache, should_close) via canonical ace_contracts.get_hot_contract_cache() (Fixes B2)."""
+    fn = getattr(ace_contracts, "get_hot_contract_cache", None)
+    if callable(fn):
+        try:
+            return fn(repo_root)
+        except Exception:
+            return None, False
+    if ace_common.is_ephemeral_repo_path(repo_root):
+        try:
+            return ace_contracts.ContractCache(repo_root), True
+        except Exception:
+            return None, False
+    try:
+        reg = ace_common.get_hot_repo_registry()
+        cc = reg.get_or_create(
+            repo_root,
+            ace_common.SLOT_CONTRACT_CACHE,
+            lambda: ace_contracts.ContractCache(repo_root),
+        )
+        return cc, False
+    except Exception:
+        return None, False
+
+
+def _local_snap_lines_to_ast_boundary(
+    numbered_lines: list[tuple[int, str]],
+    req_start: int,
+    req_end: int,
+    total_lines: int,
+    budget_bytes: int,
+    cdict: dict[str, Any] | None,
+    rel_path: str,
+) -> dict[str, Any]:
+    """Resilient fallback for ace_contracts.snap_lines_to_ast_boundary() matching frozen §4.2B contract."""
+    bud = max(256, int(budget_bytes or 8000))
+    rendered_all = [f"{ln}: {txt}" for ln, txt in numbered_lines]
+    full_text = "\n".join(rendered_all)
+    if _utf8_len(full_text) <= bud:
+        last_ln = numbered_lines[-1][0] if numbered_lines else req_start
+        return {
+            "text": full_text,
+            "cut_line": last_ln,
+            "truncated": False,
+            "snapped": False,
+            "mid_symbol": "",
+            "remaining_symbols": [],
+        }
+
+    # Collect AST symbol spans (classes' methods + top-level functions + GLSL functions)
+    spans: list[tuple[str, int, int, list[dict[str, Any]]]] = []
+    if isinstance(cdict, dict):
+        for cls in cdict.get("classes") or []:
+            for m in cls.get("methods") or []:
+                s_ln = int(m.get("start_line") or 0)
+                e_ln = int(m.get("end_line") or s_ln)
+                if s_ln > 0 and e_ln >= s_ln:
+                    spans.append((str(m.get("qualname") or m.get("name") or ""), s_ln, e_ln, list(m.get("guards") or [])))
+        for fn_key in ("functions", "glsl_functions"):
+            for fn in cdict.get(fn_key) or []:
+                s_ln = int(fn.get("start_line") or 0)
+                e_ln = int(fn.get("end_line") or s_ln)
+                if s_ln > 0 and e_ln >= s_ln:
+                    spans.append((str(fn.get("qualname") or fn.get("name") or ""), s_ln, e_ln, list(fn.get("guards") or [])))
+    spans.sort(key=lambda t: (t[1], t[2]))
+
+    trailer_reserve = 180
+    line_bud = max(80, bud - trailer_reserve)
+    used = 0
+    raw_idx = 0
+    for idx_i, rline in enumerate(rendered_all):
+        add_b = _utf8_len(rline) + (1 if idx_i > 0 else 0)
+        if used + add_b > line_bud:
+            break
+        used += add_b
+        raw_idx = idx_i + 1
+    if raw_idx == 0 and rendered_all:
+        raw_idx = 1
+
+    raw_cut_ln = numbered_lines[raw_idx - 1][0] if raw_idx > 0 else req_start
+    cut_ln = raw_cut_ln
+    snapped = False
+    mid_symbol = ""
+    extra_guard_note = ""
+
+    enclosing_cut = [sp for sp in spans if sp[1] < raw_cut_ln < sp[2]]
+    if enclosing_cut:
+        enclosing_cut.sort(key=lambda sp: (sp[2] - sp[1], sp[1]))
+        qn, s_ln, e_ln, guards = enclosing_cut[0]
+        if s_ln > req_start:
+            kept_idx = sum(1 for ln, _ in numbered_lines[:raw_idx] if ln < s_ln)
+            kept_bytes = _utf8_len("\n".join(rendered_all[:kept_idx])) if kept_idx > 0 else 0
+            if kept_idx >= 12 or kept_bytes >= int(line_bud * 0.45):
+                cut_ln = s_ln - 1
+                raw_idx = kept_idx
+                snapped = True
+        if not snapped:
+            mid_symbol = f"{qn} L{s_ln}-{e_ln}"
+            rem_guards = [g for g in guards if int(g.get("line") or 0) > cut_ln]
+            if rem_guards:
+                g_bits = [f"L{g.get('line')}:{str(g.get('cond') or '')[:20]}" for g in rem_guards[:2]]
+                extra_guard_note = f" [rem-guards:{';'.join(g_bits)}]"
+
+    rem_syms_objs = [sp for sp in spans if sp[2] > cut_ln and sp[1] <= req_end]
+    rem_syms = [f"{sp[0].split('.')[-1]}(L{sp[1]}-{sp[2]})" for sp in rem_syms_objs]
+    if rem_syms:
+        shown = rem_syms[:3]
+        more_n = len(rem_syms) - len(shown)
+        more_s = f", +{more_n} more" if more_n > 0 else ""
+        first_sym = rem_syms_objs[0][0].split(".")[-1]
+        kind_tag = "snapped" if snapped else (f"mid-symbol: {mid_symbol}" if mid_symbol else "budget-capped")
+        trailer = (
+            f"... [{kind_tag} at L{cut_ln}/{total_lines}L; remaining: {', '.join(shown)}{more_s}"
+            f"{extra_guard_note} | next: {rel_path}:{cut_ln + 1}-{req_end}@lines or ::{first_sym}]"
+        )
+    else:
+        trailer = f"... [budget-capped at L{cut_ln}/{total_lines}L; remaining: (trailing lines only)]"
+    if _utf8_len(trailer) > trailer_reserve:
+        trailer = _utf8_truncate_head(trailer, trailer_reserve - 2) + "]"
+
+    body_lines = rendered_all[:raw_idx]
+    out_text = ("\n".join(body_lines) + "\n" + trailer) if body_lines else trailer
+    while _utf8_len(out_text) > bud and len(body_lines) > 1:
+        body_lines.pop()
+        cut_ln = numbered_lines[len(body_lines) - 1][0]
+        out_text = "\n".join(body_lines) + "\n" + trailer
+    if _utf8_len(out_text) > bud:
+        out_text = _utf8_truncate_head(out_text, bud)
+    return {
+        "text": out_text,
+        "cut_line": cut_ln,
+        "truncated": True,
+        "snapped": snapped,
+        "mid_symbol": mid_symbol,
+        "remaining_symbols": rem_syms,
+    }
+
+
 class _VmBroker:
     """In-process JSON-RPC host broker servicing one ACE-VM script execution."""
 
@@ -6028,6 +6426,9 @@ class _VmBroker:
             return None
         if p_str.startswith("file:///"):
             p_str = unquote(p_str[8:]).replace("/", os.sep)
+        ok_safe, safe_reason = ace_common.validate_safe_rel_or_abs_path(p_str, allow_abs=True, reject_tilde=True)
+        if not ok_safe:
+            raise PermissionError(f"PATH_JAIL_VIOLATION: {safe_reason} rejected: {raw_path!r}")
 
         jail_info = self._active_branch_jail()
         if os.path.isabs(p_str):
@@ -6195,12 +6596,15 @@ class _VmBroker:
             "g_callers": lambda a: self._g_callers(**a),
             "g_callees": lambda a: self._g_callees(**a),
             "g_impact": lambda a: self._g_impact(**a),
+            "g_path": lambda a: self._g_path(**a),
             "g_mixins": lambda a: self._g_mixins(**a),
             "g_mixin_audit": lambda a: self._g_mixin_audit(**a),
+            "g_mixin_map": lambda a: self._g_mixin_map(**a),
             "g_shaders": lambda a: self._g_shaders(**a),
             "g_json_configs": lambda a: self._g_json_configs(**a),
             "g_field_writes": lambda a: self._g_field_writes(**a),
             "g_field_refs": lambda a: self._g_field_refs(**a),
+            "g_field_access": lambda a: self._g_field_access(**a),
             "g_tests_for": lambda a: self._g_tests_for(**a),
             "g_verify_exhaustive": lambda a: self._g_verify_exhaustive(**a),
             "g_enclosing": lambda a: self._g_enclosing(**a),
@@ -6212,6 +6616,8 @@ class _VmBroker:
             "g_count": lambda a: self._g_count(**a),
             "s_grep": lambda a: self._s_grep(**a),
             "s_read": lambda a: self._s_read(**a),
+            "s_ast_slice": lambda a: self._s_ast_slice(**a),
+            "s_diff": lambda a: self._s_diff(**a),
             "s_symbol": lambda a: self._s_symbol(**a),
             "s_files": lambda a: self._s_files(**a),
             "s_json_load": lambda a: self._s_json_load(**a),
@@ -6559,6 +6965,279 @@ class _VmBroker:
             "resolution_mode": "static_ast_only",
         }
 
+    def _g_path(
+        self,
+        src: str,
+        dst: str,
+        max_depth: int = 6,
+        kinds: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Shortest call/edge path via ace_graph.query_path() with local bidirectional BFS fallback."""
+        src_s = str(src or "").strip()
+        dst_s = str(dst or "").strip()
+        depth_lim = max(1, min(int(max_depth or 6), 8))
+        eff_kinds = tuple(
+            str(k).strip().upper() for k in (kinds or ("CALLS", "OVERRIDES", "MIXIN_TARGETS", "WRITES_FIELD", "READS_FIELD"))
+            if str(k).strip()
+        ) or ("CALLS", "OVERRIDES", "MIXIN_TARGETS", "WRITES_FIELD", "READS_FIELD")
+
+        ok_v2, res_v2 = self._try_graph_v2(
+            ("query_path",),
+            src=src_s,
+            dst=dst_s,
+            max_depth=depth_lim,
+            kinds=list(eff_kinds),
+        )
+        if ok_v2 and isinstance(res_v2, dict) and "paths" in res_v2:
+            return res_v2
+
+        if not src_s or not dst_s:
+            return {
+                "src": src_s,
+                "dst": dst_s,
+                "found": False,
+                "depth_searched": 0,
+                "paths": [],
+                "rendered": f"PATH {src_s} -> {dst_s}: not found (empty endpoint)",
+            }
+
+        con = self._ensure_graph_con()
+        src_matched, _ = self._graph_engine._resolve_target_nodes(con, src_s, "", self.repo_root)
+        dst_matched, _ = self._graph_engine._resolve_target_nodes(con, dst_s, "", self.repo_root)
+        src_ids = {int(r[0]) for r in (src_matched or ())}
+        dst_ids = {int(r[0]) for r in (dst_matched or ())}
+        if not src_ids or not dst_ids:
+            return {
+                "src": src_s,
+                "dst": dst_s,
+                "found": False,
+                "depth_searched": 0,
+                "paths": [],
+                "rendered": f"PATH {src_s} -> {dst_s}: endpoint unresolved (src={len(src_ids)}, dst={len(dst_ids)})",
+            }
+
+        def _fetch_node_meta(nids: set[int]) -> dict[int, tuple[str, str, int]]:
+            if not nids:
+                return {}
+            qm_n = ",".join("?" for _ in nids)
+            out_m: dict[int, tuple[str, str, int]] = {}
+            for r in con.execute(
+                f"SELECT n.id, n.qualname, f.rel_path, n.start_line FROM nodes n JOIN files f ON f.id = n.file_id "
+                f"WHERE n.id IN ({qm_n})",
+                list(nids),
+            ).fetchall():
+                out_m[int(r[0])] = (str(r[1]), str(r[2]), int(r[3] or 0))
+            return out_m
+
+        # Direct overlap (0-hop)
+        common_0 = sorted(src_ids & dst_ids)
+        if common_0:
+            meta0 = _fetch_node_meta(set(common_0[:3]))
+            p0 = [
+                [{"node_id": nid, "qualname": meta0[nid][0], "rel_path": meta0[nid][1], "line": meta0[nid][2], "edge_kind": "SELF"}]
+                for nid in common_0[:3]
+                if nid in meta0
+            ]
+            rendered0 = f"PATH {src_s} -> {dst_s} (0 hops): " + (p0[0][0]["qualname"] if p0 else src_s)
+            return {
+                "src": src_s,
+                "dst": dst_s,
+                "found": bool(p0),
+                "depth_searched": 0,
+                "paths": p0,
+                "rendered": rendered0,
+            }
+
+        # Bidirectional BFS with visited cap 2,000
+        qm_k = ",".join("?" for _ in eff_kinds)
+        fwd_parent: dict[int, tuple[int, str, int]] = {nid: (-1, "", 0) for nid in src_ids}
+        bwd_parent: dict[int, tuple[int, str, int]] = {nid: (-1, "", 0) for nid in dst_ids}
+        fwd_front: set[int] = set(src_ids)
+        bwd_front: set[int] = set(dst_ids)
+        meets: list[int] = []
+        depth_searched = 0
+        max_visited = 2_000
+
+        for step in range(1, depth_lim + 1):
+            if not fwd_front or not bwd_front or (len(fwd_parent) + len(bwd_parent)) >= max_visited:
+                break
+            depth_searched = step
+            expand_fwd = len(fwd_front) <= len(bwd_front)
+            if expand_fwd:
+                qm_f = ",".join("?" for _ in fwd_front)
+                rows_f = con.execute(
+                    f"SELECT src_node_id, dst_node_id, kind, line FROM edges "
+                    f"WHERE src_node_id IN ({qm_f}) AND dst_node_id IS NOT NULL AND kind IN ({qm_k})",
+                    list(fwd_front) + list(eff_kinds),
+                ).fetchall()
+                nxt_f: set[int] = set()
+                for sn, dn, ek, eln in rows_f:
+                    sn_i, dn_i = int(sn), int(dn)
+                    if dn_i not in fwd_parent:
+                        fwd_parent[dn_i] = (sn_i, str(ek), int(eln or 0))
+                        nxt_f.add(dn_i)
+                        if dn_i in bwd_parent:
+                            meets.append(dn_i)
+                    if len(fwd_parent) + len(bwd_parent) >= max_visited:
+                        break
+                fwd_front = nxt_f
+            else:
+                qm_b = ",".join("?" for _ in bwd_front)
+                rows_b = con.execute(
+                    f"SELECT src_node_id, dst_node_id, kind, line FROM edges "
+                    f"WHERE dst_node_id IN ({qm_b}) AND src_node_id IS NOT NULL AND kind IN ({qm_k})",
+                    list(bwd_front) + list(eff_kinds),
+                ).fetchall()
+                nxt_b: set[int] = set()
+                for sn, dn, ek, eln in rows_b:
+                    sn_i, dn_i = int(sn), int(dn)
+                    if sn_i not in bwd_parent:
+                        bwd_parent[sn_i] = (dn_i, str(ek), int(eln or 0))
+                        nxt_b.add(sn_i)
+                        if sn_i in fwd_parent:
+                            meets.append(sn_i)
+                    if len(fwd_parent) + len(bwd_parent) >= max_visited:
+                        break
+                bwd_front = nxt_b
+            if meets:
+                break
+
+        raw_paths: list[list[tuple[int, str]]] = []
+        seen_sigs: set[tuple[int, ...]] = set()
+        for mid in meets:
+            # Reconstruct src -> ... -> mid
+            left: list[tuple[int, str]] = []
+            cur = mid
+            guard = 0
+            while cur != -1 and guard <= depth_lim + 2:
+                prev, ek, _eln = fwd_parent.get(cur, (-1, "", 0))
+                left.append((cur, ek))
+                cur = prev
+                guard += 1
+            left.reverse()
+            # Reconstruct mid -> ... -> dst
+            right: list[tuple[int, str]] = []
+            cur = mid
+            guard = 0
+            while guard <= depth_lim + 2:
+                nxt, ek, _eln = bwd_parent.get(cur, (-1, "", 0))
+                if nxt == -1:
+                    break
+                right.append((nxt, ek))
+                cur = nxt
+                guard += 1
+            full = left + right
+            if len(full) - 1 > depth_lim:
+                continue
+            sig = tuple(n for n, _ in full)
+            if sig not in seen_sigs:
+                seen_sigs.add(sig)
+                raw_paths.append(full)
+            if len(raw_paths) >= 3:
+                break
+
+        all_nids = {nid for p in raw_paths for nid, _ in p}
+        nmeta = _fetch_node_meta(all_nids)
+        paths_out: list[list[dict[str, Any]]] = []
+        rendered_lines: list[str] = []
+        for idx_p, rp in enumerate(raw_paths, 1):
+            p_dicts: list[dict[str, Any]] = []
+            segs: list[str] = []
+            for nid, ek in rp:
+                qn, rel_p, sln = nmeta.get(nid, (f"node#{nid}", "", 0))
+                p_dicts.append({
+                    "node_id": nid,
+                    "qualname": qn,
+                    "rel_path": rel_p,
+                    "line": sln,
+                    "edge_kind": ek or "START",
+                })
+                segs.append(f"{qn}({rel_p}:L{sln})" if not ek else f"-[{ek}]-> {qn}({rel_p}:L{sln})")
+            paths_out.append(p_dicts)
+            rendered_lines.append(f"  #{idx_p} ({len(rp) - 1} hops): " + " ".join(segs))
+
+        if paths_out:
+            rendered = f"PATH {src_s} -> {dst_s} ({len(paths_out)} path(s), depth={depth_searched}):\n" + "\n".join(rendered_lines)
+        else:
+            rendered = f"PATH {src_s} -> {dst_s}: no path found within max_depth={depth_lim}"
+        return {
+            "src": src_s,
+            "dst": dst_s,
+            "found": bool(paths_out),
+            "depth_searched": depth_searched,
+            "paths": paths_out,
+            "rendered": rendered,
+        }
+
+    def _g_mixin_map(self, target: str = "") -> dict[str, Any]:
+        """Return Manifest 2.5 mixins map (`registered_total`, `unregistered`, `plugin_rules`, `hook_summary`, `by_target`)."""
+        t_low = str(target or "").strip().lower()
+        mixins_data: dict[str, Any] = {}
+        try:
+            if hasattr(ace_contracts, "build_manifest_graph"):
+                mdata = ace_contracts.build_manifest_graph(self.repo_root)
+                if isinstance(mdata, dict) and isinstance(mdata.get("mixins"), dict):
+                    mixins_data = dict(mdata["mixins"])
+        except Exception:
+            mixins_data = {}
+
+        audit = self._g_mixin_audit(target=target)
+        by_target = dict(mixins_data.get("by_target") or {})
+        hook_summary = dict(mixins_data.get("hook_summary") or {})
+        unregistered = list(mixins_data.get("unregistered") or audit.get("unregistered") or [])
+        plugin_rules = mixins_data.get("plugin_rules")
+        if plugin_rules is None:
+            plugin_rules = mixins_data.get("plugin") or []
+        reg_total = int(mixins_data.get("registered_total") or audit.get("registered_count") or 0)
+
+        # Backfill by_target / hook_summary from SafeReadOnlyGuestG mixin_audit if Track E1 not yet landed
+        if not by_target and isinstance(audit.get("mixins"), list):
+            for mx in audit["mixins"]:
+                m_name = str(mx.get("name") or "")
+                m_rel = str(mx.get("rel_path") or mx.get("file") or "")
+                for tgt in (mx.get("targets") or []):
+                    by_target.setdefault(str(tgt), []).append(m_name)
+                if m_name and m_name not in hook_summary:
+                    ann = mx.get("annotations") or {}
+                    hook_summary[m_name] = {
+                        "rel_path": m_rel,
+                        "targets": list(mx.get("targets") or []),
+                        "Shadow_fields": int(ann.get("Shadow", 0)),
+                        "Shadow_methods": 0,
+                        "Overwrite": int(ann.get("Overwrite", 0)),
+                        "Inject": int(ann.get("Inject", 0)),
+                        "Redirect": int(ann.get("Redirect", 0)),
+                        "Override": 0,
+                        "other_hooks": sum(
+                            int(v) for k, v in ann.items()
+                            if k not in ("Shadow", "Overwrite", "Inject", "Redirect")
+                        ),
+                        "total_hooks": sum(int(v) for v in ann.values()),
+                        "methods": {},
+                    }
+
+        if t_low:
+            by_target = {
+                k: v for k, v in by_target.items()
+                if t_low in str(k).lower() or any(t_low in str(x).lower() for x in (v if isinstance(v, list) else [v]))
+            }
+            hook_summary = {
+                k: v for k, v in hook_summary.items()
+                if t_low in str(k).lower()
+                or t_low in str((v or {}).get("rel_path") or "").lower()
+                or any(t_low in str(tg).lower() for tg in ((v or {}).get("targets") or []))
+            }
+            unregistered = [u for u in unregistered if t_low in str(u).lower()]
+
+        return {
+            "target": str(target or ""),
+            "registered_total": reg_total,
+            "unregistered": unregistered,
+            "plugin_rules": plugin_rules,
+            "hook_summary": hook_summary,
+            "by_target": by_target,
+        }
+
     def _g_mixins(self, target: str = "", limit: int = 100) -> list[dict[str, Any]]:
         limit = max(1, min(int(limit), 500))
         ok_v2, res_v2 = self._try_graph_v2(
@@ -6813,28 +7492,32 @@ class _VmBroker:
         limit = max(1, min(int(limit), 500))
         kind_norm = (kind or "all").strip().lower()
         ok_v2, res_v2 = self._try_graph_v2(
-            ("field_refs_structured", "get_field_refs", "field_refs"),
+            ("query_field_access", "field_refs_structured", "get_field_refs", "field_refs"),
             target=target, kind=kind_norm, limit=limit,
         )
         if ok_v2 and isinstance(res_v2, dict):
-            if "refs" in res_v2:
+            if "refs" in res_v2 and (res_v2.get("refs") or res_v2.get("field_nodes")):
                 return res_v2
             if any(k in res_v2 for k in ("writes", "resets", "reads")):
-                # Expose BOTH Graph v2 native keys (writes/resets/reads) AND unified refs list!
-                merged_refs: list[dict[str, Any]] = []
-                for bucket, k_label in (("writes", "write"), ("resets", "reset"), ("reads", "read")):
-                    for item in (res_v2.get(bucket) or []):
-                        if isinstance(item, dict):
-                            cp = dict(item)
-                            cp.setdefault("kind", k_label)
-                            if "rel_path" in cp and "file" not in cp:
-                                cp["file"] = cp["rel_path"]
-                            merged_refs.append(cp)
-                out_v2 = dict(res_v2)
-                out_v2["refs"] = merged_refs
-                out_v2.setdefault("writes_count", len(res_v2.get("writes") or []) + len(res_v2.get("resets") or []))
-                out_v2.setdefault("reads_count", len(res_v2.get("reads") or []))
-                return out_v2
+                w_list = res_v2.get("writes") or []
+                rs_list = res_v2.get("resets") or []
+                rd_list = res_v2.get("reads") or []
+                if w_list or rs_list or rd_list or res_v2.get("field_nodes"):
+                    # Expose BOTH Graph v2 native keys (writes/resets/reads) AND unified refs list!
+                    merged_refs: list[dict[str, Any]] = []
+                    for bucket, k_label in (("writes", "write"), ("resets", "reset"), ("reads", "read")):
+                        for item in (res_v2.get(bucket) or []):
+                            if isinstance(item, dict):
+                                cp = dict(item)
+                                cp.setdefault("kind", k_label)
+                                if "rel_path" in cp and "file" not in cp:
+                                    cp["file"] = cp["rel_path"]
+                                merged_refs.append(cp)
+                    out_v2 = dict(res_v2)
+                    out_v2["refs"] = merged_refs
+                    out_v2.setdefault("writes_count", len(w_list) + len(rs_list))
+                    out_v2.setdefault("reads_count", len(rd_list))
+                    return out_v2
 
         # Check Graph v2 7.0 field write/reset edges first (WRITES_FIELD / RESETS_FIELD!)
         con = self._ensure_graph_con()
@@ -6929,6 +7612,84 @@ class _VmBroker:
             "writes_count": w_cnt,
             "reads_count": r_cnt,
             "resolution_mode": "ast_fts_hybrid",
+        }
+
+    def _g_field_access(self, target: str, kind: str = "all", limit: int = 100) -> dict[str, Any]:
+        """Structured field read/write/reset access via ace_graph.query_field_access() with hybrid fallback."""
+        limit = max(1, min(int(limit or 100), 500))
+        kind_norm = (kind or "all").strip().lower()
+        ok_v2, res_v2 = self._try_graph_v2(
+            ("query_field_access", "field_refs"),
+            target=target, kind=kind_norm, limit=limit,
+        )
+        if ok_v2 and isinstance(res_v2, dict) and any(k in res_v2 for k in ("reads", "writes", "resets")):
+            reads = list(res_v2.get("reads") or [])
+            writes = list(res_v2.get("writes") or [])
+            resets = list(res_v2.get("resets") or [])
+            if reads or writes or resets or res_v2.get("field_nodes"):
+                out_v2 = dict(res_v2)
+                out_v2.setdefault("target", target)
+                out_v2.setdefault("field_nodes", [])
+                out_v2["reads"] = reads
+                out_v2["writes"] = writes
+                out_v2["resets"] = resets
+                out_v2.setdefault("counts", {"reads": len(reads), "writes": len(writes), "resets": len(resets)})
+                if "refs" not in out_v2:
+                    merged: list[dict[str, Any]] = []
+                    for bucket, lbl in ((writes, "write"), (resets, "reset"), (reads, "read")):
+                        for it in bucket:
+                            if isinstance(it, dict):
+                                cp = dict(it)
+                                cp.setdefault("kind", lbl)
+                                if "rel_path" in cp and "file" not in cp:
+                                    cp["file"] = cp["rel_path"]
+                                merged.append(cp)
+                    out_v2["refs"] = merged
+                return out_v2
+
+        ref_res = self._g_field_refs(target=target, kind=kind_norm, limit=limit)
+        refs = list(ref_res.get("refs") or [])
+        reads = [r for r in refs if str(r.get("kind") or "").lower() == "read"]
+        writes = [r for r in refs if str(r.get("kind") or "").lower() == "write"]
+        resets = [r for r in refs if str(r.get("kind") or "").lower() == "reset"]
+        field_nodes: list[dict[str, Any]] = []
+        try:
+            short = re.split(r"(?:::|\.|->)", str(target or "").strip())[-1]
+            if short:
+                con = self._ensure_graph_con()
+                frows = con.execute(
+                    "SELECT n.id, f.rel_path, n.start_line, n.end_line, n.name, n.qualname, n.kind, f.lang "
+                    "FROM nodes n JOIN files f ON f.id = n.file_id "
+                    "WHERE n.kind IN ('field', 'constant') AND (lower(n.name) = lower(?) OR lower(n.qualname) = lower(?)) "
+                    "LIMIT 10",
+                    (short, str(target or "").strip()),
+                ).fetchall()
+                for fr in frows:
+                    field_nodes.append({
+                        "id": int(fr[0]),
+                        "file": str(fr[1]),
+                        "rel_path": str(fr[1]),
+                        "line": int(fr[2] or 0),
+                        "start_line": int(fr[2] or 0),
+                        "end_line": int(fr[3] or 0),
+                        "name": str(fr[4]),
+                        "qualname": str(fr[5]),
+                        "kind": str(fr[6]),
+                        "lang": str(fr[7]),
+                    })
+        except Exception:
+            field_nodes = []
+        return {
+            "target": target,
+            "field_nodes": field_nodes,
+            "reads": reads,
+            "writes": writes,
+            "resets": resets,
+            "counts": {"reads": len(reads), "writes": len(writes), "resets": len(resets)},
+            "refs": refs,
+            "writes_count": len(writes) + len(resets),
+            "reads_count": len(reads),
+            "resolution_mode": ref_res.get("resolution_mode", "ast_fts_hybrid"),
         }
 
     def _g_field_writes(self, target: str, limit: int = 100) -> dict[str, Any]:
@@ -7078,22 +7839,8 @@ class _VmBroker:
         return self._get_safe_guest_g().contracts(paths=paths, glob=glob, limit=limit)
 
     def _get_hot_contract_cache(self) -> tuple[ace_contracts.ContractCache | None, bool]:
-        """Return (ContractCache, should_close). Uses HotRepoCacheRegistry for non-ephemeral repos."""
-        if ace_common.is_ephemeral_repo_path(self.repo_root):
-            try:
-                return ace_contracts.ContractCache(self.repo_root), True
-            except Exception:
-                return None, False
-        try:
-            reg = ace_common.get_hot_repo_registry()
-            cc = reg.get_or_create(
-                self.repo_root,
-                "contract_cache",
-                lambda: ace_contracts.ContractCache(self.repo_root),
-            )
-            return cc, False
-        except Exception:
-            return None, False
+        """Return (ContractCache, should_close) via canonical get_hot_contract_cache() (Fixes B2)."""
+        return _acquire_hot_contract_cache(self.repo_root)
 
     def _g_guards(self, target: str) -> dict[str, Any]:
         """Return AST-extracted control-flow guards & literal/flag constants for a file or symbol."""
@@ -7162,7 +7909,12 @@ class _VmBroker:
                     })
             return {"target": t, "file": rel_p, "guards": guards_out, "constants": consts_out}
 
-        resolved = self._resolve_read_file(t)
+        resolved = None
+        if "::" not in t:
+            try:
+                resolved = self._resolve_read_file(t)
+            except PermissionError:
+                resolved = None
         if resolved:
             rel_p, abs_p, src_tag = resolved
             if src_tag == "repo_root":
@@ -7317,7 +8069,7 @@ class _VmBroker:
         if path:
             raw_p = str(path).strip()
             if os.path.isabs(raw_p):
-                rel_sc = ace_branch._safe_relpath_posix(raw_p, self.repo_root)
+                rel_sc = ace_branch._safe_relpath_posix(raw_p.rstrip("/\\") or raw_p, self.repo_root)
                 scope_norm = rel_sc or raw_p.replace("\\", "/")
             else:
                 scope_norm = raw_p.replace("\\", "/").lstrip("./").rstrip("/")
@@ -7493,6 +8245,229 @@ class _VmBroker:
             "text": "\n".join(out_lines),
             "enclosing_warning": " | ".join(warnings_list),
         }
+
+    def _s_ast_slice(
+        self,
+        path: str,
+        start: int | str = 1,
+        end: int | None = None,
+        max_bytes: int = 8000,
+    ) -> dict[str, Any]:
+        """Jailed AST-boundary-snapped slice (`S.ast_slice(path, start=1, end=None, max_bytes=8000)` or `S.ast_slice(file, sym)`)."""
+        bud = max(256, min(int(max_bytes or 8000), HARD_MAX_UTF8_BYTES))
+        resolved = self._resolve_read_file(path)
+        if not resolved:
+            raise FileNotFoundError(f"S.ast_slice: file not found inside repo_root: '{path}'")
+        rel_path, abs_path, src_tag = resolved
+        all_lines = self._read_lines_cached(abs_path)
+        total = len(all_lines)
+
+        cdict: dict[str, Any] | None = None
+        if Path(abs_path).suffix.lower() in ace_contracts.EXT_TO_LANG:
+            if src_tag == "repo_root":
+                cc, should_close = self._get_hot_contract_cache()
+                try:
+                    if cc is not None:
+                        cdict, _ = cc.get_contract(rel_path)
+                    else:
+                        cdict = ace_contracts.extract_contract(Path(abs_path), Path(self.repo_root))
+                except Exception:
+                    cdict = None
+                finally:
+                    if should_close and cc is not None:
+                        cc.close()
+            else:
+                try:
+                    cdict = ace_contracts.extract_contract(Path(abs_path), Path(self.repo_root))
+                except Exception:
+                    cdict = None
+
+        sym_resolved_name = ""
+        if isinstance(start, str):
+            sym_query = start.strip()
+            if not sym_query:
+                raise ValueError("S.ast_slice: empty symbol name")
+            sym_res = self._s_symbol(path, sym_query, hashline=False, numbered=True)
+            if sym_res.get("found") is False:
+                return sym_res
+            lo = int(sym_res.get("start_line") or sym_res.get("start") or 1)
+            hi = int(sym_res.get("end_line") or sym_res.get("end") or lo)
+            sym_resolved_name = str(sym_res.get("qualname") or sym_res.get("symbol") or sym_query)
+        else:
+            lo = max(1, int(start or 1))
+            hi = total if end is None else min(total, max(lo, int(end)))
+
+        numbered_lines: list[tuple[int, str]] = (
+            [(ln_no, all_lines[ln_no - 1]) for ln_no in range(lo, min(hi, total) + 1)]
+            if total > 0 and lo <= total
+            else []
+        )
+
+        snap_fn = getattr(ace_contracts, "snap_lines_to_ast_boundary", None)
+        if callable(snap_fn):
+            try:
+                snapped_res = snap_fn(numbered_lines, lo, hi, total, bud, cdict, rel_path)
+            except Exception:
+                snapped_res = _local_snap_lines_to_ast_boundary(numbered_lines, lo, hi, total, bud, cdict, rel_path)
+        else:
+            snapped_res = _local_snap_lines_to_ast_boundary(numbered_lines, lo, hi, total, bud, cdict, rel_path)
+
+        cut_ln = int(snapped_res.get("cut_line") or hi)
+        raw_slice = [all_lines[ln_no - 1] for ln_no in range(lo, min(cut_ln, total) + 1)] if total > 0 and lo <= total else []
+        out_text = str(snapped_res.get("text") or "")
+        return {
+            "file": rel_path,
+            "source": src_tag,
+            "symbol": sym_resolved_name,
+            "start": lo,
+            "end": cut_ln if total > 0 else 0,
+            "cut_line": cut_ln,
+            "total_lines": total,
+            "truncated": bool(snapped_res.get("truncated")),
+            "snapped": bool(snapped_res.get("snapped")),
+            "mid_symbol": str(snapped_res.get("mid_symbol") or ""),
+            "remaining_symbols": list(snapped_res.get("remaining_symbols") or []),
+            "numbered": True,
+            "lines": out_text.splitlines(),
+            "raw_lines": raw_slice,
+            "raw_text": "\n".join(raw_slice),
+            "text": out_text,
+            "enclosing_warning": "",
+        }
+
+    def _s_diff(
+        self,
+        path: str = "",
+        ref: str = "HEAD",
+        max_bytes: int = 8000,
+    ) -> str:
+        """Read-only jailed unified diff (`S.diff(path='', ref='HEAD', max_bytes=8000)` or `S.diff(text_or_file_a, text_or_file_b)`)."""
+        bud = max(256, min(int(max_bytes or 8000), HARD_MAX_UTF8_BYTES))
+        p_raw = str(path or "")
+        r_raw = str(ref if ref is not None else "HEAD")
+
+        def _clamp_diff(text: str) -> str:
+            if _utf8_len(text) <= bud:
+                return text
+            suffix = "\n... [diff truncated at max_bytes]"
+            avail = max(64, bud - _utf8_len(suffix))
+            return _utf8_truncate_head(text, avail) + suffix
+
+        # In-memory text-to-text diff when multiline text is passed directly
+        if "\n" in p_raw or "\n" in r_raw:
+            ud = list(
+                difflib.unified_diff(
+                    p_raw.splitlines(keepends=True),
+                    r_raw.splitlines(keepends=True),
+                    fromfile="a",
+                    tofile="b",
+                    n=3,
+                )
+            )
+            return _clamp_diff("".join(ud))
+
+        p_str = p_raw.strip()
+        r_str = r_raw.strip() or "HEAD"
+
+        # Two jailed files diff: S.diff("file_a.py", "file_b.py") when ref != "HEAD"
+        if p_str and r_str != "HEAD":
+            is_git_ref_like = bool(re.fullmatch(r"(?:HEAD(?:[~^]\d*)*|[0-9a-fA-F]{7,40}|[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)", r_str))
+            if r_str.startswith("-"):
+                raise PermissionError(f"SECURITY_GATE: git diff ref cannot start with '-': {r_str!r}")
+            # Validate p_str first (must still block tilde/ADS/traversal attacks!)
+            ok_p, why_p = ace_common.validate_safe_rel_or_abs_path(p_str, allow_abs=True, reject_tilde=True)
+            if not ok_p:
+                raise PermissionError(f"PATH_JAIL_VIOLATION: {why_p} rejected: {p_raw!r}")
+            res_a = self._resolve_read_file(p_str)
+            res_b = None
+            if not is_git_ref_like:
+                ok_r, _why_r = ace_common.validate_safe_rel_or_abs_path(r_str, allow_abs=True, reject_tilde=True)
+                if ok_r:
+                    res_b = self._resolve_read_file(r_str)
+            if res_a is not None and res_b is not None:
+                raw_a = Path(res_a[1]).read_bytes()
+                raw_b = Path(res_b[1]).read_bytes()
+                return _clamp_diff(ace_branch._make_unified_diff(f"{res_a[0]} -> {res_b[0]}", raw_a, raw_b))
+            if res_a is None and not is_git_ref_like:
+                # Two short inline strings like S.diff("foo", "bar")
+                ud = list(
+                    difflib.unified_diff(
+                        (p_raw + "\n").splitlines(keepends=True),
+                        (r_raw + "\n").splitlines(keepends=True),
+                        fromfile="a",
+                        tofile="b",
+                        n=3,
+                    )
+                )
+                return _clamp_diff("".join(ud))
+
+        if r_str.startswith("-") or any(ord(ch) < 32 for ch in r_str) or not re.fullmatch(r"[A-Za-z0-9_./~^@{}:\-]+", r_str):
+            raise PermissionError(f"SECURITY_GATE: invalid git diff ref {r_str!r}")
+
+        target_rel = ""
+        if p_str:
+            ok_p, why_p = ace_common.validate_safe_rel_or_abs_path(p_str, allow_abs=True, reject_tilde=True)
+            if not ok_p:
+                raise PermissionError(f"PATH_JAIL_VIOLATION: {why_p} rejected: {p_raw!r}")
+            resolved = self._resolve_read_file(p_str)
+            if resolved is not None:
+                target_rel = resolved[0]
+            else:
+                abs_cand = os.path.abspath(p_str) if os.path.isabs(p_str) else os.path.abspath(os.path.join(self.repo_root, p_str))
+                rel_chk = ace_branch._safe_relpath_posix(abs_cand, self.repo_root)
+                if not rel_chk:
+                    raise PermissionError(f"PATH_JAIL_VIOLATION: path escapes repo_root: {p_raw!r}")
+                target_rel = rel_chk
+
+        # Priority 1: Active isolated branch diff vs base_dir (zero git dep for CoW!)
+        jail_info = self._active_branch_jail()
+        if jail_info and self._branch_row is not None:
+            iso, jail_root = jail_info
+            if iso == "cow" and target_rel:
+                base_dir = str(self._branch_row.get("base_dir") or "")
+                staged_map = ace_branch._load_staged_map(self._branch_row.get("staged_files_json") or "{}")
+                meta_f = staged_map.get(target_rel) or {}
+                base_abs = str(meta_f.get("base_abs") or os.path.join(base_dir, target_rel.replace("/", os.sep)))
+                stage_abs = str(meta_f.get("stage_abs") or os.path.join(jail_root, target_rel.replace("/", os.sep)))
+                prim_abs = os.path.join(self.repo_root, target_rel.replace("/", os.sep))
+                old_b = Path(base_abs).read_bytes() if os.path.isfile(base_abs) else (Path(prim_abs).read_bytes() if os.path.isfile(prim_abs) else None)
+                new_b = Path(stage_abs).read_bytes() if os.path.isfile(stage_abs) else old_b
+                return _clamp_diff(ace_branch._make_unified_diff(target_rel, old_b, new_b))
+            try:
+                diff_info = ace_branch.capture_branch_diff(self.branch_id)
+                patch_txt = str(diff_info.get("patch_diff") or "")
+                if target_rel and patch_txt:
+                    marker = f"diff --git a/{target_rel} b/{target_rel}"
+                    idx_m = patch_txt.find(marker)
+                    if idx_m >= 0:
+                        nxt_m = patch_txt.find("\ndiff --git ", idx_m + len(marker))
+                        patch_txt = patch_txt[idx_m:nxt_m] if nxt_m >= 0 else patch_txt[idx_m:]
+                    else:
+                        patch_txt = ""
+                return _clamp_diff(patch_txt)
+            except Exception:
+                pass
+
+        # Priority 2: Read-only git diff against ref
+        git_top = ace_common.find_git_root_fast(self.repo_root)
+        if not git_top:
+            return ""
+        cmd_args = ["git", "-C", self.repo_root, "-c", "core.quotepath=false", "diff", "--no-ext-diff", "--no-textconv", r_str, "--"]
+        if target_rel:
+            cmd_args.append(target_rel)
+        try:
+            proc = subprocess.run(
+                cmd_args,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=10.0,
+                creationflags=CREATE_NO_WINDOW,
+            )
+            if proc.returncode != 0:
+                return ""
+            return _clamp_diff(_decode_bytes_safe(proc.stdout))
+        except Exception:
+            return ""
 
     def _s_symbol(
         self,
@@ -7715,6 +8690,9 @@ class _VmBroker:
             raise ValueError("Empty target file path.")
         if p_str.startswith("file:///"):
             p_str = unquote(p_str[8:]).replace("/", os.sep)
+        ok_safe, safe_reason = ace_common.validate_safe_rel_or_abs_path(p_str, allow_abs=True, reject_tilde=True)
+        if not ok_safe:
+            raise PermissionError(f"SECURITY_GATE: unsafe path ({safe_reason}) rejected: {raw_path!r}")
 
         primary_abs = os.path.abspath(p_str) if os.path.isabs(p_str) else os.path.abspath(os.path.join(self.repo_root, p_str))
         # Allow callers passing a path already inside jail_root as well
@@ -8356,7 +9334,7 @@ def _validate_isolated_cmd(
 
 _VM_CHEAT_HINT: str = (
     "Pre-injected: G/S/P/C/H + collections(Counter,defaultdict,deque,OrderedDict), re, json, math, itertools, functools; "
-    "use S.read_raw() or r.raw for unprefixed text; G.guards()/G.overrides() for AST guards/overrides; no dir()/open()/os."
+    "use S.read_raw()/S.ast_slice()/S.diff(), G.path()/G.field_access()/G.mixin_map()/G.guards()/G.overrides(); no dir()/open()/os."
 )
 
 
@@ -8528,7 +9506,8 @@ def handle_vm_tool(args: dict[str, Any], meta: dict[str, Any] | None = None) -> 
     keep_worker = False
 
     try:
-        worker, was_warm = _WORKER_POOL.acquire()
+        acq_timeout = min(15.0, max(1.0, timeout_sec * 0.5))
+        worker, was_warm = _WORKER_POOL.acquire(timeout=acq_timeout)
         req_id = uuid.uuid4().hex[:8]
         worker.send_json({"op": "exec", "id": req_id, "code": code, "mode": mode})
 
@@ -8616,10 +9595,7 @@ def handle_vm_tool(args: dict[str, Any], meta: dict[str, Any] | None = None) -> 
             keep_worker = False
     finally:
         if worker is not None:
-            if keep_worker:
-                _WORKER_POOL.release(worker)
-            else:
-                worker.terminate()
+            _WORKER_POOL.release(worker, keep=keep_worker)
 
         # Compile body (including lossless C evidence salvage on error/timeout!) BEFORE closing broker
         body_parts: list[str] = []
@@ -8837,19 +9813,8 @@ def run_verify_diagnose(
                 pass
         return None
 
-    # Optional hot ContractCache for fast enclosing symbol + guard enrichment in diagnose
-    diag_ccache: ace_contracts.ContractCache | None = None
-    diag_ccache_close = False
-    try:
-        if not ace_common.is_ephemeral_repo_path(repo_abs):
-            diag_ccache = ace_common.get_hot_repo_registry().get_or_create(
-                repo_abs, "contract_cache", lambda: ace_contracts.ContractCache(repo_abs)
-            )
-        else:
-            diag_ccache = ace_contracts.ContractCache(repo_abs)
-            diag_ccache_close = True
-    except Exception:
-        diag_ccache = None
+    # Optional hot ContractCache for fast enclosing symbol + guard enrichment in diagnose (Fixes B2)
+    diag_ccache, diag_ccache_close = _acquire_hot_contract_cache(repo_abs)
 
     try:
         for _is_t, rel_found, file_abs, ln_no, detail in resolved_sites:

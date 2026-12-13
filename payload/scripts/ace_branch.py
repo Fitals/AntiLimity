@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
-"""AntiLimity v0.1.1 (ACE) Branch-and-Merge Isolation Engine.
+"""AntiLimity v0.1.2 (ACE) Branch-and-Merge Isolation Engine.
 
 Provides deterministic workspace isolation, persistent SQLite audit ledger,
-6-gate 0-token merge validation, atomic apply/revert, incremental CoW shadow
-verification, one-shot `verify_and_maybe_merge`, and break-even economics for:
+6-gate 0-token merge validation (including pure-Python 3-way line merge and
+Gate 1.5 AST/syntax pre-merge validation), atomic apply/revert, incremental CoW
+shadow verification, one-shot `verify_and_maybe_merge`, and break-even economics for:
   1. Clean Git repos (>= 1 commit) via detached Git worktrees.
   2. Dirty Git repos (uncommitted edits + staged + untracked files) via
      worktree + detached base snapshot commit + 3-way merge.
   3. Non-Git workspaces (including multi-GB / 21k-file trees) via Zero-Bloat
-     Copy-on-Write (CoW) staging (<2 ms, 0 files upfront) + 3-way
-     `git merge-file` (zero `.git` required).
+     Copy-on-Write (CoW) staging (<2 ms, 0 files upfront) + pure-Python
+     3-way line-level merge (<1 ms/file, zero `.git` or `git.exe` required).
 
 Exposes:
   - Python API (`create_branch`, `auto_stage_cow_file`, `get_branch_jail`,
@@ -22,6 +23,7 @@ Exposes:
 from __future__ import annotations
 
 import argparse
+import ast
 import difflib
 import hashlib
 import json
@@ -36,8 +38,14 @@ import sys
 import tempfile
 import time
 import uuid
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
+
+try:
+    import tomllib  # Python 3.11+ stdlib
+except ImportError:  # pragma: no cover
+    tomllib = None  # type: ignore[assignment]
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
@@ -50,14 +58,15 @@ from ace_common import (  # noqa: E402
     ACE_VERSION,
     ace_repo_id,
     ensure_ace_state_schema,
-    ensure_ace_state_v6_schema,
     find_git_root_fast,
+    has_tilde_prefix,
     has_unsafe_win_name_or_ads,
     is_reparse_or_link,
     maybe_incremental_vacuum,
     norm_path_key,
     open_sqlite_wal,
     should_skip_dir,
+    validate_safe_rel_or_abs_path,
 )
 
 _INITIAL_STATE_DB = ACE_STATE_DB
@@ -171,15 +180,13 @@ def _assert_no_reparse_path_under(target_abs: str, root_abs: str) -> None:
 
 
 def _safe_relpath_posix(abs_path: str, root_path: str) -> str | None:
-    """Return validated POSIX relpath strictly inside root_path, or None if invalid/escaping/reparse/ADS/reserved."""
+    """Return validated POSIX relpath strictly inside root_path, or None if invalid/escaping/trailing-slash/tilde/reparse/ADS/reserved."""
     try:
         raw_s = str(abs_path or "")
-        if not raw_s or "\x00" in raw_s or "\r" in raw_s or "\n" in raw_s:
+        ok_safe, _safe_why = validate_safe_rel_or_abs_path(raw_s, allow_abs=True, reject_tilde=True)
+        if not ok_safe:
             return None
-        if raw_s.startswith(("\\\\?\\", "\\\\.\\", "//?/", "//./")):
-            return None
-        rem_colon = raw_s[2:] if (len(raw_s) >= 2 and raw_s[0].isalpha() and raw_s[1] == ":") else raw_s
-        if ":" in rem_colon:
+        if raw_s.rstrip().endswith(("/", "\\")):
             return None
         abs_p = os.path.abspath(raw_s)
         root_p = os.path.abspath(root_path)
@@ -596,47 +603,949 @@ def _git_merge_file_3way(
         _rmtree_force(tmp_dir)
 
 
+def _py_merge_3way_lines(
+    base_bytes: bytes,
+    ours_bytes: bytes,
+    theirs_bytes: bytes,
+    rel_path: str,
+) -> tuple[bool, bytes, list[dict[str, Any]]]:
+    """Zero-subprocess (<1 ms/file) 3-way line merge via difflib.SequenceMatcher(autojunk=False).
+
+    Preserves original CRLF/LF line endings; deduplicates identical overlapping edits.
+    Returns (ok, merged_bytes, conflict_hunks).
+    When `ok` is False, `merged_bytes` contains standard `<<<<<<<`/`=======`/`>>>>>>>` markers
+    for callers requesting `conflict_mode="markers"` while `conflict_hunks` reports exact spans:
+      {"file": rel_path, "base_span": [b0+1, b1], "ours_span": [o0+1, o1],
+       "theirs_span": [t0+1, t1], "preview": str (<= 400 B)}
+    """
+    if _is_binary_bytes(base_bytes) or _is_binary_bytes(ours_bytes) or _is_binary_bytes(theirs_bytes):
+        if ours_bytes == base_bytes:
+            return True, theirs_bytes, []
+        if theirs_bytes == base_bytes or ours_bytes == theirs_bytes:
+            return True, ours_bytes, []
+        return False, b"", [
+            {
+                "file": rel_path,
+                "base_span": [1, 1],
+                "ours_span": [1, 1],
+                "theirs_span": [1, 1],
+                "preview": f"binary conflict on {rel_path}",
+            }
+        ]
+
+    ours_uses_crlf = b"\r\n" in ours_bytes or (b"\n" not in ours_bytes and b"\r\n" in base_bytes)
+    base_lf = base_bytes.replace(b"\r\n", b"\n")
+    ours_lf = ours_bytes.replace(b"\r\n", b"\n")
+    theirs_lf = theirs_bytes.replace(b"\r\n", b"\n")
+
+    if ours_lf == base_lf:
+        out_b = theirs_lf.replace(b"\n", b"\r\n") if ours_uses_crlf else theirs_bytes
+        return True, out_b, []
+    if theirs_lf == base_lf or ours_lf == theirs_lf:
+        return True, ours_bytes, []
+
+    base_lines = _decode_text_lossless(base_lf).splitlines(keepends=True)
+    ours_lines = _decode_text_lossless(ours_lf).splitlines(keepends=True)
+    theirs_lines = _decode_text_lossless(theirs_lf).splitlines(keepends=True)
+
+    sm_o = difflib.SequenceMatcher(None, base_lines, ours_lines, autojunk=False)
+    sm_t = difflib.SequenceMatcher(None, base_lines, theirs_lines, autojunk=False)
+
+    # Tagged edits: (b0, b1, side_idx: 0=ours|1=theirs, s0, s1)
+    events: list[tuple[int, int, int, int, int]] = []
+    for tag, b0, b1, o0, o1 in sm_o.get_opcodes():
+        if tag != "equal":
+            events.append((b0, b1, 0, o0, o1))
+    for tag, b0, b1, t0, t1 in sm_t.get_opcodes():
+        if tag != "equal":
+            events.append((b0, b1, 1, t0, t1))
+    events.sort(key=lambda e: (e[0], e[1], e[2]))
+
+    def _ops_interact(c_lo: int, c_hi: int, c_has_ins: bool, b0: int, b1: int) -> bool:
+        if c_lo == c_hi and b0 == b1:
+            return c_lo == b0
+        if c_lo == c_hi:
+            # Cluster is pure insertion at c_lo; interacts with [b0, b1) iff b0 <= c_lo <= b1
+            return b0 <= c_lo <= b1
+        if b0 == b1:
+            # New op is pure insertion at b0; interacts with [c_lo, c_hi) iff c_lo <= b0 <= c_hi
+            return c_lo <= b0 <= c_hi
+        # Two non-empty spans interact iff they strictly share >= 1 base line (a0 < b1 and b0 < a1)
+        return c_lo < b1 and b0 < c_hi
+
+    def _apply_side_ops(
+        side_lines: list[str],
+        side_ops: list[tuple[int, int, int, int]],
+        b_lo: int,
+        b_hi: int,
+    ) -> tuple[list[str], int, int]:
+        out_chunk: list[str] = []
+        cur = b_lo
+        for b0, b1, s0, s1 in side_ops:
+            if b0 > cur:
+                out_chunk.extend(base_lines[cur:b0])
+            out_chunk.extend(side_lines[s0:s1])
+            cur = b1
+        if cur < b_hi:
+            out_chunk.extend(base_lines[cur:b_hi])
+        first_b0, _fb1, first_s0, _fs1 = side_ops[0]
+        _lb0, last_b1, _ls0, last_s1 = side_ops[-1]
+        s_lo = first_s0 - (first_b0 - b_lo)
+        s_hi = last_s1 + (b_hi - last_b1)
+        return out_chunk, s_lo, s_hi
+
+    # Group interacting edits into connected clusters along base_lines
+    clusters: list[tuple[int, int, list[tuple[int, int, int, int]], list[tuple[int, int, int, int]]]] = []
+    for b0, b1, side, s0, s1 in events:
+        if clusters:
+            c_lo, c_hi, c_ours, c_theirs = clusters[-1]
+            c_has_ins = (c_lo == c_hi)
+            if _ops_interact(c_lo, c_hi, c_has_ins, b0, b1):
+                new_lo = min(c_lo, b0)
+                new_hi = max(c_hi, b1)
+                if side == 0:
+                    c_ours.append((b0, b1, s0, s1))
+                else:
+                    c_theirs.append((b0, b1, s0, s1))
+                clusters[-1] = (new_lo, new_hi, c_ours, c_theirs)
+                continue
+        if side == 0:
+            clusters.append((b0, b1, [(b0, b1, s0, s1)], []))
+        else:
+            clusters.append((b0, b1, [], [(b0, b1, s0, s1)]))
+
+    merged_lines: list[str] = []
+    conflict_hunks: list[dict[str, Any]] = []
+    base_pos = 0
+
+    for b_lo, b_hi, c_ours, c_theirs in clusters:
+        if b_lo > base_pos:
+            merged_lines.extend(base_lines[base_pos:b_lo])
+        if c_ours and not c_theirs:
+            ours_chunk, _, _ = _apply_side_ops(ours_lines, c_ours, b_lo, b_hi)
+            merged_lines.extend(ours_chunk)
+        elif c_theirs and not c_ours:
+            theirs_chunk, _, _ = _apply_side_ops(theirs_lines, c_theirs, b_lo, b_hi)
+            merged_lines.extend(theirs_chunk)
+        else:
+            ours_chunk, o_lo, o_hi = _apply_side_ops(ours_lines, c_ours, b_lo, b_hi)
+            theirs_chunk, t_lo, t_hi = _apply_side_ops(theirs_lines, c_theirs, b_lo, b_hi)
+            if ours_chunk == theirs_chunk:
+                # Identical overlapping edits deduplicate cleanly with zero conflict
+                merged_lines.extend(ours_chunk)
+            else:
+                marker_lines: list[str] = [f"<<<<<<< primary/{rel_path}\n"]
+                marker_lines.extend(ours_chunk)
+                if ours_chunk and not ours_chunk[-1].endswith("\n"):
+                    marker_lines.append("\n")
+                marker_lines.append("=======\n")
+                marker_lines.extend(theirs_chunk)
+                if theirs_chunk and not theirs_chunk[-1].endswith("\n"):
+                    marker_lines.append("\n")
+                marker_lines.append(f">>>>>>> branch/{rel_path}\n")
+                merged_lines.extend(marker_lines)
+                preview_raw = "".join(marker_lines)
+                preview = ace_common._truncate_utf8_head(preview_raw, 400, prefer_newline=True)
+                conflict_hunks.append({
+                    "file": rel_path,
+                    "base_span": [b_lo + 1, b_hi],
+                    "ours_span": [o_lo + 1, o_hi],
+                    "theirs_span": [t_lo + 1, t_hi],
+                    "preview": preview,
+                })
+        base_pos = b_hi
+
+    if base_pos < len(base_lines):
+        merged_lines.extend(base_lines[base_pos:])
+
+    merged_bytes = "".join(merged_lines).encode("utf-8", errors="replace")
+    if ours_uses_crlf:
+        merged_bytes = merged_bytes.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+    return (len(conflict_hunks) == 0), merged_bytes, conflict_hunks
+
+
+def _resolve_3way_file_detailed(
+    rel_path: str,
+    primary_bytes: bytes | None,
+    base_bytes: bytes | None,
+    branch_bytes: bytes | None,
+    *,
+    use_py_merge: bool = True,
+) -> tuple[bool, bytes | None, str, list[dict[str, Any]]]:
+    """3-way resolve a single file (CRLF/LF-safe for text, byte-exact for binaries).
+
+    Returns (ok, resolved_or_marker_bytes_or_None, detail_msg, conflict_hunks).
+    Uses pure-Python `_py_merge_3way_lines` (<1 ms/file, zero `git.exe` dep) by default.
+    """
+    if primary_bytes == base_bytes:
+        return True, branch_bytes, "fast_path", []
+    if primary_bytes == branch_bytes:
+        return True, branch_bytes, "already_converged", []
+    if base_bytes is None:
+        hunk = {
+            "file": rel_path,
+            "base_span": [1, 0],
+            "ours_span": [1, 1],
+            "theirs_span": [1, 1],
+            "preview": f"add/add conflict on {rel_path}",
+        }
+        return False, None, f"add/add conflict on {rel_path}: both primary and branch created different content", [hunk]
+    if branch_bytes is None:
+        hunk = {
+            "file": rel_path,
+            "base_span": [1, 1],
+            "ours_span": [1, 1],
+            "theirs_span": [1, 0],
+            "preview": f"modify/delete conflict on {rel_path}",
+        }
+        return False, None, f"modify/delete conflict on {rel_path}: branch deleted file modified in primary", [hunk]
+    if primary_bytes is None:
+        hunk = {
+            "file": rel_path,
+            "base_span": [1, 1],
+            "ours_span": [1, 0],
+            "theirs_span": [1, 1],
+            "preview": f"delete/modify conflict on {rel_path}",
+        }
+        return False, None, f"delete/modify conflict on {rel_path}: primary deleted file modified in branch", [hunk]
+    if _is_binary_bytes(primary_bytes) or _is_binary_bytes(base_bytes) or _is_binary_bytes(branch_bytes):
+        hunk = {
+            "file": rel_path,
+            "base_span": [1, 1],
+            "ours_span": [1, 1],
+            "theirs_span": [1, 1],
+            "preview": f"binary conflict on {rel_path}",
+        }
+        return False, None, f"binary conflict on {rel_path}: primary and branch both modified binary file", [hunk]
+
+    if use_py_merge:
+        ok_py, merged_b, hunks = _py_merge_3way_lines(base_bytes, primary_bytes, branch_bytes, rel_path)
+        if ok_py:
+            return True, merged_b, "3way_clean_py", []
+        return False, merged_b, f"line conflict on {rel_path} ({len(hunks)} hunk(s))", hunks
+
+    # Optional git merge-file path with automatic pure-Python fallback if git binary unavailable
+    prim_lf = primary_bytes.replace(b"\r\n", b"\n")
+    base_lf = base_bytes.replace(b"\r\n", b"\n")
+    br_lf = branch_bytes.replace(b"\r\n", b"\n")
+    primary_uses_crlf = b"\r\n" in primary_bytes
+    if prim_lf == base_lf:
+        out_b = br_lf.replace(b"\n", b"\r\n") if primary_uses_crlf else branch_bytes
+        return True, out_b, "fast_path_eol", []
+    if prim_lf == br_lf:
+        return True, primary_bytes, "already_converged_eol", []
+    try:
+        rc, merged, err = _git_merge_file_3way(prim_lf, base_lf, br_lf, rel_path)
+    except Exception:
+        ok_py, merged_b, hunks = _py_merge_3way_lines(base_bytes, primary_bytes, branch_bytes, rel_path)
+        if ok_py:
+            return True, merged_b, "3way_clean_py_fallback", []
+        return False, merged_b, f"line conflict on {rel_path} ({len(hunks)} hunk(s))", hunks
+    if rc == 0:
+        if primary_uses_crlf:
+            merged = merged.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+        return True, merged, "3way_clean", []
+    _ok_py, _mb, hunks = _py_merge_3way_lines(base_bytes, primary_bytes, branch_bytes, rel_path)
+    if primary_uses_crlf:
+        merged = merged.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+    return False, merged, f"line conflict on {rel_path} (git merge-file rc={rc}{'; ' + err if err else ''})", hunks
+
+
 def _resolve_3way_file(
     rel_path: str,
     primary_bytes: bytes | None,
     base_bytes: bytes | None,
     branch_bytes: bytes | None,
 ) -> tuple[bool, bytes | None, str]:
-    """3-way resolve a single file (CRLF/LF-safe for text, byte-exact for binaries).
+    """Backward-compatible 3-tuple wrapper around `_resolve_3way_file_detailed`."""
+    ok, res_b, detail, _hunks = _resolve_3way_file_detailed(
+        rel_path, primary_bytes, base_bytes, branch_bytes, use_py_merge=True
+    )
+    return ok, (res_b if ok else None), detail
 
-    Returns (ok, resolved_bytes_or_None_for_delete, detail_msg).
+
+# -------------------- Gate 1.5 Pre-Merge AST / Syntax Validation --------------------
+
+_GATE15_TS_EXT_LANG: dict[str, str] = {
+    ".java": "java",
+    ".rs": "rust",
+    ".ts": "typescript",
+    ".tsx": "tsx",
+    ".js": "javascript",
+    ".jsx": "javascript",
+    ".mjs": "javascript",
+    ".cjs": "javascript",
+    ".c": "c",
+    ".h": "cpp",
+    ".cc": "cpp",
+    ".cpp": "cpp",
+    ".cxx": "cpp",
+    ".hpp": "cpp",
+    ".hh": "cpp",
+    ".cs": "c_sharp",
+    ".go": "go",
+    ".kt": "kotlin",
+    ".kts": "kotlin",
+    ".lua": "lua",
+    ".glsl": "glsl",
+    ".vert": "glsl",
+    ".frag": "glsl",
+    ".comp": "glsl",
+    ".vsh": "glsl",
+    ".fsh": "glsl",
+    ".wgsl": "wgsl",
+}
+
+
+def _ts_count_syntax_errors(parser: Any, raw_bytes: bytes) -> tuple[int, int]:
+    """Return (error_node_count, first_error_1based_line) for Tree-sitter parsed bytes."""
+    tree = parser.parse(raw_bytes)
+    root = tree.root_node
+    if not getattr(root, "has_error", False):
+        return 0, 0
+    err_cnt = 0
+    first_ln = 0
+    stack = [root]
+    while stack:
+        nd = stack.pop()
+        if not getattr(nd, "has_error", False) and not getattr(nd, "is_missing", False):
+            continue
+        is_err = bool(getattr(nd, "is_error", False) or getattr(nd, "type", "") == "ERROR" or getattr(nd, "is_missing", False))
+        if is_err:
+            err_cnt += 1
+            ln = int(nd.start_point[0]) + 1
+            if first_ln == 0 or ln < first_ln:
+                first_ln = ln
+            continue
+        children = getattr(nd, "children", None)
+        if children:
+            for ch in reversed(children):
+                if getattr(ch, "has_error", False) or getattr(ch, "is_missing", False):
+                    stack.append(ch)
+    if err_cnt == 0 and getattr(root, "has_error", False):
+        err_cnt = 1
+        first_ln = int(root.start_point[0]) + 1
+    return err_cnt, first_ln
+
+
+_C_LIKE_FALLBACK_LANGS: frozenset[str] = frozenset({
+    "java", "rust", "typescript", "tsx", "javascript", "c", "cpp", "c_sharp", "go", "kotlin", "glsl", "wgsl",
+})
+_EMPTY_ASSIGN_SEMI_RE = re.compile(r"(?<![=!<>])=\s*;")
+_JS_REGEX_PREFIX_WORDS: frozenset[str] = frozenset({
+    "return", "case", "throw", "else", "do", "in", "of", "instanceof",
+    "typeof", "void", "delete", "new", "yield", "await", "export", "default", "extends",
+})
+_JS_CTRL_PAREN_WORDS: frozenset[str] = frozenset({"if", "while", "for", "with"})
+_CPP_RAW_PREFIXES: frozenset[str] = frozenset({"", "L", "u", "U", "u8"})
+_CPP_RAW_DELIM_FORBIDDEN: frozenset[str] = frozenset(" ()\\\t\r\n\v\f")
+
+
+def _scan_js_regex_end(text: str, start: int, line_end: int) -> int:
+    """Return end index (after optional flags) of a JS/TS regex literal starting at `start`, or -1."""
+    # Pass 1: ECMAScript `[...]` character-class aware scan (handles `/[/"{]/g`).
+    j = start + 1
+    in_cls = False
+    while j < line_end:
+        c = text[j]
+        if c == "\\":
+            if j + 1 >= line_end:
+                break
+            j += 2
+            continue
+        if c == "[" and not in_cls:
+            in_cls = True
+            j += 1
+            continue
+        if c == "]" and in_cls:
+            in_cls = False
+            j += 1
+            continue
+        if c == "/" and not in_cls:
+            if j + 1 < line_end and text[j + 1] == ">":
+                return -1
+            k = j + 1
+            while k < line_end and text[k].isalpha():
+                k += 1
+            return k
+        j += 1
+
+    # Pass 2: Fallback if `[` remained unclosed before closing `/` on the same line (e.g. `/"unmatched {[/`).
+    if in_cls:
+        j = start + 1
+        while j < line_end:
+            c = text[j]
+            if c == "\\":
+                if j + 1 >= line_end:
+                    break
+                j += 2
+                continue
+            if c == "/":
+                if j + 1 < line_end and text[j + 1] == ">":
+                    return -1
+                k = j + 1
+                while k < line_end and text[k].isalpha():
+                    k += 1
+                return k
+            j += 1
+    return -1
+
+
+def _fallback_c_like_syntax_errors(raw_bytes: bytes | str, ts_lang: str) -> tuple[int, int]:
+    """Zero-dep fallback syntax error counter for brace-delimited langs when Tree-sitter is unavailable."""
+    if isinstance(raw_bytes, str):
+        text = raw_bytes
+    else:
+        text = raw_bytes.decode("utf-8", errors="replace")
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    n = len(text)
+
+    is_js_like = ts_lang in ("javascript", "typescript", "tsx")
+    allow_sq_str = is_js_like
+    allow_triple_q = ts_lang in ("java", "kotlin", "c_sharp")
+    triple_q_escapes = ts_lang == "java"
+    allow_backtick_tpl = is_js_like
+    allow_backtick_raw = ts_lang == "go"
+    allow_cs_verbatim = ts_lang == "c_sharp"
+    allow_rust_raw = ts_lang == "rust"
+    allow_cpp_raw = ts_lang == "cpp"
+    allow_multiline_dq = ts_lang == "rust"
+    allow_bs_nl_cont = ts_lang in ("c", "cpp", "glsl", "javascript", "typescript", "tsx", "rust")
+    nest_blk = ts_lang in ("rust", "kotlin", "wgsl")
+
+    blk_depth = 0
+    blk_start_ln = 0
+    str_mode = ""  # "", "q", "triple_q", "tpl", "go_raw", "cs_verbatim", "raw_delim"
+    quote_ch = ""
+    triple_q_count = 3
+    raw_close_delim = ""
+    str_start_ln = 0
+
+    stack: list[tuple[str, int, bool]] = []
+    pairs = {"{": "}", "(": ")", "[": "]"}
+    closers = {"}": "{", ")": "(", "]": "["}
+    err_cnt = 0
+    first_ln = 0
+
+    ln_no = 1
+    line_code: list[str] = []
+    regex_allowed = True
+    last_word = ""
+
+    def _record_err(line_num: int) -> None:
+        nonlocal err_cnt, first_ln
+        err_cnt += 1
+        if first_ln == 0:
+            first_ln = line_num
+
+    def _flush_line(line_num: int) -> None:
+        if line_code:
+            code_part = "".join(line_code)
+            if _EMPTY_ASSIGN_SEMI_RE.search(code_part):
+                _record_err(line_num)
+            line_code.clear()
+
+    i = 0
+    while i < n:
+        ch = text[i]
+
+        if blk_depth > 0:
+            if ch == "\n":
+                _flush_line(ln_no)
+                ln_no += 1
+                i += 1
+                continue
+            if nest_blk and ch == "/" and i + 1 < n and text[i + 1] == "*":
+                blk_depth += 1
+                i += 2
+                continue
+            if ch == "*" and i + 1 < n and text[i + 1] == "/":
+                blk_depth -= 1
+                i += 2
+                continue
+            i += 1
+            continue
+
+        if str_mode == "q":
+            if ch == "\\" and i + 1 < n:
+                if text[i + 1] == "\n":
+                    if allow_bs_nl_cont:
+                        _flush_line(ln_no)
+                        ln_no += 1
+                        i += 2
+                        continue
+                    _record_err(ln_no)
+                    str_mode = ""
+                    _flush_line(ln_no)
+                    ln_no += 1
+                    i += 2
+                    continue
+                i += 2
+                continue
+            if ch == "\n":
+                if allow_multiline_dq and quote_ch == '"':
+                    _flush_line(ln_no)
+                    ln_no += 1
+                    i += 1
+                    continue
+                _record_err(ln_no)
+                str_mode = ""
+                _flush_line(ln_no)
+                ln_no += 1
+                i += 1
+                continue
+            if ch == quote_ch:
+                str_mode = ""
+                line_code.append("S")
+                regex_allowed = False
+                last_word = ""
+                i += 1
+                continue
+            i += 1
+            continue
+
+        if str_mode == "triple_q":
+            if triple_q_escapes and ch == "\\" and i + 1 < n:
+                if text[i + 1] == "\n":
+                    _flush_line(ln_no)
+                    ln_no += 1
+                i += 2
+                continue
+            if ch == "\n":
+                _flush_line(ln_no)
+                ln_no += 1
+                i += 1
+                continue
+            if ch == '"' and text[i : i + triple_q_count] == ('"' * triple_q_count):
+                if ts_lang == "kotlin" and i + triple_q_count < n and text[i + triple_q_count] == '"':
+                    i += 1
+                    continue
+                str_mode = ""
+                line_code.append("S")
+                regex_allowed = False
+                last_word = ""
+                i += triple_q_count
+                continue
+            i += 1
+            continue
+
+        if str_mode == "tpl":
+            if ch == "\\" and i + 1 < n:
+                if text[i + 1] == "\n":
+                    _flush_line(ln_no)
+                    ln_no += 1
+                i += 2
+                continue
+            if ch == "\n":
+                _flush_line(ln_no)
+                ln_no += 1
+                i += 1
+                continue
+            if ch == "$" and i + 1 < n and text[i + 1] == "{":
+                str_mode = ""
+                stack.append(("${", ln_no, False))
+                line_code.append("{")
+                regex_allowed = True
+                last_word = ""
+                i += 2
+                continue
+            if ch == "`":
+                str_mode = ""
+                line_code.append("S")
+                regex_allowed = False
+                last_word = ""
+                i += 1
+                continue
+            i += 1
+            continue
+
+        if str_mode == "go_raw":
+            if ch == "\n":
+                _flush_line(ln_no)
+                ln_no += 1
+                i += 1
+                continue
+            if ch == "`":
+                str_mode = ""
+                line_code.append("S")
+                regex_allowed = False
+                last_word = ""
+                i += 1
+                continue
+            i += 1
+            continue
+
+        if str_mode == "cs_verbatim":
+            if ch == "\n":
+                _flush_line(ln_no)
+                ln_no += 1
+                i += 1
+                continue
+            if ch == '"':
+                if i + 1 < n and text[i + 1] == '"':
+                    i += 2
+                    continue
+                str_mode = ""
+                line_code.append("S")
+                regex_allowed = False
+                last_word = ""
+                i += 1
+                continue
+            i += 1
+            continue
+
+        if str_mode == "raw_delim":
+            if ch == "\n":
+                _flush_line(ln_no)
+                ln_no += 1
+                i += 1
+                continue
+            if ch == raw_close_delim[0] and text.startswith(raw_close_delim, i):
+                str_mode = ""
+                line_code.append("S")
+                regex_allowed = False
+                last_word = ""
+                i += len(raw_close_delim)
+                continue
+            i += 1
+            continue
+
+        # Normal code mode
+        if ch == "\n":
+            _flush_line(ln_no)
+            ln_no += 1
+            i += 1
+            continue
+        if ch in (" ", "\t", "\f", "\v"):
+            line_code.append(ch)
+            i += 1
+            continue
+
+        if ch == "/":
+            if i + 1 < n and text[i + 1] == "/":
+                nl = text.find("\n", i + 2)
+                i = n if nl == -1 else nl
+                continue
+            if i + 1 < n and text[i + 1] == "*":
+                blk_depth = 1
+                blk_start_ln = ln_no
+                i += 2
+                continue
+            if is_js_like and regex_allowed and not (i > 0 and text[i - 1] == "<"):
+                nl = text.find("\n", i + 1)
+                line_end = n if nl == -1 else nl
+                rx_end = _scan_js_regex_end(text, i, line_end)
+                if rx_end != -1:
+                    line_code.append("S")
+                    regex_allowed = False
+                    last_word = ""
+                    i = rx_end
+                    continue
+            line_code.append("/")
+            regex_allowed = True
+            last_word = ""
+            i += 1
+            continue
+
+        if allow_cs_verbatim and ch == "@":
+            if i + 1 < n and text[i + 1] == '"':
+                str_mode = "cs_verbatim"
+                str_start_ln = ln_no
+                line_code.append("S")
+                regex_allowed = False
+                last_word = ""
+                i += 2
+                continue
+            if i + 2 < n and text[i + 1] == "$" and text[i + 2] == '"':
+                str_mode = "cs_verbatim"
+                str_start_ln = ln_no
+                line_code.append("S")
+                regex_allowed = False
+                last_word = ""
+                i += 3
+                continue
+
+        if allow_triple_q and ch == '"' and i + 2 < n and text[i + 1] == '"' and text[i + 2] == '"':
+            if ts_lang == "c_sharp":
+                q_cnt = 3
+                while i + q_cnt < n and text[i + q_cnt] == '"':
+                    q_cnt += 1
+                triple_q_count = q_cnt
+            else:
+                triple_q_count = 3
+            str_mode = "triple_q"
+            str_start_ln = ln_no
+            line_code.append("S")
+            regex_allowed = False
+            last_word = ""
+            i += triple_q_count
+            continue
+
+        if ch == '"':
+            str_mode = "q"
+            quote_ch = '"'
+            str_start_ln = ln_no
+            line_code.append("S")
+            regex_allowed = False
+            last_word = ""
+            i += 1
+            continue
+
+        if ch == "`":
+            if allow_backtick_tpl:
+                str_mode = "tpl"
+                str_start_ln = ln_no
+                line_code.append("S")
+                regex_allowed = False
+                last_word = ""
+                i += 1
+                continue
+            if allow_backtick_raw:
+                str_mode = "go_raw"
+                str_start_ln = ln_no
+                line_code.append("S")
+                regex_allowed = False
+                last_word = ""
+                i += 1
+                continue
+
+        if ch == "'":
+            if allow_sq_str:
+                str_mode = "q"
+                quote_ch = "'"
+                str_start_ln = ln_no
+                line_code.append("S")
+                regex_allowed = False
+                last_word = ""
+                i += 1
+                continue
+            # Character / rune literal in Java/C/C++/C#/Go/Rust/Kotlin (ignoring Rust lifetimes & C++14 digit seps)
+            is_cpp_sep = ts_lang in ("c", "cpp") and i > 0 and text[i - 1].isdigit()
+            if not is_cpp_sep:
+                if i + 1 < n and text[i + 1] == "\\":
+                    j = i + 2
+                    if j < n and text[j] != "\n":
+                        j += 1
+                        limit = min(n, i + 16)
+                        while j < limit and text[j] != "\n" and text[j] != "'":
+                            j += 1
+                        if j < limit and text[j] == "'":
+                            line_code.append("S")
+                            regex_allowed = False
+                            last_word = ""
+                            i = j + 1
+                            continue
+                elif i + 2 < n and text[i + 1] != "\n" and text[i + 1] != "'" and text[i + 2] == "'":
+                    line_code.append("S")
+                    regex_allowed = False
+                    last_word = ""
+                    i += 3
+                    continue
+
+        if ch.isalpha() or ch in ("_", "$"):
+            j = i + 1
+            while j < n and (text[j].isalnum() or text[j] in ("_", "$")):
+                j += 1
+            word = text[i:j]
+            if allow_rust_raw and word in ("r", "br", "cr"):
+                k = 0
+                while j + k < n and text[j + k] == "#":
+                    k += 1
+                if j + k < n and text[j + k] == '"':
+                    str_mode = "raw_delim"
+                    raw_close_delim = '"' + ("#" * k)
+                    str_start_ln = ln_no
+                    line_code.append("S")
+                    regex_allowed = False
+                    last_word = ""
+                    i = j + k + 1
+                    continue
+            if allow_cpp_raw and j < n and text[j] == '"' and word.endswith("R") and word[:-1] in _CPP_RAW_PREFIXES:
+                paren = text.find("(", j + 1, min(n, j + 18))
+                if paren != -1:
+                    delim = text[j + 1 : paren]
+                    if not any(c in _CPP_RAW_DELIM_FORBIDDEN for c in delim):
+                        str_mode = "raw_delim"
+                        raw_close_delim = ")" + delim + '"'
+                        str_start_ln = ln_no
+                        line_code.append("S")
+                        regex_allowed = False
+                        last_word = ""
+                        i = paren + 1
+                        continue
+            line_code.append(word)
+            last_word = word
+            regex_allowed = word in _JS_REGEX_PREFIX_WORDS
+            i = j
+            continue
+
+        if ch.isdigit():
+            line_code.append(ch)
+            regex_allowed = False
+            last_word = ""
+            i += 1
+            continue
+
+        if ch in pairs:
+            is_ctrl = ch == "(" and last_word in _JS_CTRL_PAREN_WORDS
+            stack.append((ch, ln_no, is_ctrl))
+            line_code.append(ch)
+            regex_allowed = True
+            last_word = ""
+            i += 1
+            continue
+
+        if ch in closers:
+            if ch == "}" and stack and stack[-1][0] == "${":
+                stack.pop()
+                str_mode = "tpl"
+                str_start_ln = ln_no
+                line_code.append("}")
+                regex_allowed = False
+                last_word = ""
+                i += 1
+                continue
+            if not stack or stack[-1][0] != closers[ch]:
+                _record_err(ln_no)
+                regex_allowed = ch == "}"
+            else:
+                _, _, was_ctrl = stack.pop()
+                if ch == "}":
+                    regex_allowed = True
+                elif ch == ")":
+                    regex_allowed = was_ctrl
+                else:
+                    regex_allowed = False
+            line_code.append(ch)
+            last_word = ""
+            i += 1
+            continue
+
+        if ch in ("+", "-") and i + 1 < n and text[i + 1] == ch:
+            line_code.append(ch + ch)
+            last_word = ""
+            i += 2
+            continue
+
+        line_code.append(ch)
+        regex_allowed = ch != "."
+        last_word = ""
+        i += 1
+
+    _flush_line(ln_no)
+    if str_mode:
+        _record_err(str_start_ln or max(1, ln_no))
+    if blk_depth > 0:
+        _record_err(blk_start_ln or max(1, ln_no))
+    if stack:
+        err_cnt += len(stack)
+        if first_ln == 0:
+            first_ln = stack[0][1]
+    return err_cnt, first_ln
+
+
+def _validate_gate15_syntax(
+    planned_ops: dict[str, tuple[str, bytes | None]],
+    base_bytes_map: dict[str, bytes | None],
+    *,
+    skip_rels: set[str] | None = None,
+) -> list[str]:
+    """Gate 1.5 Pre-Merge AST/Syntax Validation across .py/.json/.toml/.xml/.svg and Tree-sitter langs.
+
+    Returns list of diagnostic strings (`file:line: message`). Empty list means clean pass!
     """
-    if primary_bytes == base_bytes:
-        return True, branch_bytes, "fast_path"
-    if primary_bytes == branch_bytes:
-        return True, branch_bytes, "already_converged"
-    if base_bytes is None:
-        return False, None, f"add/add conflict on {rel_path}: both primary and branch created different content"
-    if branch_bytes is None:
-        return False, None, f"modify/delete conflict on {rel_path}: branch deleted file modified in primary"
-    if primary_bytes is None:
-        return False, None, f"delete/modify conflict on {rel_path}: primary deleted file modified in branch"
-    if _is_binary_bytes(primary_bytes) or _is_binary_bytes(base_bytes) or _is_binary_bytes(branch_bytes):
-        return False, None, f"binary conflict on {rel_path}: primary and branch both modified binary file"
+    errors: list[str] = []
+    skipped = skip_rels or set()
+    for rel, (op_kind, new_bytes) in sorted(planned_ops.items()):
+        if op_kind != "write" or new_bytes is None or rel in skipped:
+            continue
+        if _is_binary_bytes(new_bytes):
+            continue
+        ext = os.path.splitext(rel)[1].lower()
+        base_b = base_bytes_map.get(rel)
 
-    # Normalize CRLF -> LF before comparing/merging so Git LF blobs never clash with Windows CRLF working trees
-    prim_lf = primary_bytes.replace(b"\r\n", b"\n")
-    base_lf = base_bytes.replace(b"\r\n", b"\n")
-    br_lf = branch_bytes.replace(b"\r\n", b"\n")
-    primary_uses_crlf = b"\r\n" in primary_bytes
+        if ext in (".py", ".pyw", ".pyi"):
+            body_b = new_bytes[3:] if new_bytes.startswith(b"\xef\xbb\xbf") else new_bytes
+            try:
+                src_text = body_b.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                errors.append(f"{rel}:1: invalid UTF-8: {exc}")
+                continue
+            try:
+                ast.parse(src_text, filename=rel)
+            except SyntaxError as exc:
+                # Allow pre-existing top-level await runner scripts (e.g. ace_branch_runner.py)
+                try:
+                    compile(src_text, rel, "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
+                except SyntaxError:
+                    ln = int(exc.lineno or 1)
+                    errors.append(f"{rel}:{ln}: {exc.msg or 'SyntaxError'}")
+            continue
 
-    if prim_lf == base_lf:
-        out_b = br_lf.replace(b"\n", b"\r\n") if primary_uses_crlf else branch_bytes
-        return True, out_b, "fast_path_eol"
-    if prim_lf == br_lf:
-        return True, primary_bytes, "already_converged_eol"
+        if ext == ".json":
+            body_b = new_bytes[3:] if new_bytes.startswith(b"\xef\xbb\xbf") else new_bytes
+            try:
+                json.loads(body_b.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                ln = int(getattr(exc, "lineno", 1) or 1)
+                errors.append(f"{rel}:{ln}: invalid JSON: {exc}")
+            continue
 
-    rc, merged, err = _git_merge_file_3way(prim_lf, base_lf, br_lf, rel_path)
-    if rc == 0:
-        if primary_uses_crlf:
-            merged = merged.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
-        return True, merged, "3way_clean"
-    return False, None, f"line conflict on {rel_path} (git merge-file rc={rc}{'; ' + err if err else ''})"
+        if ext == ".toml" and tomllib is not None:
+            try:
+                tomllib.loads(new_bytes.decode("utf-8"))
+            except (UnicodeDecodeError, Exception) as exc:
+                errors.append(f"{rel}:1: invalid TOML: {exc}")
+            continue
+
+        if ext in (".xml", ".svg"):
+            body_b = new_bytes[3:] if new_bytes.startswith(b"\xef\xbb\xbf") else new_bytes
+            try:
+                ET.fromstring(body_b)
+            except ET.ParseError as exc:
+                ln = int(exc.position[0]) if getattr(exc, "position", None) else 1
+                errors.append(f"{rel}:{ln}: invalid XML: {exc}")
+            continue
+
+        ts_lang = _GATE15_TS_EXT_LANG.get(ext)
+        if ts_lang:
+            parser = ace_common.get_ts_parser(ts_lang)
+            if parser is not None:
+                try:
+                    merged_errs, first_ln = _ts_count_syntax_errors(parser, new_bytes)
+                    if merged_errs > 0:
+                        base_errs = 0
+                        if base_b is not None and not _is_binary_bytes(base_b):
+                            base_errs, _ = _ts_count_syntax_errors(parser, base_b)
+                        if merged_errs > base_errs:
+                            errors.append(
+                                f"{rel}:{first_ln or 1}: AST syntax error ({ts_lang}: {merged_errs} error node(s) vs {base_errs} in base)"
+                            )
+                except Exception:
+                    pass
+            elif ts_lang in _C_LIKE_FALLBACK_LANGS:
+                merged_errs, first_ln = _fallback_c_like_syntax_errors(new_bytes, ts_lang)
+                if merged_errs > 0:
+                    base_errs = 0
+                    if base_b is not None and not _is_binary_bytes(base_b):
+                        base_errs, _ = _fallback_c_like_syntax_errors(base_b, ts_lang)
+                    if merged_errs > base_errs:
+                        errors.append(
+                            f"{rel}:{first_ln or 1}: syntax error ({ts_lang} fallback: {merged_errs} error(s) vs {base_errs} in base)"
+                        )
+    return errors
+
+
+def _flush_active_state_pool_if_open() -> None:
+    """Flush BufferedAceStatePool for current state DB ONLY if one is already open (never opens a new handle)."""
+    try:
+        key = norm_path_key(str(_resolve_state_db()))
+        with ace_common._STATE_POOLS_LOCK:
+            pool = ace_common._STATE_POOLS.get(key)
+        if pool is not None and not getattr(pool, "_closed", True):
+            pool.flush()
+    except Exception:
+        pass
 
 
 # -------------------- CoW File Staging --------------------
@@ -723,7 +1632,16 @@ def auto_stage_cow_file(branch_id: str, abs_path: str) -> tuple[bool, str, str]:
     bid = str(branch_id or "").strip()
     if not bid:
         return False, "", "empty branch_id"
-    target_abs = _clean_path_arg(abs_path)
+    raw_in = str(abs_path or "").strip()
+    if raw_in.startswith("file:///"):
+        from urllib.parse import unquote
+        raw_in = unquote(raw_in[8:]).replace("/", os.sep)
+    ok_safe, safe_why = validate_safe_rel_or_abs_path(raw_in, allow_abs=True, reject_tilde=True)
+    if not ok_safe:
+        return False, "", f"SEC-6/7 unsafe path blocked ({safe_why}): {abs_path!r}"
+    if raw_in.endswith(("/", "\\")):
+        return False, "", f"SEC-9 trailing-slash file path blocked: {abs_path!r}"
+    target_abs = _clean_path_arg(raw_in)
     if not target_abs:
         return False, "", "empty path"
 
@@ -759,12 +1677,14 @@ def auto_stage_cow_file(branch_id: str, abs_path: str) -> tuple[bool, str, str]:
         norm_jail = norm_path_key(f_jail)
 
         if _is_subpath(norm_target, norm_jail):
+            rel_in_jail = _safe_relpath_posix(target_abs, f_jail)
+            if not rel_in_jail:
+                return False, "", f"SEC-7 disallowed path inside jail_root: {target_abs}"
             if f_iso == "git_worktree":
                 return True, target_abs, "already inside git worktree jail"
-            rel_in_jail = _safe_relpath_posix(target_abs, f_jail)
-            if rel_in_jail and _is_ignored_bytecode_path(rel_in_jail):
+            if _is_ignored_bytecode_path(rel_in_jail):
                 return True, target_abs, f"ignored bytecode inside CoW jail: {rel_in_jail}"
-            if rel_in_jail and rel_in_jail in _load_staged_map(f_staged_json):
+            if rel_in_jail in _load_staged_map(f_staged_json):
                 return True, target_abs, f"ready inside CoW jail: {rel_in_jail}"
         elif _is_subpath(norm_target, norm_repo):
             rel_fast = _safe_relpath_posix(target_abs, f_repo)
@@ -808,13 +1728,13 @@ def auto_stage_cow_file(branch_id: str, abs_path: str) -> tuple[bool, str, str]:
 
         # Case 1: Target is already inside jail_root
         if _is_subpath(norm_target, norm_jail):
-            if isolation_kind == "git_worktree":
-                con.execute("COMMIT")
-                return True, target_abs, "already inside git worktree jail"
             rel_in_jail = _safe_relpath_posix(target_abs, jail_root)
             if not rel_in_jail:
                 con.execute("ROLLBACK")
                 return False, "", f"invalid path inside jail_root: {target_abs}"
+            if isolation_kind == "git_worktree":
+                con.execute("COMMIT")
+                return True, target_abs, "already inside git worktree jail"
             if _is_ignored_bytecode_path(rel_in_jail):
                 con.execute("COMMIT")
                 return True, target_abs, f"ignored bytecode inside CoW jail: {rel_in_jail}"
@@ -1118,6 +2038,11 @@ def create_branch(
                     tf_s = str(tf or "").strip()
                     if not tf_s:
                         continue
+                    ok_tf, why_tf = validate_safe_rel_or_abs_path(tf_s, allow_abs=True, reject_tilde=True)
+                    if not ok_tf:
+                        raise PermissionError(f"SEC-6/7 invalid target_file ({why_tf}): {tf_s!r}")
+                    if tf_s.endswith(("/", "\\")):
+                        raise PermissionError(f"SEC-6/7 invalid target_file (trailing_slash): {tf_s!r}")
                     abs_tf = _clean_path_arg(tf_s) if os.path.isabs(tf_s) else os.path.abspath(os.path.join(actual_root, tf_s))
                     rel = _safe_relpath_posix(abs_tf, actual_root)
                     if rel and not _is_ignored_bytecode_path(rel) and rel not in files_to_stage:
@@ -1907,6 +2832,10 @@ def parse_and_validate_isolated_argv(
             if not allow_go_pkg:
                 return False, [], "parent-directory traversal ('..') is blocked in isolated command"
         if "~" in arg:
+            if has_tilde_prefix(arg):
+                return False, [], f"SEC-6 tilde path prefix '{arg[:60]}' is forbidden in isolated command"
+            if "=" in arg and has_tilde_prefix(arg.split("=", 1)[1]):
+                return False, [], f"SEC-6 tilde path prefix in flag '{arg[:60]}' is forbidden in isolated command"
             allow_dotnet_tilde = (
                 is_dotnet_exe
                 and (
@@ -3094,13 +4023,25 @@ def merge_branch(
     *,
     verify_cmd: str = "",
     timeout: float = 180.0,
+    conflict_mode: str = "fail",
 ) -> dict[str, Any]:
-    """Run the 6-Gate Deterministic 0-Token Merge Gate on `branch_id`.
+    """Run the 6-Gate Deterministic 0-Token Merge Gate (with pure-Python 3-way merge & Gate 1.5 AST syntax gate).
 
+    `conflict_mode`:
+      - `"fail"` (default): atomic abort at Gate 1 with structured conflict hunks (`0` primary files modified).
+      - `"markers"`: write standard `<<<<<<<`/`=======`/`>>>>>>>` markers for text conflicts (binary/delete conflicts still abort safely).
     When `verify_cmd` is non-empty, executes fail-closed `run_branch_verify` first
     and executes Gate-4 atomic merge ONLY on pass (`verify_rc == 0`).
     """
     t0 = time.perf_counter()
+    cmode = str(conflict_mode or "fail").strip().lower()
+    if cmode not in ("fail", "markers"):
+        return {
+            "ok": False,
+            "gate": 0,
+            "branch_id": branch_id,
+            "error": f"invalid conflict_mode '{conflict_mode}' (expected 'fail' or 'markers')",
+        }
     row = get_branch(branch_id)
     if not row:
         return {"ok": False, "gate": 0, "branch_id": branch_id, "error": f"branch not found: {branch_id}"}
@@ -3175,7 +4116,10 @@ def merge_branch(
     # ---------- GATE 1: 3-Way Conflict & Drift Check ----------
     # Planned operations: rel -> ("write", bytes) | ("delete", None)
     planned_ops: dict[str, tuple[str, bytes | None]] = {}
-    conflicts: list[dict[str, str]] = []
+    base_bytes_map: dict[str, bytes | None] = {}
+    conflicts: list[dict[str, Any]] = []
+    marker_conflicts: list[dict[str, Any]] = []
+    marker_conflict_files: set[str] = set()
     merge_strategy = ""
     did_3way_drift = False
 
@@ -3188,8 +4132,8 @@ def merge_branch(
             tree_oid, _, _ = _git_wt_snapshot_tree(jail_root, base_oid, tmp_idx)
 
         primary_status = _git_status_entries(repo_root)
-        if not primary_status and not git_meta.get("was_dirty"):
-            # Clean Git repo -> native `git merge-tree --write-tree`
+        if not primary_status and not git_meta.get("was_dirty") and cmode == "fail":
+            # Clean Git repo -> native `git merge-tree --write-tree` (falls back to pure-Python 3-way if git unavailable)
             merge_strategy = "git_merge_tree"
             head_proc = _run_git(["-C", repo_root, "rev-parse", "HEAD"], timeout=10.0)
             cur_head = head_proc.stdout.decode("utf-8", errors="replace").strip() if head_proc.returncode == 0 else ""
@@ -3219,7 +4163,7 @@ def merge_branch(
             )
             if mt_proc.returncode != 0:
                 mt_out = _decode_text_lossless(mt_proc.stdout + mt_proc.stderr).strip()
-                conflicts.append({"file": "<merge-tree>", "reason": mt_out[:1200]})
+                conflicts.append({"file": "<merge-tree>", "reason": mt_out[:1200], "hunks": []})
             else:
                 merged_tree = mt_proc.stdout.decode("utf-8", errors="replace").splitlines()[0].strip()
                 ns_proc = _run_git(
@@ -3247,9 +4191,10 @@ def merge_branch(
                         if blob is None:
                             return {"ok": False, "gate": 1, "branch_id": branch_id, "error": f"missing merged blob: {rel}"}
                         planned_ops[rel] = ("write", blob)
+                        base_bytes_map[rel] = _git_blob_at(repo_root, base_oid, rel)
         else:
-            # Dirty Git repo -> per-changed-file 3-way merge using `git merge-file -p`
-            merge_strategy = "git_dirty_3way_merge_file"
+            # Dirty Git repo (or explicit markers mode) -> per-changed-file pure-Python 3-way line merge
+            merge_strategy = "git_dirty_py_3way_merge"
             for rel in changed_files:
                 if _is_ignored_bytecode_path(rel):
                     continue
@@ -3258,11 +4203,19 @@ def merge_branch(
                 branch_b = wt_file.read_bytes() if wt_file.is_file() else None
                 prim_file = Path(repo_root) / rel
                 primary_b = prim_file.read_bytes() if prim_file.is_file() else None
-                ok_f, res_b, detail = _resolve_3way_file(rel, primary_b, base_b, branch_b)
+                base_bytes_map[rel] = base_b
+                ok_f, res_b, detail, hunks = _resolve_3way_file_detailed(
+                    rel, primary_b, base_b, branch_b, use_py_merge=True
+                )
                 if primary_b != base_b:
                     did_3way_drift = True
                 if not ok_f:
-                    conflicts.append({"file": rel, "reason": detail})
+                    if cmode == "markers" and res_b is not None:
+                        marker_conflicts.append({"file": rel, "reason": detail, "hunks": hunks})
+                        marker_conflict_files.add(rel)
+                        planned_ops[rel] = ("write", res_b)
+                    else:
+                        conflicts.append({"file": rel, "reason": detail, "hunks": hunks})
                 else:
                     if res_b is None:
                         planned_ops[rel] = ("delete", None)
@@ -3270,7 +4223,7 @@ def merge_branch(
                         planned_ops[rel] = ("write", res_b)
 
     elif isolation == "cow":
-        merge_strategy = "cow_git_merge_file"
+        merge_strategy = "cow_py_3way_merge"
         for rel in changed_files:
             if _is_ignored_bytecode_path(rel):
                 continue
@@ -3283,12 +4236,20 @@ def merge_branch(
             base_b = Path(base_abs).read_bytes() if existed and os.path.isfile(base_abs) else None
             branch_b = Path(stage_abs).read_bytes() if os.path.isfile(stage_abs) else None
             primary_b = Path(prim_abs).read_bytes() if os.path.isfile(prim_abs) else None
+            base_bytes_map[rel] = base_b
 
-            ok_f, res_b, detail = _resolve_3way_file(rel, primary_b, base_b, branch_b)
+            ok_f, res_b, detail, hunks = _resolve_3way_file_detailed(
+                rel, primary_b, base_b, branch_b, use_py_merge=True
+            )
             if primary_b != base_b:
                 did_3way_drift = True
             if not ok_f:
-                conflicts.append({"file": rel, "reason": detail})
+                if cmode == "markers" and res_b is not None:
+                    marker_conflicts.append({"file": rel, "reason": detail, "hunks": hunks})
+                    marker_conflict_files.add(rel)
+                    planned_ops[rel] = ("write", res_b)
+                else:
+                    conflicts.append({"file": rel, "reason": detail, "hunks": hunks})
             else:
                 if res_b is None:
                     planned_ops[rel] = ("delete", None)
@@ -3308,9 +4269,30 @@ def merge_branch(
             "branch_id": branch_id,
             "status": "conflict",
             "merge_strategy": merge_strategy,
+            "conflict_mode": cmode,
             "conflicts": conflicts,
             "error": f"merge conflict in {len(conflicts)} file(s)",
         }
+
+    # ---------- GATE 1.5: Pre-Merge AST / Syntax Validation ----------
+    if not force:
+        syntax_errors = _validate_gate15_syntax(
+            planned_ops,
+            base_bytes_map,
+            skip_rels=marker_conflict_files,
+        )
+        if syntax_errors:
+            return {
+                "ok": False,
+                "gate": 1.5,
+                "branch_id": branch_id,
+                "merge_strategy": merge_strategy,
+                "syntax_errors": syntax_errors,
+                "error": (
+                    f"Gate 1.5 AST/syntax validation failed on {len(syntax_errors)} file(s): "
+                    + "; ".join(syntax_errors[:4])
+                ),
+            }
 
     # ---------- GATE 3: Verification (`verify_cmd`, bound to exact current patch hash + drift check) ----------
     explicit_verify = str(verify_cmd or "").strip()
@@ -3398,7 +4380,13 @@ def merge_branch(
     _rmtree_force(revert_dir)
     revert_dir.mkdir(parents=True, exist_ok=True)
 
-    revert_manifest: dict[str, Any] = {"repo_root": repo_root, "merged_at": time.time(), "files": {}}
+    revert_manifest: dict[str, Any] = {
+        "repo_root": repo_root,
+        "merged_at": time.time(),
+        "conflict_mode": cmode,
+        "has_conflict_markers": bool(marker_conflicts),
+        "files": {},
+    }
     revert_diff_chunks: list[str] = []
 
     for rel, (op_kind, new_bytes) in sorted(planned_ops.items()):
@@ -3469,31 +4457,40 @@ def merge_branch(
             "error": f"atomic apply failed and rolled back cleanly: {exc}",
         }
 
-    # ---------- GATE 5: Persist `status='merged'` + Mandatory `file_mutations` Sync ----------
+    # ---------- GATE 5: Persist `status='merged'` (or `'conflict'` with markers) + Mandatory `file_mutations` & Watcher Sync ----------
+    final_branch_status = "conflict" if marker_conflicts else "merged"
     staged_map[_META_REVERT_KEY] = revert_manifest
     con = _open_branch_db(init_schema=True)
     try:
         con.execute("BEGIN IMMEDIATE")
         con.execute(
-            "UPDATE ace_branches SET status='merged', revert_diff=?, staged_files_json=?, updated_at=? "
+            "UPDATE ace_branches SET status=?, revert_diff=?, staged_files_json=?, updated_at=? "
             "WHERE branch_id=?",
-            (revert_diff, json.dumps(staged_map, ensure_ascii=False), time.time(), branch_id),
+            (final_branch_status, revert_diff, json.dumps(staged_map, ensure_ascii=False), time.time(), branch_id),
         )
         mut_count = _record_file_mutations(con, mutated_abs_paths, cid=row["root_cid"] or branch_id)
         con.execute("COMMIT")
     finally:
         con.close()
 
+    try:
+        ace_common.notify_repo_paths_changed(repo_root, applied_rels)
+    except Exception:
+        pass
+    _flush_active_state_pool_if_open()
+
     # ---------- GATE 6: Cleanup Temporary Worktree / CoW Stage (Keep `revert/`!) ----------
     cleaned = False
     if cleanup_workspace:
         cleaned = _cleanup_branch_temp_dirs(row, keep_revert=True)
 
-    return {
+    result_payload: dict[str, Any] = {
         "ok": True,
         "branch_id": branch_id,
-        "status": "merged",
+        "status": final_branch_status,
         "merge_strategy": merge_strategy,
+        "conflict_mode": cmode,
+        "has_conflict_markers": bool(marker_conflicts),
         "merged_files": applied_rels,
         "mutations_recorded": mut_count,
         "diff_stat": diff_info["diff_stat"],
@@ -3501,6 +4498,9 @@ def merge_branch(
         "cleaned_workspace": cleaned,
         "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
     }
+    if marker_conflicts:
+        result_payload["conflicts"] = marker_conflicts
+    return result_payload
 
 
 def _cleanup_branch_temp_dirs(row: dict[str, Any], keep_revert: bool = True) -> bool:
@@ -3509,6 +4509,18 @@ def _cleanup_branch_temp_dirs(row: dict[str, Any], keep_revert: bool = True) -> 
     isolation = row["isolation_kind"]
     jail_root = row["jail_root"]
     branch_dir = ACE_BRANCHES_DIR / bid
+
+    # Release any Win32RepoWatcher / HotRepoCacheRegistry handles before rmtree (0 WinError 32!)
+    for p_rel in (jail_root, str(branch_dir)):
+        if p_rel:
+            try:
+                ace_common.release_repo_watcher(p_rel)
+            except Exception:
+                pass
+            try:
+                ace_common.get_hot_repo_registry().invalidate(p_rel)
+            except Exception:
+                pass
 
     if isolation == "git_worktree" and jail_root and os.path.exists(jail_root):
         proc = _run_git(["-C", repo_root, "worktree", "remove", "--force", jail_root], timeout=30.0)
@@ -3519,6 +4531,10 @@ def _cleanup_branch_temp_dirs(row: dict[str, Any], keep_revert: bool = True) -> 
     for sub in ("wt", "stage", "base", "base_snap", "shadow_verify"):
         sub_p = branch_dir / sub
         if sub_p.exists():
+            try:
+                ace_common.release_repo_watcher(sub_p)
+            except Exception:
+                pass
             _rmtree_force(sub_p)
 
     if not keep_revert and branch_dir.exists():
@@ -3529,18 +4545,11 @@ def _cleanup_branch_temp_dirs(row: dict[str, Any], keep_revert: bool = True) -> 
 # -------------------- Revert & Abandon --------------------
 
 def revert_branch(branch_id: str, force: bool = False) -> dict[str, Any]:
-    """Revert a merged branch using its saved revert manifest/backup (or revert_diff) and sync file_mutations."""
+    """Revert a merged branch (or a conflict_mode='markers' branch with saved revert manifest/diff) and sync file_mutations."""
     t0 = time.perf_counter()
     row = get_branch(branch_id)
     if not row:
         return {"ok": False, "branch_id": branch_id, "error": f"branch not found: {branch_id}"}
-    if row["status"] != "merged":
-        return {
-            "ok": False,
-            "branch_id": branch_id,
-            "status": row["status"],
-            "error": f"only 'merged' branches can be reverted (current status='{row['status']}')",
-        }
 
     repo_root = row["repo_root"]
     staged_map = _load_staged_map(row["staged_files_json"])
@@ -3548,12 +4557,31 @@ def revert_branch(branch_id: str, force: bool = False) -> dict[str, Any]:
     if not isinstance(manifest, dict):
         mf_file = ACE_BRANCHES_DIR / branch_id / "revert" / "revert_manifest.json"
         if mf_file.is_file():
-            manifest = json.loads(mf_file.read_text(encoding="utf-8"))
+            try:
+                manifest = json.loads(mf_file.read_text(encoding="utf-8"))
+            except Exception:
+                manifest = None
+
+    has_revert_manifest = isinstance(manifest, dict) and isinstance(manifest.get("files"), dict) and bool(manifest["files"])
+    has_revert_diff = bool(row.get("revert_diff"))
+    is_revertible_conflict = row["status"] == "conflict" and (has_revert_manifest or has_revert_diff)
+
+    if row["status"] != "merged" and not is_revertible_conflict:
+        return {
+            "ok": False,
+            "branch_id": branch_id,
+            "status": row["status"],
+            "error": (
+                f"only 'merged' branches (or 'conflict' branches with saved revert manifest/diff from "
+                f"conflict_mode='markers') can be reverted (current status='{row['status']}')"
+            ),
+        }
 
     reverted_files: list[str] = []
     mutated_abs: list[str] = []
 
-    if isinstance(manifest, dict) and isinstance(manifest.get("files"), dict):
+    if has_revert_manifest:
+        assert isinstance(manifest, dict)
         files_dict = manifest["files"]
         # Drift safety check unless force=True
         if not force:
@@ -3632,6 +4660,12 @@ def revert_branch(branch_id: str, force: bool = False) -> dict[str, Any]:
         con.execute("COMMIT")
     finally:
         con.close()
+
+    try:
+        ace_common.notify_repo_paths_changed(repo_root, reverted_files)
+    except Exception:
+        pass
+    _flush_active_state_pool_if_open()
 
     return {
         "ok": True,
@@ -3960,6 +4994,11 @@ def handle_branch_tool(args: dict[str, Any], meta: dict[str, Any] | None = None)
                 p_s = str(p or "").strip()
                 if not p_s:
                     continue
+                ok_p, why_p = validate_safe_rel_or_abs_path(p_s, allow_abs=True, reject_tilde=True)
+                if not ok_p:
+                    any_err = True
+                    lines.append(f"  ERR: {p_s} -> SEC-6/7 unsafe path blocked ({why_p})")
+                    continue
                 abs_p = _clean_path_arg(p_s) if os.path.isabs(p_s) else os.path.abspath(os.path.join(row["repo_root"], p_s))
                 ok, staged_abs, msg = auto_stage_cow_file(bid, abs_p)
                 if ok:
@@ -4023,6 +5062,7 @@ def handle_branch_tool(args: dict[str, Any], meta: dict[str, Any] | None = None)
                 dry_run=bool(args.get("dry_run", False)),
                 verify_cmd=str(args.get("verify_cmd") or "").strip(),
                 timeout=float(args.get("timeout") or 180.0),
+                conflict_mode=str(args.get("conflict_mode") or "fail").strip().lower(),
             )
             if not res.get("ok"):
                 return _clamp_text("ERROR: " + json.dumps(res, ensure_ascii=False))
@@ -4063,7 +5103,7 @@ def handle_branch_tool(args: dict[str, Any], meta: dict[str, Any] | None = None)
 # -------------------- CLI Entrypoint --------------------
 
 def _cli_main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="ace_branch.py", description="AntiLimity v0.1.1 ACE Branch-and-Merge Isolation Engine")
+    parser = argparse.ArgumentParser(prog="ace_branch.py", description="AntiLimity v0.1.2 ACE Branch-and-Merge Isolation Engine")
     sub = parser.add_subparsers(dest="action", required=True)
 
     p_list = sub.add_parser("list", help="List/search branches")
@@ -4102,6 +5142,7 @@ def _cli_main(argv: list[str] | None = None) -> int:
     p_mrg.add_argument("--verify-cmd", default="")
     p_mrg.add_argument("--force", action="store_true")
     p_mrg.add_argument("--dry-run", action="store_true")
+    p_mrg.add_argument("--conflict-mode", choices=["fail", "markers"], default="fail")
 
     p_rev = sub.add_parser("revert", help="Revert a merged branch")
     p_rev.add_argument("branch_id")
@@ -4139,7 +5180,13 @@ def _cli_main(argv: list[str] | None = None) -> int:
     elif ns.action == "verify":
         call_args.update({"branch_id": ns.branch_id, "verify_cmd": ns.verify_cmd, "auto_merge": ns.auto_merge, "timeout": ns.timeout})
     elif ns.action == "merge":
-        call_args.update({"branch_id": ns.branch_id, "verify_cmd": ns.verify_cmd, "force": ns.force, "dry_run": ns.dry_run})
+        call_args.update({
+            "branch_id": ns.branch_id,
+            "verify_cmd": ns.verify_cmd,
+            "force": ns.force,
+            "dry_run": ns.dry_run,
+            "conflict_mode": ns.conflict_mode,
+        })
     elif ns.action == "revert":
         call_args.update({"branch_id": ns.branch_id, "force": ns.force})
     elif ns.action == "abandon":

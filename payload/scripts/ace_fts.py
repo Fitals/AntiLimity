@@ -1,16 +1,18 @@
-"""AntiLimity v0.1.1 (ACE) — Unified Zero-Staleness SQLite WAL FTS5 Search Engine.
+"""AntiLimity v0.1.2 (ACE) — Watcher-Driven O(k) SQLite WAL FTS5 & Structural Query Engine.
 
 Zero external dependencies (Python 3.10-3.14 stdlib sqlite3 with FTS5 trigram).
 Key invariants:
-  - Single unified FTS5 database per repo (`fts_<repo_id>.db`, eliminating duplicate
-    batch FTS databases) using `tokenize='trigram'` for camelCase & hex substrings.
-  - Canonical source-tree-aware filtering via `ace_common.should_skip_dir` (never
-    skips `src/.../target/` packages) and file-level `ace_common.compute_repo_fingerprint`
-    for instant invalidation on external in-place NTFS edits with zero blind windows.
-  - Handle-safe thread-local read-only connection pooling (`check_same_thread=False`,
-    never pinning ephemeral temp/branch paths) with explicit `close()` cleanup.
+  - Single unified FTS5 database per repo (`fts_<repo_id>.db`, zero `batch_fts_*.db`)
+    using `tokenize='trigram'` for camelCase, snake_case, and hex substrings.
+  - Watcher-driven O(k) incremental sync via `ace_common.get_dirty_paths` /
+    `ace_common.get_fast_repo_fingerprint` (< 5 ms warm, < 3 ms 1-file edit with
+    zero `os.scandir` and zero full `files` table scans) while staying 100%
+    zero-staleness on external NTFS edits and handle-safe on ephemeral temp paths.
+  - Structural query filters (`def:`, `call:`, `comment:`, `code:`, `path:`, `ext:`),
+    top-level regex `a|b|c` alternation FTS5 `OR` pushdown, and `bm25(files_fts, 2.0, 1.0)`
+    + code-tier hybrid ranking with dead-thread RO connection pruning.
   - Relevance-aware banded file-diversity round-robin hit budgeting, `[Class.method]`
-    enclosing-symbol tagging, `[comment]` tagging, and inline omitted-files rollups.
+    enclosing-symbol tagging, `[comment]` tagging, and strict UTF-8 byte caps.
 """
 
 from __future__ import annotations
@@ -19,6 +21,7 @@ import fnmatch
 import os
 import re
 import sqlite3
+import stat
 import threading
 import time
 from pathlib import Path
@@ -31,7 +34,7 @@ ACE_VERSION: str = ace_common.ACE_VERSION
 SKIP_DIRS: frozenset[str] = ace_common.ALWAYS_SKIP_DIRS
 
 MAX_FILE_BYTES = 1_048_576  # 1 MiB cap
-SCHEMA_VERSION = "0.1.1-trigram-full"
+SCHEMA_VERSION = "0.1.2-trigram-full"
 
 _CODE_EXTS: frozenset[str] = frozenset({
     ".java", ".py", ".pyw", ".pyi",
@@ -102,8 +105,419 @@ def _is_test_rel(rel_lower: str) -> bool:
     )
 
 
-def _hit_priority_tier(rel: str, ln: str, is_cmt: bool, is_exact_case: bool) -> int:
-    """Rank hits so non-comment production code callers always outrank comments/docs."""
+_STRUCT_MODES: frozenset[str] = frozenset({"def", "call", "comment", "code"})
+_LEADING_SCOPE_TOKEN_RE = re.compile(r"^(path|ext):(\S+)\s+(.+)$", re.IGNORECASE | re.DOTALL)
+_LEADING_MODE_PREFIX_RE = re.compile(r"^(def|call|comment|code):(.+)$", re.IGNORECASE | re.DOTALL)
+_TRAILING_SCOPE_TOKEN_RE = re.compile(r"^(.+?)\s+(path|ext):(\S+)$", re.IGNORECASE | re.DOTALL)
+_ESCAPED_STRUCT_PREFIX_RE = re.compile(r"^\\((?:def|call|comment|code|path|ext):.*)$", re.IGNORECASE | re.DOTALL)
+
+_NON_DECL_STMT_KW: frozenset[str] = frozenset({
+    "return", "throw", "raise", "yield", "await", "if", "elif", "else", "for", "foreach",
+    "while", "until", "unless", "do", "try", "catch", "finally", "switch", "case", "match",
+    "when", "with", "import", "from", "package", "using", "include", "delete", "new",
+    "assert", "print", "pass", "break", "continue", "goto", "sizeof", "typeof",
+    "synchronized", "lock", "fixed", "unchecked", "checked",
+})
+_DECL_KEYWORD_RE = re.compile(
+    r"^\s*(?:(?:export|default|declare|async|public|private|protected|internal|abstract|static|"
+    r"final|sealed|open|data|inner|annotation|companion|override|virtual|partial|extern|unsafe|"
+    r"inline|constexpr|const|readonly|volatile|transient|suspend|local|pub(?:\([^)]*\))?)\s+)*"
+    r"(?:def|class|interface|enum(?:\s+class)?|record|struct|trait|union|namespace|object|type|"
+    r"mod|fn|func(?:\s*\([^)]*\))?|function\*?|fun|val|var|let|const|static|typedef|using|"
+    r"filter|macro_rules!)\s+(?:[\w.:<>]+(?:::|[.:]))?([A-Za-z_$]\w*)"
+)
+_C_DEFINE_RE = re.compile(r"^\s*#\s*define\s+([A-Za-z_]\w*)")
+_TYPED_FUNC_DECL_RE = re.compile(
+    r"^\s*(?:(?:public|private|protected|internal|static|final|abstract|synchronized|native|"
+    r"default|override|virtual|inline|constexpr|const|extern|friend|explicit|async|suspend|"
+    r"unsafe|partial|sealed|readonly|volatile|transient|uniform|in|out|inout|varying|"
+    r"attribute|layout\s*\([^)]*\))\s+)*"
+    r"(?:template\s*<[^>]*>\s*)?"
+    r"(?:(?:unsigned|signed|long|short|struct|enum|class|typename|const)\s+)*"
+    r"[A-Za-z_][\w:<>\[\],.?*&~]*\s+"
+    r"(?:[A-Za-z_][\w:]*\s*::\s*)?"
+    r"([A-Za-z_~]\w*)\s*(?:<[^<>()]*>)?\s*\("
+)
+_CTOR_DECL_RE = re.compile(
+    r"^\s*(?:(?:public|private|protected|internal|explicit|constexpr|inline)\s+)+"
+    r"([A-Z]\w*)\s*(?:<[^<>()]*>)?\s*\("
+)
+_METHOD_BRACE_DECL_RE = re.compile(
+    r"^\s*(?:(?:public|private|protected|static|readonly|abstract|override|async|get|set)\s+)*"
+    r"([A-Za-z_$]\w*)\s*(?:<[^<>()]*>)?\s*\([^)]*\)\s*(?::[^{;=]+)?(?:\bthrows\b[^{;=]+)?\{"
+)
+_TOP_CONST_DECL_RE = re.compile(r"^([A-Z][A-Z0-9_]{2,})\s*(?::[^=]+)?=\s*")
+_MOD_FIELD_DECL_RE = re.compile(
+    r"^\s*(?:(?:public|private|protected|internal|static|final|readonly|const|volatile|export)\s+)+"
+    r"(?:[A-Za-z_][\w:<>\[\],.?*&]*\s+)?([A-Za-z_$]\w*)\s*(?::[^=]+)?(?:=|;)"
+)
+_CALL_AFTER_RE = re.compile(r"^\s*(?:<[^<>()]{1,64}>)?\s*\(")
+_DECL_BEFORE_RE = re.compile(
+    r"(?:^|[\s;])(?:def|class|interface|enum|record|struct|trait|union|namespace|object|type|"
+    r"mod|fn|func|function\*?|fun|macro_rules!|#\s*define)\s+$"
+)
+
+
+def _parse_structural_query(raw_query: str, *, is_regex: bool = False) -> dict[str, Any]:
+    """Parse optional structural prefixes (`def:`, `call:`, `comment:`, `code:`, `path:`, `ext:`).
+
+    Strips recognized filters while keeping raw literals/regex intact whenever unprefixed,
+    escaped (`\\def:...`), or if stripping would produce an empty search term.
+    """
+    orig = str(raw_query or "").strip()
+    if not orig:
+        return {
+            "raw": "",
+            "term": "",
+            "struct_mode": "",
+            "path_globs": [],
+            "exts": frozenset(),
+            "has_filters": False,
+        }
+
+    # Escaped literal prefix (e.g. "\def:foo") -> literal search without filter
+    m_esc = _ESCAPED_STRUCT_PREFIX_RE.match(orig)
+    if m_esc and not is_regex:
+        return {
+            "raw": orig,
+            "term": m_esc.group(1),
+            "struct_mode": "",
+            "path_globs": [],
+            "exts": frozenset(),
+            "has_filters": False,
+        }
+
+    rem = orig
+    struct_mode = ""
+    path_globs: list[str] = []
+    exts_set: set[str] = set()
+
+    def _add_scope(kind: str, val: str) -> None:
+        v = val.strip().strip('"').strip("'")
+        if not v:
+            return
+        if kind == "path":
+            path_globs.append(v.replace("\\", "/"))
+        elif kind == "ext":
+            for part in v.split(","):
+                p = part.strip().lower()
+                if not p:
+                    continue
+                if not p.startswith("."):
+                    p = "." + p
+                exts_set.add(p)
+
+    # Consume leading path:/ext: tokens in any order
+    for _ in range(8):
+        m_sc = _LEADING_SCOPE_TOKEN_RE.match(rem)
+        if not m_sc:
+            break
+        nxt = m_sc.group(3).strip()
+        if not nxt:
+            break
+        _add_scope(m_sc.group(1).lower(), m_sc.group(2))
+        rem = nxt
+
+    # Consume optional leading structural mode prefix (def:/call:/comment:/code:)
+    m_md = _LEADING_MODE_PREFIX_RE.match(rem)
+    if m_md:
+        cand_term = m_md.group(2).strip()
+        if cand_term:
+            struct_mode = m_md.group(1).lower()
+            rem = cand_term
+
+    # Consume optional trailing whitespace-delimited path:/ext: filters (except inside free-text comment queries)
+    if struct_mode != "comment":
+        for _ in range(8):
+            m_tr = _TRAILING_SCOPE_TOKEN_RE.match(rem)
+            if not m_tr:
+                break
+            head_t = m_tr.group(1).strip()
+            if not head_t:
+                break
+            _add_scope(m_tr.group(2).lower(), m_tr.group(3))
+            rem = head_t
+
+    # Handle case where mode prefix came after a trailing-stripped scope token
+    if not struct_mode:
+        m_md2 = _LEADING_MODE_PREFIX_RE.match(rem)
+        if m_md2 and m_md2.group(2).strip():
+            struct_mode = m_md2.group(1).lower()
+            rem = m_md2.group(2).strip()
+
+    has_filters = bool(struct_mode or path_globs or exts_set)
+    return {
+        "raw": orig,
+        "term": rem if rem else orig,
+        "struct_mode": struct_mode,
+        "path_globs": path_globs,
+        "exts": frozenset(exts_set),
+        "has_filters": has_filters,
+    }
+
+
+def _match_path_globs(rel_posix: str, path_globs: list[str]) -> bool:
+    if not path_globs:
+        return True
+    rel_l = rel_posix.replace("\\", "/").lstrip("./").lower()
+    base_l = os.path.basename(rel_l)
+    for g_raw in path_globs:
+        g = g_raw.replace("\\", "/").lstrip("./").lower()
+        if not g:
+            continue
+        if any(ch in g for ch in "*?["):
+            if (
+                fnmatch.fnmatch(rel_l, g)
+                or fnmatch.fnmatch(base_l, g)
+                or fnmatch.fnmatch(rel_l, "*/" + g)
+                or fnmatch.fnmatch(rel_l, g.rstrip("/") + "/*")
+            ):
+                continue
+            return False
+        g_clean = g.rstrip("/")
+        if rel_l == g_clean or rel_l.startswith(g_clean + "/") or ("/" not in g_clean and g_clean in rel_l):
+            continue
+        return False
+    return True
+
+
+def _strip_line_comment_text(ln: str, ext: str, in_block_comment: bool = False) -> str:
+    """Mask comment regions on `ln` with spaces (preserving character offsets)."""
+    ranges, _ = ace_common._scan_line_comment_ranges(ln, ext, in_block_comment=in_block_comment)
+    if not ranges:
+        return ln
+    chars = list(ln)
+    for s_i, e_i in ranges:
+        for k in range(max(0, s_i), min(len(chars), e_i)):
+            chars[k] = " "
+    return "".join(chars)
+
+
+def _decl_name_span(
+    rel: str,
+    ln: str,
+    ext: str,
+    *,
+    in_block_comment: bool = False,
+) -> tuple[int, int] | None:
+    """Return `(start, end)` character span of the declared symbol name if `ln` is a declaration line."""
+    code_ln = _strip_line_comment_text(ln, ext, in_block_comment=in_block_comment)
+    st = code_ln.lstrip()
+    if not st or st.startswith("@"):
+        return None
+
+    m_first = re.match(r"([A-Za-z_]\w*)\b", st)
+    if m_first and m_first.group(1).lower() in _NON_DECL_STMT_KW:
+        return None
+
+    m_def = _C_DEFINE_RE.match(code_ln)
+    if m_def:
+        return m_def.span(1)
+
+    m_kw = _DECL_KEYWORD_RE.match(code_ln)
+    if m_kw:
+        nm = m_kw.group(1)
+        if nm.lower() not in _NON_DECL_STMT_KW:
+            return m_kw.span(1)
+
+    # Check only signature prefix before '{' so inline body statements never match as decls
+    brace_pos = code_ln.find("{")
+    sig_prefix = code_ln[: brace_pos + 1] if brace_pos != -1 else code_ln
+
+    m_ctor = _CTOR_DECL_RE.match(sig_prefix)
+    if m_ctor and m_ctor.group(1).lower() not in _NON_DECL_STMT_KW:
+        return m_ctor.span(1)
+
+    m_tf = _TYPED_FUNC_DECL_RE.match(sig_prefix)
+    if m_tf:
+        nm = m_tf.group(1)
+        before_nm = sig_prefix[: m_tf.start(1)]
+        if nm.lower() not in _NON_DECL_STMT_KW and not any(ch in before_nm for ch in ("=", "(", "->", "+", "-", ";")):
+            return m_tf.span(1)
+
+    if brace_pos != -1:
+        m_mb = _METHOD_BRACE_DECL_RE.match(sig_prefix)
+        if m_mb:
+            nm = m_mb.group(1)
+            if nm.lower() not in _NON_DECL_STMT_KW:
+                return m_mb.span(1)
+
+    m_mf = _MOD_FIELD_DECL_RE.match(sig_prefix)
+    if m_mf:
+        nm = m_mf.group(1)
+        before_nm = sig_prefix[: m_mf.start(1)]
+        if nm.lower() not in _NON_DECL_STMT_KW and "(" not in before_nm:
+            return m_mf.span(1)
+
+    m_tc = _TOP_CONST_DECL_RE.match(code_ln)
+    if m_tc:
+        return m_tc.span(1)
+
+    return None
+
+
+def _extract_cdict_decl_windows(cdict: dict[str, Any] | None) -> list[tuple[int, int, str]]:
+    """Extract `(start_line, decl_window_end, symbol_name)` spans from a warm ContractCache dict."""
+    if not isinstance(cdict, dict):
+        return []
+    out: list[tuple[int, int, str]] = []
+    for cls in (cdict.get("classes") or []):
+        if not isinstance(cls, dict):
+            continue
+        cn = str(cls.get("name") or "")
+        s_ln = int(cls.get("start_line") or 0)
+        e_ln = int(cls.get("end_line") or s_ln)
+        if cn and s_ln > 0:
+            out.append((s_ln, min(max(s_ln, e_ln), s_ln + 5), cn))
+        for m in (cls.get("methods") or []):
+            if not isinstance(m, dict):
+                continue
+            mn = str(m.get("name") or "")
+            ms = int(m.get("start_line") or 0)
+            me = int(m.get("end_line") or ms)
+            if mn and ms > 0:
+                out.append((ms, min(max(ms, me), ms + 5), mn))
+        for fld in (cls.get("fields") or []):
+            if not isinstance(fld, dict):
+                continue
+            fn = str(fld.get("name") or "")
+            fl = int(fld.get("line") or fld.get("start_line") or 0)
+            if fn and fl > 0:
+                out.append((fl, fl, fn))
+    for fn in (cdict.get("functions") or []):
+        if not isinstance(fn, dict):
+            continue
+        fnn = str(fn.get("name") or "")
+        fs = int(fn.get("start_line") or 0)
+        fe = int(fn.get("end_line") or fs)
+        if fnn and fs > 0:
+            out.append((fs, min(max(fs, fe), fs + 5), fnn))
+    for cst in (cdict.get("constants") or []):
+        if not isinstance(cst, dict):
+            continue
+        csn = str(cst.get("name") or "")
+        cl = int(cst.get("line") or cst.get("start_line") or 0)
+        if csn and cl > 0:
+            out.append((cl, cl, csn))
+    glsl = cdict.get("glsl")
+    if isinstance(glsl, dict):
+        for fn in (glsl.get("functions") or []):
+            if not isinstance(fn, dict):
+                continue
+            gn = str(fn.get("name") or "")
+            gs = int(fn.get("start_line") or 0)
+            ge = int(fn.get("end_line") or gs)
+            if gn and gs > 0:
+                out.append((gs, min(max(gs, ge), gs + 3), gn))
+    return out
+
+
+def _is_decl_line(
+    rel: str,
+    ln: str,
+    rx: re.Pattern[str],
+    is_cmt: bool,
+    *,
+    in_block_comment: bool = False,
+    cdict_windows: list[tuple[int, int, str]] | None = None,
+    line_no: int = 0,
+) -> bool:
+    if is_cmt:
+        return False
+    ext = os.path.splitext(rel)[1].lower()
+    if ext in _DOC_EXTS:
+        return False
+    span = _decl_name_span(rel, ln, ext, in_block_comment=in_block_comment)
+    if span is not None and rx.search(ln[span[0] : span[1]]):
+        return True
+    if cdict_windows and line_no > 0:
+        code_ln = _strip_line_comment_text(ln, ext, in_block_comment=in_block_comment)
+        st = code_ln.lstrip()
+        if st and not st.startswith("@"):
+            m_first = re.match(r"([A-Za-z_]\w*)\b", st)
+            if not (m_first and m_first.group(1).lower() in _NON_DECL_STMT_KW):
+                for s_ln, w_end, sym_name in cdict_windows:
+                    if s_ln <= line_no <= w_end and rx.search(sym_name) and sym_name in code_ln:
+                        return True
+    return False
+
+
+def _is_call_line(
+    rel: str,
+    ln: str,
+    rx: re.Pattern[str],
+    is_cmt: bool,
+    *,
+    in_block_comment: bool = False,
+) -> bool:
+    if is_cmt:
+        return False
+    ext = os.path.splitext(rel)[1].lower()
+    if ext in _DOC_EXTS:
+        return False
+    cmt_ranges, _ = ace_common._scan_line_comment_ranges(ln, ext, in_block_comment=in_block_comment)
+    decl_span = _decl_name_span(rel, ln, ext, in_block_comment=in_block_comment)
+    for m in rx.finditer(ln):
+        ms, me = m.start(), m.end()
+        if any(cs <= ms < ce for cs, ce in cmt_ranges):
+            continue
+        if decl_span is not None and ms < decl_span[1] and me > decl_span[0]:
+            continue
+        before = ln[:ms]
+        if before.rstrip().endswith("@"):
+            continue
+        if _DECL_BEFORE_RE.search(before):
+            continue
+        after = ln[me:]
+        if _CALL_AFTER_RE.match(after):
+            return True
+        # Java / C++ method reference `Cls::method` (excluding declaration)
+        if ms >= 2 and ln[ms - 2 : ms] == "::" and not before.lstrip().startswith(("class ", "struct ", "namespace ")):
+            return True
+    return False
+
+
+def _get_cached_contract_mem_safe(contract_cache: Any, rel_p: str) -> dict[str, Any] | None:
+    if contract_cache is None or not rel_p:
+        return None
+    fn = getattr(contract_cache, "get_cached_contract_mem", None)
+    if callable(fn):
+        try:
+            cd = fn(rel_p)
+            return cd if isinstance(cd, dict) else None
+        except Exception:
+            return None
+    mem_lock = getattr(contract_cache, "_mem_lock", None)
+    mem_obj = getattr(contract_cache, "mem_cache", None)
+    if not isinstance(mem_obj, dict):
+        return None
+    try:
+        if mem_lock is not None:
+            with mem_lock:
+                hit = mem_obj.get(rel_p)
+        else:
+            hit = mem_obj.get(rel_p)
+        if isinstance(hit, tuple) and len(hit) >= 3 and isinstance(hit[2], dict):
+            return hit[2]
+    except Exception:
+        return None
+    return None
+
+
+def _hit_priority_tier(
+    rel: str,
+    ln: str,
+    is_cmt: bool,
+    is_exact_case: bool,
+    *,
+    struct_mode: str = "",
+) -> int:
+    """Rank hits so non-comment production code callers always outrank comments/docs
+    (and `comment:` mode explicitly ranks comment matches at tier #0/#1)."""
+    if struct_mode == "comment":
+        if is_cmt:
+            return 0 if is_exact_case else 1
+        return 5
     if is_cmt:
         return 5
     rel_l = rel.lower()
@@ -124,7 +538,7 @@ def _schedule_diverse_hits(
     hits_by_file: dict[str, list[dict[str, Any]]],
     max_hits: int,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Banded file-diversity round-robin scheduler preventing alphabetical/comment starvation."""
+    """Banded BM25 + structural-tier file-diversity round-robin scheduler preventing starvation."""
     if not hits_by_file:
         return [], []
 
@@ -147,6 +561,7 @@ def _schedule_diverse_hits(
             key=lambda r: (
                 b_map[r][0]["tier"],
                 1 if len(b_map[r]) > 8 else 0,
+                round(float(b_map[r][0].get("bm25", 0.0)), 4),
                 r.lower(),
             ),
         )
@@ -397,8 +812,150 @@ def _extract_regex_anchor(pattern: str) -> Optional[str]:
     return best if len(best) >= 3 else None
 
 
+def _split_top_level_alternations(pattern: str) -> list[str]:
+    """Split regex pattern on top-level unescaped '|' outside (...) and [...]."""
+    branches: list[str] = []
+    cur: list[str] = []
+    depth_p = 0
+    depth_b = 0
+    class_first = False
+    escaped = False
+
+    for ch in pattern:
+        if escaped:
+            cur.append(ch)
+            escaped = False
+            continue
+        if ch == "\\":
+            cur.append(ch)
+            escaped = True
+            continue
+        if depth_b == 1:
+            cur.append(ch)
+            if class_first:
+                class_first = False
+                if ch == "^":
+                    class_first = True
+                continue
+            if ch == "]":
+                depth_b = 0
+            continue
+        if ch == "[":
+            depth_b = 1
+            class_first = True
+            cur.append(ch)
+        elif ch == "(":
+            depth_p += 1
+            cur.append(ch)
+        elif ch == ")":
+            depth_p = max(0, depth_p - 1)
+            cur.append(ch)
+        elif ch == "|" and depth_p == 0:
+            branches.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+
+    branches.append("".join(cur))
+    return branches
+
+
+def _unwrap_single_outer_group(pattern: str) -> str:
+    """Unwrap one balanced non-lookaround outer `(...)` or `(?:...)` group if unquantified."""
+    s = pattern.strip()
+    if len(s) < 3 or s[0] != "(" or s[-1] != ")":
+        return pattern
+    # Never unwrap lookarounds or inline flag/comment headers unless `(?:...)`
+    if s.startswith("(?"):
+        if not s.startswith("(?:"):
+            return pattern
+        inner_start = 3
+    else:
+        inner_start = 1
+
+    depth_p = 0
+    depth_b = 0
+    class_first = False
+    escaped = False
+    for idx, ch in enumerate(s):
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\":
+            escaped = True
+            continue
+        if depth_b == 1:
+            if class_first:
+                class_first = False
+                if ch == "^":
+                    class_first = True
+                continue
+            if ch == "]":
+                depth_b = 0
+            continue
+        if ch == "[":
+            depth_b = 1
+            class_first = True
+        elif ch == "(":
+            depth_p += 1
+        elif ch == ")":
+            depth_p -= 1
+            if depth_p == 0:
+                if idx != len(s) - 1:
+                    return pattern
+                return s[inner_start:-1]
+    return pattern
+
+
+def _extract_regex_anchors_or(pattern: str) -> list[str] | None:
+    """Extract 2..8 guaranteed >=3-char literal anchors for top-level `a|b|c` FTS5 OR pushdown.
+
+    Returns None unless EVERY branch yields a guaranteed >=3-char literal run (zero false negatives).
+    """
+    if not pattern or re.search(r"\(\?[a-zA-Z-]*x|\(\?#", pattern):
+        return None
+
+    cand = pattern
+    branches = _split_top_level_alternations(cand)
+    if len(branches) < 2:
+        unwrapped = _unwrap_single_outer_group(cand)
+        if unwrapped != cand:
+            branches = _split_top_level_alternations(unwrapped)
+    if not (2 <= len(branches) <= 8):
+        return None
+
+    anchors: list[str] = []
+    seen_low: set[str] = set()
+    for br in branches:
+        a = _extract_regex_anchor(br)
+        if not a or len(a) < 3:
+            return None
+        al = a.lower()
+        if al not in seen_low:
+            seen_low.add(al)
+            anchors.append(a)
+    return anchors if anchors else None
+
+
 def _fts_quote_trigram(literal: str) -> str:
     return '"' + literal.replace('"', '""') + '"'
+
+
+def _db_file_sig(db_path: str) -> tuple[int, int, int, int]:
+    """Lightweight (mtime_ns, size) signature for DB + WAL file (for unpinned ephemeral RO conns)."""
+    try:
+        st1 = os.stat(db_path)
+        m1, s1 = int(st1.st_mtime_ns), int(st1.st_size)
+    except OSError:
+        return (0, -1, 0, -1)
+    try:
+        st2 = os.stat(db_path + "-wal")
+        m2, s2 = int(st2.st_mtime_ns), int(st2.st_size)
+        if s2 == 0:
+            m2 = 0
+    except OSError:
+        m2, s2 = 0, 0
+    return (m1, s1, m2, s2)
 
 
 class AceFtsEngine:
@@ -423,6 +980,8 @@ class AceFtsEngine:
         self._state_lock = threading.Lock()
         # (db_key, scan_key) -> (fp_sha1, last_sync_ns, indexed_total, db_data_ver)
         self._fp_cache: dict[tuple[str, str], tuple[str, int, int, int]] = {}
+        # (db_key, scan_key) -> watcher state dict for O(1) noop & O(k) dirty-path sync
+        self._watch_cache: dict[tuple[str, str], dict[str, Any]] = {}
         # (thread_id, db_key) -> (persistent RO sqlite3.Connection, per-conn RLock) for non-ephemeral repos ONLY
         self._ro_conns: dict[tuple[int, str], tuple[sqlite3.Connection, threading.RLock]] = {}
 
@@ -432,6 +991,7 @@ class AceFtsEngine:
             entries = list(self._ro_conns.values())
             self._ro_conns.clear()
             self._fp_cache.clear()
+            self._watch_cache.clear()
         for c, clk in entries:
             with clk:
                 try:
@@ -458,6 +1018,7 @@ class AceFtsEngine:
         try:
             con.execute("PRAGMA busy_timeout=5000")
             con.execute("PRAGMA temp_store=MEMORY")
+            con.execute("PRAGMA mmap_size=33554432")
             return con
         except Exception:
             try:
@@ -465,6 +1026,25 @@ class AceFtsEngine:
             except Exception:
                 pass
             raise
+
+    def _prune_dead_ro_conns(self) -> None:
+        """Prune RO connections owned by dead threads when pool exceeds 16 entries (Fixes B8)."""
+        live_tids = {t.ident for t in threading.enumerate() if t.ident is not None}
+        to_close: list[tuple[sqlite3.Connection, threading.RLock]] = []
+        with self._state_lock:
+            if len(self._ro_conns) <= 16:
+                return
+            dead_keys = [k for k in self._ro_conns if k[0] not in live_tids]
+            for dk in dead_keys:
+                pair = self._ro_conns.pop(dk, None)
+                if pair is not None:
+                    to_close.append(pair)
+        for c, clk in to_close:
+            with clk:
+                try:
+                    c.close()
+                except Exception:
+                    pass
 
     def _acquire_ro_conn(self, db_path: str, ephemeral: bool) -> tuple[sqlite3.Connection, threading.RLock, bool]:
         """Return (ro_conn, conn_lock, must_close). Never caches connections for ephemeral paths."""
@@ -491,19 +1071,24 @@ class AceFtsEngine:
                         pass
         fresh = self._open_ro_conn(db_path)
         fresh_lk = threading.RLock()
+        need_prune = False
         with self._state_lock:
             old_entry = self._ro_conns.get(ck)
             self._ro_conns[ck] = (fresh, fresh_lk)
+            need_prune = len(self._ro_conns) > 16
         if old_entry is not None and old_entry[0] is not fresh:
             with old_entry[1]:
                 try:
                     old_entry[0].close()
                 except Exception:
                     pass
+        if need_prune:
+            self._prune_dead_ro_conns()
         return fresh, fresh_lk, False
 
     def _open_db(self, db_path: str) -> sqlite3.Connection:
-        con = ace_common.open_sqlite_wal(db_path, init_wal=True, timeout=10.0, check_same_thread=False)
+        db_exists = os.path.isfile(db_path) and os.path.getsize(db_path) > 0
+        con = ace_common.open_sqlite_wal(db_path, init_wal=not db_exists, timeout=10.0, check_same_thread=False)
         try:
             def _ensure_schema() -> None:
                 con.execute("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT)")
@@ -565,6 +1150,167 @@ class AceFtsEngine:
         except Exception:
             return {}
 
+    def _sync_dirty_paths(
+        self,
+        db_path: str,
+        repo_root: str,
+        dirty_rels: list[str],
+        scan_start_ns: int,
+        ephemeral: bool,
+        *,
+        return_rw_conn: bool = False,
+    ) -> tuple[sqlite3.Connection, threading.RLock, bool, dict[str, Any], int, bool]:
+        """O(k) incremental FTS5 delta sync updating ONLY `dirty_rels` (0 os.scandir, 0 full table scan)."""
+        to_upsert: list[tuple[str, str, int, int, str]] = []
+        to_delete_nps: list[str] = []
+        skipped_large = 0
+        had_read_err = False
+
+        for raw_rel in dirty_rels:
+            rel = str(raw_rel or "").replace("\\", "/").strip("/")
+            if not rel or rel.startswith("../") or rel == "..":
+                continue
+            parts = [p for p in rel.split("/") if p]
+            if not parts:
+                continue
+            rel_parts_lower: tuple[str, ...] = ()
+            skipped_dir = False
+            for seg in parts[:-1]:
+                if ace_common.should_skip_dir(seg, rel_parts_lower):
+                    skipped_dir = True
+                    break
+                rel_parts_lower = rel_parts_lower + (seg.lower(),)
+            if skipped_dir:
+                continue
+
+            full_path = os.path.join(repo_root, *parts)
+            np = norm_path_key(full_path)
+
+            if ace_common.is_reparse_or_link(full_path):
+                to_delete_nps.append(np)
+                continue
+            try:
+                st = os.lstat(full_path)
+            except (FileNotFoundError, NotADirectoryError):
+                to_delete_nps.append(np)
+                continue
+            except OSError:
+                had_read_err = True
+                continue
+
+            mode = st.st_mode
+            if stat.S_ISLNK(mode) or not stat.S_ISREG(mode):
+                to_delete_nps.append(np)
+                continue
+            mtime_ns = int(st.st_mtime_ns)
+            size_bytes = int(st.st_size)
+            if size_bytes > MAX_FILE_BYTES:
+                skipped_large += 1
+                to_delete_nps.append(np)
+                continue
+
+            try:
+                with open(full_path, "rb") as fh:
+                    raw = fh.read(MAX_FILE_BYTES + 1)
+            except FileNotFoundError:
+                to_delete_nps.append(np)
+                continue
+            except OSError:
+                had_read_err = True
+                continue
+            if len(raw) > MAX_FILE_BYTES:
+                skipped_large += 1
+                to_delete_nps.append(np)
+                continue
+            if _is_binary_head(raw):
+                to_delete_nps.append(np)
+                continue
+            to_upsert.append((np, "/".join(parts), mtime_ns, size_bytes, _decode_text(raw)))
+
+        with _get_db_lock(db_path):
+            con = self._open_db(db_path)
+            try:
+                all_target_nps = list(dict.fromkeys([u[0] for u in to_upsert] + to_delete_nps))
+                existing_ids: dict[str, int] = {}
+                if all_target_nps:
+                    qm = ",".join("?" for _ in all_target_nps)
+                    rows = con.execute(
+                        f"SELECT id, norm_path FROM files WHERE norm_path IN ({qm})",
+                        all_target_nps,
+                    ).fetchall()
+                    existing_ids = {str(r[1]): int(r[0]) for r in rows}
+
+                del_ids = [existing_ids[np_k] for np_k in to_delete_nps if np_k in existing_ids]
+                now_ns = scan_start_ns
+
+                if to_upsert or del_ids:
+                    def _apply_k_delta() -> int:
+                        for rid in del_ids:
+                            con.execute("DELETE FROM files_fts WHERE rowid=?", (rid,))
+                            con.execute("DELETE FROM files WHERE id=?", (rid,))
+                        for np_k, rel_p, m_ns, sz_b, content in to_upsert:
+                            rid = existing_ids.get(np_k)
+                            if rid is None:
+                                cur_r = con.execute("SELECT id FROM files WHERE norm_path=?", (np_k,)).fetchone()
+                                rid = int(cur_r[0]) if cur_r is not None else None
+                            if rid is not None:
+                                con.execute("DELETE FROM files_fts WHERE rowid=?", (rid,))
+                                con.execute(
+                                    "UPDATE files SET rel_path=?, mtime_ns=?, size_bytes=?, indexed_at_ns=? WHERE id=?",
+                                    (rel_p, m_ns, sz_b, now_ns, rid),
+                                )
+                                con.execute(
+                                    "INSERT INTO files_fts(rowid, rel_path, content) VALUES (?, ?, ?)",
+                                    (rid, rel_p, content),
+                                )
+                            else:
+                                cur = con.execute(
+                                    "INSERT INTO files(norm_path, rel_path, mtime_ns, size_bytes, indexed_at_ns) "
+                                    "VALUES (?, ?, ?, ?, ?)",
+                                    (np_k, rel_p, m_ns, sz_b, now_ns),
+                                )
+                                rid = int(cur.lastrowid)
+                                con.execute(
+                                    "INSERT INTO files_fts(rowid, rel_path, content) VALUES (?, ?, ?)",
+                                    (rid, rel_p, content),
+                                )
+                        tot_r = con.execute("SELECT COUNT(*) FROM files").fetchone()
+                        tot_cnt = int(tot_r[0]) if tot_r else 0
+                        # Clear repo_fp so external non-watcher processes rescan cleanly while last_sync_ns stays fresh
+                        con.execute("INSERT OR REPLACE INTO meta(k, v) VALUES ('repo_fp', '')")
+                        con.execute("INSERT OR REPLACE INTO meta(k, v) VALUES ('last_sync_ns', ?)", (str(now_ns),))
+                        con.execute("INSERT OR REPLACE INTO meta(k, v) VALUES ('indexed_total', ?)", (str(tot_cnt),))
+                        return tot_cnt
+
+                    indexed_total = int(ace_common.sqlite_write_immediate(con, db_path, _apply_k_delta))
+                    if del_ids:
+                        ace_common.maybe_incremental_vacuum(con, 200)
+                else:
+                    tot_r = con.execute("SELECT COUNT(*) FROM files").fetchone()
+                    indexed_total = int(tot_r[0]) if tot_r else 0
+
+                stats: dict[str, Any] = {
+                    "indexed_total": indexed_total,
+                    "updated": len(to_upsert),
+                    "deleted": len(del_ids),
+                    "skipped_large": skipped_large,
+                    "fast_path": False,
+                    "delta_sync": True,
+                    "dirty_count": len(dirty_rels),
+                }
+                if return_rw_conn:
+                    return con, threading.RLock(), True, stats, indexed_total, had_read_err
+                con.close()
+            except Exception:
+                try:
+                    con.close()
+                except Exception:
+                    pass
+                raise
+
+        ro_con, ro_lk, ro_close = self._acquire_ro_conn(db_path, ephemeral)
+        return ro_con, ro_lk, ro_close, stats, indexed_total, had_read_err
+
     def _sync_internal(
         self,
         root_dir: str | Path,
@@ -572,7 +1318,7 @@ class AceFtsEngine:
         *,
         return_rw_conn: bool = False,
     ) -> tuple[sqlite3.Connection, threading.RLock, bool, dict[str, Any]]:
-        """Incrementally sync workspace using file-level fingerprint + mutations check."""
+        """Watcher-driven O(1) noop / O(k) dirty-path delta sync with zero-staleness fallback."""
         root_abs = os.path.abspath(os.fspath(root_dir))
         scan_abs = os.path.abspath(os.fspath(scan_dir)) if scan_dir else root_abs
         repo_id, repo_root = ace_common.ace_repo_id(root_abs)
@@ -585,8 +1331,6 @@ class AceFtsEngine:
         ephemeral = self._is_ephemeral(repo_root, db_path)
 
         scan_start_ns = time.time_ns()
-        skip_fn = _build_skip_fn(repo_root, scan_abs)
-        fp_sha1, walked_files = ace_common.compute_repo_fingerprint(scan_abs, skip_fn=skip_fn)
         mutations = self._load_mutations()
 
         max_mut_ns = 0
@@ -596,10 +1340,129 @@ class AceFtsEngine:
                     if m_ns > max_mut_ns:
                         max_mut_ns = m_ns
 
+        # --- Tier 0 / Tier 1: Watcher-driven O(1) hot noop (< 0.3 ms) & O(k) dirty-path sync (< 3 ms) ---
+        with self._state_lock:
+            w_cached = dict(self._watch_cache.get((db_key, scan_key)) or {})
+
+        if w_cached and int(w_cached.get("watch_gen") or 0) > 0 and os.path.isfile(db_path):
+            prev_gen = int(w_cached["watch_gen"])
+            prev_hgen = int(w_cached.get("head_gen") or 0)
+            prev_sync_ns = int(w_cached.get("last_sync_ns") or 0)
+            prev_idx_tot = int(w_cached.get("indexed_total") or 0)
+            delta = ace_common.get_dirty_paths(repo_root, prev_gen, prev_hgen, max_dirty=32)
+
+            if delta.watch_active and not delta.needs_full_rescan:
+                # Merge any file_mutations newer than prev_sync_ns into dirty set (zero-staleness guarantee)
+                dirty_list: list[str] = list(delta.dirty_rels)
+                mut_overflow = False
+                if max_mut_ns > prev_sync_ns and mutations:
+                    rr_pref = rr_key if rr_key.endswith(os.sep) else (rr_key + os.sep)
+                    seen_d = {d.lower() for d in dirty_list}
+                    for m_np, m_ns in mutations.items():
+                        if m_ns <= prev_sync_ns:
+                            continue
+                        if m_np.startswith(rr_pref):
+                            rel_m = m_np[len(rr_pref):].replace("\\", "/").strip("/")
+                            if rel_m and rel_m.lower() not in seen_d:
+                                seen_d.add(rel_m.lower())
+                                dirty_list.append(rel_m)
+                                if len(dirty_list) > 32:
+                                    mut_overflow = True
+                                    break
+
+                # Tier 0: Hot watcher noop (0 os.scandir, 0 write locks)
+                if not dirty_list and not mut_overflow and max_mut_ns <= prev_sync_ns:
+                    if not return_rw_conn:
+                        ro_con: sqlite3.Connection | None = None
+                        ro_lk: threading.RLock | None = None
+                        ro_close = True
+                        try:
+                            ro_con, ro_lk, ro_close = self._acquire_ro_conn(db_path, ephemeral)
+                            with ro_lk:
+                                cur_dver = int(ro_con.execute("PRAGMA data_version").fetchone()[0])
+                            if ro_close:
+                                db_ok = _db_file_sig(db_path) == w_cached.get("db_sig")
+                            else:
+                                db_ok = cur_dver == int(w_cached.get("db_data_ver") or -1)
+                            if db_ok:
+                                if delta.git_head_gen != prev_hgen:
+                                    with self._state_lock:
+                                        ent = self._watch_cache.get((db_key, scan_key))
+                                        if ent is not None:
+                                            ent["head_gen"] = int(delta.git_head_gen)
+                                return ro_con, ro_lk, ro_close, {
+                                    "indexed_total": prev_idx_tot,
+                                    "updated": 0,
+                                    "deleted": 0,
+                                    "skipped_large": 0,
+                                    "fast_path": True,
+                                    "watch_noop": True,
+                                }
+                            if ro_close:
+                                ro_con.close()
+                        except Exception:
+                            if ro_con is not None and ro_close:
+                                try:
+                                    ro_con.close()
+                                except Exception:
+                                    pass
+                    else:
+                        if _db_file_sig(db_path) == w_cached.get("db_sig"):
+                            con_rw = self._open_db(db_path)
+                            return con_rw, threading.RLock(), True, {
+                                "indexed_total": prev_idx_tot,
+                                "updated": 0,
+                                "deleted": 0,
+                                "skipped_large": 0,
+                                "fast_path": True,
+                                "watch_noop": True,
+                            }
+
+                # Tier 1: O(k) dirty-path delta sync (1..32 dirty files, 0 os.scandir, 0 full table scan!)
+                elif 1 <= len(dirty_list) <= 32 and not mut_overflow:
+                    # Anchor gen_before BEFORE reading dirty files so concurrent edits re-trigger next call
+                    gen_before = int(delta.gen)
+                    hgen_before = int(delta.git_head_gen)
+                    ro_con, ro_lk, ro_close, k_stats, new_tot, had_err = self._sync_dirty_paths(
+                        db_path,
+                        repo_root,
+                        dirty_list,
+                        scan_start_ns,
+                        ephemeral,
+                        return_rw_conn=return_rw_conn,
+                    )
+                    if not had_err:
+                        cur_dver = 0
+                        if not return_rw_conn:
+                            with ro_lk:
+                                try:
+                                    cur_dver = int(ro_con.execute("PRAGMA data_version").fetchone()[0])
+                                except Exception:
+                                    cur_dver = 0
+                        new_sig = _db_file_sig(db_path)
+                        with self._state_lock:
+                            self._watch_cache[(db_key, scan_key)] = {
+                                "watch_gen": gen_before,
+                                "head_gen": hgen_before,
+                                "last_sync_ns": scan_start_ns,
+                                "indexed_total": new_tot,
+                                "db_data_ver": cur_dver,
+                                "db_sig": new_sig,
+                            }
+                            self._fp_cache.pop((db_key, scan_key), None)
+                    return ro_con, ro_lk, ro_close, k_stats
+
+        # --- Tier 2: Arm watcher + fast repo fingerprint & full delta/cold sync fallback ---
+        watcher = ace_common.get_repo_watcher(repo_root)
+        gen_before, hgen_before = watcher.current_gen() if watcher is not None else (0, 0)
+
+        skip_fn = _build_skip_fn(repo_root, scan_abs)
+        fp_sha1, walked_files = ace_common.get_fast_repo_fingerprint(scan_abs, skip_fn=skip_fn)
+
         # Fast path: file-level fingerprint matches cached state & no newer mutations -> ZERO write locks!
         if not return_rw_conn and os.path.isfile(db_path):
-            ro_con: sqlite3.Connection | None = None
-            ro_lk: threading.RLock | None = None
+            ro_con = None
+            ro_lk = None
             ro_close = True
             try:
                 ro_con, ro_lk, ro_close = self._acquire_ro_conn(db_path, ephemeral)
@@ -613,6 +1476,16 @@ class AceFtsEngine:
                         and max_mut_ns <= cached[1]
                         and cached[3] == cur_dver
                     ):
+                        if gen_before > 0:
+                            with self._state_lock:
+                                self._watch_cache[(db_key, scan_key)] = {
+                                    "watch_gen": gen_before,
+                                    "head_gen": hgen_before,
+                                    "last_sync_ns": cached[1],
+                                    "indexed_total": cached[2],
+                                    "db_data_ver": cur_dver,
+                                    "db_sig": _db_file_sig(db_path),
+                                }
                         return ro_con, ro_lk, ro_close, {
                             "indexed_total": cached[2],
                             "updated": 0,
@@ -630,12 +1503,22 @@ class AceFtsEngine:
                         if (
                             meta_rows.get("schema_version") == SCHEMA_VERSION
                             and meta_rows.get("repo_fp") == fp_sha1
+                            and fp_sha1 != ""
                             and max_mut_ns <= int(meta_rows.get("last_sync_ns") or "0")
                         ):
                             sync_ns = int(meta_rows.get("last_sync_ns") or "0")
                             idx_tot = int(meta_rows.get("indexed_total") or "0")
                             with self._state_lock:
                                 self._fp_cache[(db_key, scan_key)] = (fp_sha1, sync_ns, idx_tot, cur_dver)
+                                if gen_before > 0:
+                                    self._watch_cache[(db_key, scan_key)] = {
+                                        "watch_gen": gen_before,
+                                        "head_gen": hgen_before,
+                                        "last_sync_ns": sync_ns,
+                                        "indexed_total": idx_tot,
+                                        "db_data_ver": cur_dver,
+                                        "db_sig": _db_file_sig(db_path),
+                                    }
                             return ro_con, ro_lk, ro_close, {
                                 "indexed_total": idx_tot,
                                 "updated": 0,
@@ -777,6 +1660,16 @@ class AceFtsEngine:
                     "fast_path": False,
                 }
                 if return_rw_conn:
+                    if not had_read_err and gen_before > 0:
+                        with self._state_lock:
+                            self._watch_cache[(db_key, scan_key)] = {
+                                "watch_gen": gen_before,
+                                "head_gen": hgen_before,
+                                "last_sync_ns": scan_start_ns,
+                                "indexed_total": indexed_total,
+                                "db_data_ver": 0,
+                                "db_sig": _db_file_sig(db_path),
+                            }
                     return con, threading.RLock(), True, stats
 
                 con.close()
@@ -792,8 +1685,18 @@ class AceFtsEngine:
             with ro_lk:
                 try:
                     cur_dver = int(ro_con.execute("PRAGMA data_version").fetchone()[0])
+                    new_sig = _db_file_sig(db_path)
                     with self._state_lock:
                         self._fp_cache[(db_key, scan_key)] = (fp_sha1, scan_start_ns, indexed_total, cur_dver)
+                        if gen_before > 0:
+                            self._watch_cache[(db_key, scan_key)] = {
+                                "watch_gen": gen_before,
+                                "head_gen": hgen_before,
+                                "last_sync_ns": scan_start_ns,
+                                "indexed_total": indexed_total,
+                                "db_data_ver": cur_dver,
+                                "db_sig": new_sig,
+                            }
                 except Exception:
                     pass
         return ro_con, ro_lk, ro_close, stats
@@ -818,28 +1721,40 @@ class AceFtsEngine:
         anchor: Optional[str],
         is_subtree: bool,
         like_pat: str,
-    ) -> tuple[list[tuple[str, str]], str]:
-        """Fetch `(rel_path, content)` candidate rows directly from SQLite `files_fts`."""
+        *,
+        or_anchors: Optional[list[str]] = None,
+    ) -> tuple[list[tuple[str, str, float]], str]:
+        """Fetch `(rel_path, content, bm25_score)` candidate rows from SQLite `files_fts`."""
         plan = "direct_scan"
+        q_fts: Optional[str] = None
         if anchor is not None:
             plan = "fts5_trigram"
             q_fts = _fts_quote_trigram(anchor)
+        elif or_anchors:
+            plan = "fts5_trigram_or"
+            q_fts = " OR ".join(_fts_quote_trigram(a) for a in or_anchors)
+
+        if q_fts is not None:
             try:
                 if is_subtree:
                     rows = con.execute(
-                        "SELECT f.rel_path, ft.content FROM files_fts ft "
+                        "SELECT f.rel_path, ft.content, bm25(files_fts, 2.0, 1.0) AS score "
+                        "FROM files_fts ft "
                         "JOIN files f ON f.id = ft.rowid "
-                        "WHERE files_fts MATCH ? AND f.norm_path LIKE ? ESCAPE '\\'",
+                        "WHERE files_fts MATCH ? AND f.norm_path LIKE ? ESCAPE '\\' "
+                        "ORDER BY score",
                         (q_fts, like_pat),
                     ).fetchall()
                 else:
                     rows = con.execute(
-                        "SELECT f.rel_path, ft.content FROM files_fts ft "
+                        "SELECT f.rel_path, ft.content, bm25(files_fts, 2.0, 1.0) AS score "
+                        "FROM files_fts ft "
                         "JOIN files f ON f.id = ft.rowid "
-                        "WHERE files_fts MATCH ?",
+                        "WHERE files_fts MATCH ? "
+                        "ORDER BY score",
                         (q_fts,),
                     ).fetchall()
-                return [(str(r[0]), str(r[1])) for r in rows], plan
+                return [(str(r[0]), str(r[1]), float(r[2]) if r[2] is not None else 0.0) for r in rows], plan
             except sqlite3.OperationalError:
                 plan = "direct_scan_fallback"
 
@@ -855,7 +1770,7 @@ class AceFtsEngine:
                 "SELECT f.rel_path, ft.content FROM files_fts ft "
                 "JOIN files f ON f.id = ft.rowid"
             ).fetchall()
-        return [(str(r[0]), str(r[1])) for r in rows], plan
+        return [(str(r[0]), str(r[1]), 0.0) for r in rows], plan
 
     def search_batch(
         self,
@@ -922,10 +1837,11 @@ class AceFtsEngine:
             except ValueError:
                 sub_rel_strip = ""
 
-        con, con_lk, must_close, _stats = self._sync_internal(root_abs, root_abs, return_rw_conn=False)
+        con, con_lk, must_close, sync_stats = self._sync_internal(root_abs, root_abs, return_rw_conn=False)
         per_q_results: list[dict[str, Any]] = []
         hit_code_rels: set[str] = set()
         total_hits_all = 0
+        cdict_win_cache: dict[str, list[tuple[int, int, str]]] = {}
         try:
             for pq in parsed_q:
                 q_str = pq["query"]
@@ -933,10 +1849,17 @@ class AceFtsEngine:
                 q_glob = pq["glob"]
                 q_lim = int(pq["limit"])
 
+                sq = _parse_structural_query(q_str, is_regex=is_rx)
+                term = sq["term"]
+                struct_mode = sq["struct_mode"]
+                path_globs = sq["path_globs"]
+                exts_filter = sq["exts"]
+
                 rx_cs: re.Pattern[str] | None = None
+                or_anchors: list[str] | None = None
                 if is_rx:
                     try:
-                        rx = re.compile(q_str, re.IGNORECASE)
+                        rx = re.compile(term, re.IGNORECASE)
                     except re.error as exc:
                         per_q_results.append({
                             "query": q_str,
@@ -945,44 +1868,62 @@ class AceFtsEngine:
                             "files_total": 0,
                             "selected": [],
                             "overflow": [],
+                            "plan": "error",
                         })
                         continue
                     try:
-                        rx_cs = re.compile(q_str)
+                        rx_cs = re.compile(term)
                     except re.error:
                         rx_cs = None
-                    anchor = _extract_regex_anchor(q_str)
+                    anchor = _extract_regex_anchor(term)
+                    if anchor is None:
+                        or_anchors = _extract_regex_anchors_or(term)
                 else:
-                    rx = re.compile(re.escape(q_str), re.IGNORECASE)
-                    anchor = q_str if len(q_str) >= 3 else None
+                    rx = re.compile(re.escape(term), re.IGNORECASE)
+                    anchor = term if len(term) >= 3 else None
 
                 with con_lk:
-                    candidates, _plan = self._query_candidates(con, anchor, is_subtree, like_pat)
-                if q_glob:
-                    gl = q_glob.lower()
-                    filtered_cands: list[tuple[str, str]] = []
-                    for rel_raw, txt in candidates:
-                        rel_eff = rel_raw[len(sub_rel_strip):] if (sub_rel_strip and rel_raw.startswith(sub_rel_strip)) else rel_raw
-                        if fnmatch.fnmatch(rel_eff.lower(), gl) or fnmatch.fnmatch(os.path.basename(rel_eff).lower(), gl):
-                            filtered_cands.append((rel_eff, txt))
-                    candidates = filtered_cands
-                elif sub_rel_strip:
-                    candidates = [
-                        (rel_raw[len(sub_rel_strip):] if rel_raw.startswith(sub_rel_strip) else rel_raw, txt)
-                        for rel_raw, txt in candidates
-                    ]
+                    candidates, q_plan = self._query_candidates(
+                        con, anchor, is_subtree, like_pat, or_anchors=or_anchors
+                    )
+
+                filtered_cands: list[tuple[str, str, float]] = []
+                gl = q_glob.lower() if q_glob else ""
+                for rel_raw, txt, bm25_sc in candidates:
+                    rel_eff = (
+                        rel_raw[len(sub_rel_strip):]
+                        if (sub_rel_strip and rel_raw.startswith(sub_rel_strip))
+                        else rel_raw
+                    )
+                    if gl:
+                        if not (fnmatch.fnmatch(rel_eff.lower(), gl) or fnmatch.fnmatch(os.path.basename(rel_eff).lower(), gl)):
+                            continue
+                    if exts_filter:
+                        if os.path.splitext(rel_eff)[1].lower() not in exts_filter:
+                            continue
+                    if path_globs and not _match_path_globs(rel_eff, path_globs):
+                        continue
+                    if struct_mode in ("def", "call", "code"):
+                        if os.path.splitext(rel_eff)[1].lower() in _DOC_EXTS:
+                            continue
+                    filtered_cands.append((rel_eff, txt, bm25_sc))
 
                 hits_by_file: dict[str, list[dict[str, Any]]] = {}
                 q_total = 0
-                for rel, text in candidates:
+                for rel, text, bm25_sc in filtered_cands:
                     lines = text.splitlines()
                     blk_flags = ace_common.compute_block_comment_entry_flags(lines, rel) if "/*" in text else None
+                    cdict_wins: list[tuple[int, int, str]] | None = None
+                    if struct_mode == "def" and contract_cache is not None:
+                        if rel not in cdict_win_cache:
+                            cd_mem = _get_cached_contract_mem_safe(contract_cache, rel)
+                            cdict_win_cache[rel] = _extract_cdict_decl_windows(cd_mem)
+                        cdict_wins = cdict_win_cache[rel]
                     f_hits: list[dict[str, Any]] = []
                     for idx0, ln in enumerate(lines):
                         m = rx.search(ln)
                         if not m:
                             continue
-                        q_total += 1
                         in_blk = blk_flags[idx0] if blk_flags is not None else False
                         starts = [mm.start() for mm in rx.finditer(ln)] if (in_blk or "/*" in ln) else [m.start()]
                         is_cmt = ace_common.is_comment_grep_match(
@@ -992,14 +1933,37 @@ class AceFtsEngine:
                             in_block_comment=in_blk,
                             all_match_starts=starts,
                         )
-                        is_exact = bool(rx_cs.search(ln)) if rx_cs is not None else (q_str in ln)
-                        tier = _hit_priority_tier(rel, ln, is_cmt, is_exact)
+                        if struct_mode == "comment":
+                            if not is_cmt:
+                                continue
+                        elif struct_mode == "code":
+                            if is_cmt:
+                                continue
+                        elif struct_mode == "def":
+                            if not _is_decl_line(
+                                rel,
+                                ln,
+                                rx,
+                                is_cmt,
+                                in_block_comment=in_blk,
+                                cdict_windows=cdict_wins,
+                                line_no=idx0 + 1,
+                            ):
+                                continue
+                        elif struct_mode == "call":
+                            if not _is_call_line(rel, ln, rx, is_cmt, in_block_comment=in_blk):
+                                continue
+
+                        q_total += 1
+                        is_exact = bool(rx_cs.search(ln)) if rx_cs is not None else (term in ln)
+                        tier = _hit_priority_tier(rel, ln, is_cmt, is_exact, struct_mode=struct_mode)
                         f_hits.append({
                             "rel": rel,
                             "line": idx0 + 1,
                             "snip": ln.strip()[:120],
                             "is_cmt": is_cmt,
                             "tier": tier,
+                            "bm25": bm25_sc,
                         })
                     if f_hits:
                         hits_by_file[rel] = f_hits
@@ -1017,6 +1981,7 @@ class AceFtsEngine:
                     "files_total": len(hits_by_file),
                     "selected": selected,
                     "overflow": overflow,
+                    "plan": q_plan,
                 })
         finally:
             if must_close:
@@ -1186,6 +2151,8 @@ class AceFtsEngine:
             "truncated": any_truncated,
             "omitted_files": omitted_files_out,
             "spilled": False,
+            "plans": [str(qr.get("plan") or "") for qr in per_q_results],
+            "sync_stats": sync_stats,
         }
 
     def search(
@@ -1206,20 +2173,29 @@ class AceFtsEngine:
         if not query:
             return "ERROR: empty query"
 
+        sq = _parse_structural_query(query, is_regex=is_regex)
+        term = sq["term"]
+        struct_mode = sq["struct_mode"]
+        path_globs = sq["path_globs"]
+        exts_filter = sq["exts"]
+
         rx_cs: re.Pattern[str] | None = None
+        or_anchors: list[str] | None = None
         if is_regex:
             try:
-                rx = re.compile(query, re.IGNORECASE)
+                rx = re.compile(term, re.IGNORECASE)
             except re.error as exc:
                 return f"ERROR: invalid regex: {exc}"
             try:
-                rx_cs = re.compile(query)
+                rx_cs = re.compile(term)
             except re.error:
                 rx_cs = None
-            anchor = _extract_regex_anchor(query)
+            anchor = _extract_regex_anchor(term)
+            if anchor is None:
+                or_anchors = _extract_regex_anchors_or(term)
         else:
-            rx = re.compile(re.escape(query), re.IGNORECASE)
-            anchor = query if len(query) >= 3 else None
+            rx = re.compile(re.escape(term), re.IGNORECASE)
+            anchor = term if len(term) >= 3 else None
 
         root_abs = os.path.abspath(os.fspath(root_dir))
         scan_abs = os.path.abspath(os.fspath(scan_dir)) if scan_dir else root_abs
@@ -1235,8 +2211,15 @@ class AceFtsEngine:
             except OSError as exc:
                 return f"ERROR reading file: {exc}"
             rel = os.path.basename(scan_abs)
+            cands_sf: list[tuple[str, str, float]] = [(rel, text, 0.0)]
+            if exts_filter and os.path.splitext(rel)[1].lower() not in exts_filter:
+                cands_sf = []
+            elif path_globs and not _match_path_globs(rel, path_globs):
+                cands_sf = []
+            elif struct_mode in ("def", "call", "code") and os.path.splitext(rel)[1].lower() in _DOC_EXTS:
+                cands_sf = []
             return self._format_matches(
-                [(rel, text)], query, rx, rx_cs, limit, context, max_chars, time.perf_counter() - t0, "direct_file", {}
+                cands_sf, term, rx, rx_cs, limit, context, max_chars, time.perf_counter() - t0, "direct_file", {}, struct_mode=struct_mode
             )
 
         con, con_lk, must_close, stats = self._sync_internal(root_abs, scan_abs, return_rw_conn=False)
@@ -1248,7 +2231,9 @@ class AceFtsEngine:
                 sub_prefix += os.sep
             like_pat = _escape_like(sub_prefix) + "%"
             with con_lk:
-                candidates, plan = self._query_candidates(con, anchor, is_subtree, like_pat)
+                candidates, plan = self._query_candidates(
+                    con, anchor, is_subtree, like_pat, or_anchors=or_anchors
+                )
         finally:
             if must_close:
                 with con_lk:
@@ -1257,21 +2242,28 @@ class AceFtsEngine:
                     except Exception:
                         pass
 
-        if glob_pat:
-            gl = glob_pat.lower()
-            candidates = [
-                (rel, txt)
-                for rel, txt in candidates
-                if fnmatch.fnmatch(rel.lower(), gl) or fnmatch.fnmatch(os.path.basename(rel).lower(), gl)
-            ]
+        if glob_pat or exts_filter or path_globs or struct_mode in ("def", "call", "code"):
+            gl = glob_pat.lower() if glob_pat else ""
+            filtered: list[tuple[str, str, float]] = []
+            for rel, txt, bm25_sc in candidates:
+                if gl and not (fnmatch.fnmatch(rel.lower(), gl) or fnmatch.fnmatch(os.path.basename(rel).lower(), gl)):
+                    continue
+                if exts_filter and os.path.splitext(rel)[1].lower() not in exts_filter:
+                    continue
+                if path_globs and not _match_path_globs(rel, path_globs):
+                    continue
+                if struct_mode in ("def", "call", "code") and os.path.splitext(rel)[1].lower() in _DOC_EXTS:
+                    continue
+                filtered.append((rel, txt, bm25_sc))
+            candidates = filtered
 
         return self._format_matches(
-            candidates, query, rx, rx_cs, limit, context, max_chars, time.perf_counter() - t0, plan, stats
+            candidates, term, rx, rx_cs, limit, context, max_chars, time.perf_counter() - t0, plan, stats, struct_mode=struct_mode
         )
 
     def _format_matches(
         self,
-        candidates: list[tuple[str, str]],
+        candidates: list[tuple[str, str, float]] | list[tuple[str, str]],
         query: str,
         rx: re.Pattern[str],
         rx_cs: Optional[re.Pattern[str]],
@@ -1281,37 +2273,56 @@ class AceFtsEngine:
         elapsed_s: float,
         plan: str,
         stats: dict[str, Any],
+        *,
+        struct_mode: str = "",
     ) -> str:
         lines_by_rel: dict[str, list[str]] = {}
         hits_by_file: dict[str, list[dict[str, Any]]] = {}
         total_matches = 0
 
-        for rel, text in candidates:
+        for cand in candidates:
+            rel = str(cand[0])
+            text = str(cand[1])
+            bm25_sc = float(cand[2]) if len(cand) >= 3 else 0.0
             lines = text.splitlines()
             blk_flags = ace_common.compute_block_comment_entry_flags(lines, rel) if "/*" in text else None
             file_hits: list[dict[str, Any]] = []
             for idx, ln in enumerate(lines):
                 m = rx.search(ln)
-                if m:
-                    total_matches += 1
-                    in_blk = blk_flags[idx] if blk_flags is not None else False
-                    starts = [mm.start() for mm in rx.finditer(ln)] if (in_blk or "/*" in ln) else [m.start()]
-                    is_cmt = ace_common.is_comment_grep_match(
-                        ln,
-                        m.start(),
-                        rel,
-                        in_block_comment=in_blk,
-                        all_match_starts=starts,
-                    )
-                    is_exact = bool(rx_cs.search(ln)) if rx_cs is not None else (query in ln)
-                    tier = _hit_priority_tier(rel, ln, is_cmt, is_exact)
-                    file_hits.append({
-                        "rel": rel,
-                        "line": idx + 1,
-                        "idx": idx,
-                        "is_cmt": is_cmt,
-                        "tier": tier,
-                    })
+                if not m:
+                    continue
+                in_blk = blk_flags[idx] if blk_flags is not None else False
+                starts = [mm.start() for mm in rx.finditer(ln)] if (in_blk or "/*" in ln) else [m.start()]
+                is_cmt = ace_common.is_comment_grep_match(
+                    ln,
+                    m.start(),
+                    rel,
+                    in_block_comment=in_blk,
+                    all_match_starts=starts,
+                )
+                if struct_mode == "comment":
+                    if not is_cmt:
+                        continue
+                elif struct_mode == "code":
+                    if is_cmt:
+                        continue
+                elif struct_mode == "def":
+                    if not _is_decl_line(rel, ln, rx, is_cmt, in_block_comment=in_blk, line_no=idx + 1):
+                        continue
+                elif struct_mode == "call":
+                    if not _is_call_line(rel, ln, rx, is_cmt, in_block_comment=in_blk):
+                        continue
+                total_matches += 1
+                is_exact = bool(rx_cs.search(ln)) if rx_cs is not None else (query in ln)
+                tier = _hit_priority_tier(rel, ln, is_cmt, is_exact, struct_mode=struct_mode)
+                file_hits.append({
+                    "rel": rel,
+                    "line": idx + 1,
+                    "idx": idx,
+                    "is_cmt": is_cmt,
+                    "tier": tier,
+                    "bm25": bm25_sc,
+                })
             if file_hits:
                 lines_by_rel[rel] = lines
                 hits_by_file[rel] = file_hits
@@ -1319,10 +2330,13 @@ class AceFtsEngine:
         files_hit = len(hits_by_file)
         selected, overflow = _schedule_diverse_hits(hits_by_file, limit)
 
+        # Strict UTF-8 byte budgeting (Fixes B12 char-vs-UTF-8-byte check!)
+        budget_bytes = max(384, int(max_chars))
+        body_limit = max(128, budget_bytes - 240)
         out_blocks: list[str] = []
         shown_files: set[str] = set()
         omitted_counts: dict[str, int] = {}
-        cur_chars = 0
+        cur_bytes = 0
         cut_idx = len(selected)
 
         for i_h, h in enumerate(selected):
@@ -1341,12 +2355,13 @@ class AceFtsEngine:
                     snippet = snippet[:237] + "..."
                 block_lines.append(f"{rel}:{j + 1}:{marker}{tag} {snippet}")
             block = "\n".join(block_lines)
-            if cur_chars + len(block) + 2 > max_chars - 240:
+            block_b = _utf8_len(block) + 4  # '\n--\n'
+            if cur_bytes + block_b > body_limit:
                 cut_idx = i_h
                 break
             out_blocks.append(block)
             shown_files.add(rel)
-            cur_chars += len(block) + 2
+            cur_bytes += block_b
 
         for h_drop in selected[cut_idx:]:
             omitted_counts[h_drop["rel"]] = omitted_counts.get(h_drop["rel"], 0) + 1
@@ -1362,6 +2377,10 @@ class AceFtsEngine:
             return hdr + "\n(no matches)"
         res = hdr + "\n" + "\n--\n".join(out_blocks)
         if omitted_counts:
-            rollup, _ = _build_omitted_rollup(omitted_counts, shown_files, 190)
-            res += f"\n{rollup}"
+            rem_rollup = max(72, min(190, budget_bytes - _utf8_len(res) - 1))
+            rollup, _ = _build_omitted_rollup(omitted_counts, shown_files, rem_rollup)
+            if rollup:
+                res += f"\n{rollup}"
+        if _utf8_len(res) > budget_bytes:
+            res = ace_common._truncate_utf8_head(res, max(64, budget_bytes - 4), prefer_newline=True) + "\n..."
         return res

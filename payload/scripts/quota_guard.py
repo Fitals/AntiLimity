@@ -6640,23 +6640,34 @@ def handle_pre_tool_use(payload: dict[str, Any], cfg: dict[str, Any]) -> dict[st
     if not isinstance(args, dict):
         args = {}
 
+    # Unwrap lazy-routed call_mcp_tool(ServerName="ace", ToolName="admin"|"admin_ui_action")
+    eff_tname = tname
+    eff_args = args
+    if tname == "call_mcp_tool":
+        _srv = str(args.get("ServerName") or args.get("server_name") or "").strip().lower()
+        _sub_t = str(args.get("ToolName") or args.get("tool_name") or "").strip().lower()
+        if _srv == "ace" and _sub_t in ("admin", "admin_ui_action"):
+            eff_tname = "mcp_ace_" + _sub_t
+            _sub_a = args.get("Arguments") if isinstance(args.get("Arguments"), dict) else args.get("arguments")
+            eff_args = _sub_a if isinstance(_sub_a, dict) else {}
+
     # SEC-11E: App-only Admin UI action MUST NEVER be invoked by model via PreToolUse (ALL 5 modes)!
-    if tname in ("admin_ui_action", "mcp_ace_admin_ui_action"):
+    if eff_tname in ("admin_ui_action", "mcp_ace_admin_ui_action"):
         return {
             "decision": "deny",
             "reason": "SEC-11E: App-only UI action cannot be invoked by model.",
         }
 
     # SEC-11E: Anti-Self-Elevation Gate (ALWAYS active in ALL 5 modes!)
-    if tname in ("mcp_ace_admin", "admin"):
-        act_a = str(args.get("action") or "status").strip().lower()
-        tgt_mode = str(args.get("mode") or "").strip().lower()
+    if eff_tname in ("mcp_ace_admin", "admin"):
+        act_a = str(eff_args.get("action") or "status").strip().lower()
+        tgt_mode = str(eff_args.get("mode") or "").strip().lower()
         if act_a == "set_scope":
             return {
                 "decision": "force_ask",
                 "reason": "SEC-11E: Model-initiated workspace scope changes require explicit user confirmation. Use the Admin Mode UI panel or CLI.",
             }
-        if act_a in ("set_mode", "mode") and (tgt_mode in ("", "admin") or bool(args.get("authorized_roots"))):
+        if act_a in ("set_mode", "mode") and (tgt_mode in ("", "admin") or bool(eff_args.get("authorized_roots"))):
             return {
                 "decision": "force_ask",
                 "reason": "SEC-11E: Model-initiated Admin Mode activation or root widening requires explicit user confirmation. Use the Admin Mode UI panel or CLI.",

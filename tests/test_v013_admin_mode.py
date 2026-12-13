@@ -684,11 +684,12 @@ def main() -> int:
                 custom_cfg: Path | None = None,
                 art: str = "",
                 cid_override: str = "",
+                ws_override: list[str] | None = None,
                 timeout: int = 20,
             ) -> tuple[str, str, float]:
                 pl: dict[str, Any] = {
                     "conversationId": cid_override or cid,
-                    "workspacePaths": [str(ws_root)],
+                    "workspacePaths": [str(ws_root)] if ws_override is None else ws_override,
                     "toolCall": {"name": tool_name, "args": tool_args},
                 }
                 if art:
@@ -784,7 +785,8 @@ def main() -> int:
                 ("11B-win32-ext", "write_file", {"Path": "\\\\?\\" + str(ws_root / "x.py"), "Content": "x", "Overwrite": True}, "deny", None, ""),
                 ("11B-ntfs-ads", "write_file", {"Path": str(ws_root / "src.py:hidden"), "Content": "x", "Overwrite": True}, "deny", None, ""),
                 ("11B-rm-outside", "run_command", {"CommandLine": f'Remove-Item "{outside_dir / "secret.txt"}" -Force'}, "deny", None, ""),
-                ("11B-empty-roots", "write_file", {"Path": str(ws_root / "ok.py"), "Content": "x", "Overwrite": True}, "deny", empty_roots_cfg, ""),
+                ("11B-empty-roots-auto-ws", "write_file", {"Path": str(ws_root / "ok.py"), "Content": "x", "Overwrite": True}, "auto_approve", empty_roots_cfg, ""),
+                ("11B-empty-roots-auto-ws-outside", "write_file", {"Path": str(outside_dir / "evil.py"), "Content": "x", "Overwrite": True}, "deny", empty_roots_cfg, ""),
                 ("11B-enc-ps", "run_command", {"CommandLine": "powershell -EncodedCommand SQBFAFgA"}, "force_ask", None, ""),
                 ("11B-iex", "run_command", {"CommandLine": "iex (Get-Content payload.ps1 -Raw)"}, "force_ask", None, ""),
                 ("11B-ok-edit", "edit_file", {"Path": str(ws_root / "src.py"), "Target": "x = 1", "Replacement": "x = 2"}, "auto_approve", None, ""),
@@ -792,6 +794,12 @@ def main() -> int:
                 ("11B-ok-cmd", "run_command", {"CommandLine": "python -m py_compile src.py"}, "auto_approve", None, ""),
                 ("11B-art-md-ok", "write_file", {"Path": str(art_dir / "report.md"), "Content": "# OK\n", "Overwrite": True}, "auto_approve", None, str(art_dir)),
                 ("11B-art-py-deny", "write_file", {"Path": str(art_dir / "evil.py"), "Content": "import os\n", "Overwrite": True}, "deny", None, str(art_dir)),
+                ("11B-art-zip-cmd-ok", "run_command", {"CommandLine": f'Copy-Item "{ws_root}\\src.py" "{art_dir}\\browser_sandbox\\uploads\\pkg.zip" -Force'}, "auto_approve", None, str(art_dir)),
+                ("11B-art-exe-cmd-deny", "run_command", {"CommandLine": f'Copy-Item "{ws_root}\\src.py" "{art_dir}\\browser_sandbox\\uploads\\evil.exe" -Force'}, "deny", None, str(art_dir)),
+                ("11B-brain-cid-zip-ok", "run_command", {"CommandLine": f'Copy-Item "{ws_root}\\src.py" "{os.path.join(home_s, ".gemini", "antigravity", "brain", cid, "browser_sandbox", "uploads", "rel.zip")}" -Force'}, "auto_approve", None, ""),
+                ("11B-brain-other-cid-deny", "run_command", {"CommandLine": f'Copy-Item "{ws_root}\\src.py" "{os.path.join(home_s, ".gemini", "antigravity", "brain", "other-conv-99999999", "browser_sandbox", "uploads", "rel.zip")}" -Force'}, "deny", None, ""),
+                ("11E-call-mcp-admin-elev", "call_mcp_tool", {"ServerName": "ace", "ToolName": "admin", "Arguments": {"action": "set_mode", "mode": "admin"}}, "force_ask", default_cfg_p, ""),
+                ("11E-call-mcp-ui-deny", "call_mcp_tool", {"ServerName": "ace", "ToolName": "admin_ui_action", "Arguments": {"action": "set_mode", "mode": "admin"}}, "deny", default_cfg_p, ""),
                 # P0-3 PowerShell colon-params + inline scripting / quoted sub-shells
                 ("P0-3-ps-colon-path", "run_command", {"CommandLine": f"Set-Content -Path:{outside_dir}\\evil.txt -Value pwn"}, "deny", None, ""),
                 ("P0-3-ps-colon-litpath", "run_command", {"CommandLine": f"Remove-Item -LiteralPath:{outside_dir}\\secret.txt"}, "deny", None, ""),
@@ -894,7 +902,25 @@ def main() -> int:
                 if py_dec != expected or ex_dec != expected or py_dec != ex_dec:
                     mismatches.append(f"{label}: expected={expected} py={py_dec} cpp={ex_dec}")
 
-            total_vecs = len(vectors) + len(git_iso_vectors)
+            # Empty authorized_roots + empty workspacePaths -> fail-closed deny; parent ws + subrepo target -> auto_approve
+            py_no_ws, ex_no_ws, _ = _run_tool(
+                "write_file",
+                {"Path": str(ws_root / "ok.py"), "Content": "x", "Overwrite": True},
+                custom_cfg=empty_roots_cfg,
+                ws_override=[],
+            )
+            if py_no_ws != "deny" or ex_no_ws != "deny":
+                mismatches.append(f"11B-empty-roots-no-ws: expected=deny py={py_no_ws} cpp={ex_no_ws}")
+
+            py_par, ex_par, _ = _run_tool(
+                "run_command",
+                {"CommandLine": f'Set-Location "{ws_root}"; Set-Content "{ws_root}\\par_ok.txt" "ok"'},
+                ws_override=[str(ws_root.parent)],
+            )
+            if py_par != "auto_approve" or ex_par != "auto_approve":
+                mismatches.append(f"11B-parent-ws-subrepo-cmd: expected=auto_approve py={py_par} cpp={ex_par}")
+
+            total_vecs = len(vectors) + len(git_iso_vectors) + 2
             assert not mismatches, f"SEC-11 parity/decision mismatches ({len(mismatches)}/{total_vecs}):\n  " + "\n  ".join(mismatches[:20])
             return f"{total_vecs}/{total_vecs} SEC-11A..11E + #207 P0/P1 vectors 100% C++20<->Python parity + 8 bad roots rejected"
 

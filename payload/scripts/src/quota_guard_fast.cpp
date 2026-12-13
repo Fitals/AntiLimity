@@ -5474,7 +5474,22 @@ bool IsTildeProtectedHostPath(std::string_view raw_path, const AdminProtectedSet
 }
 
 bool IsSafeArtifactExtLower(std::string_view ext) {
-    return ext == ".md" || ext == ".txt" || ext == ".json" || ext == ".csv" || ext == ".svg";
+    return ext.empty() || ext == ".md" || ext == ".txt" || ext == ".json" || ext == ".csv" || ext == ".svg" ||
+           ext == ".zip" || ext == ".tar" || ext == ".gz" || ext == ".7z" ||
+           ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp" || ext == ".gif" ||
+           ext == ".pdf" || ext == ".mp4" || ext == ".webm" ||
+           ext == ".log" || ext == ".xml" || ext == ".yaml" || ext == ".yml" || ext == ".toml" ||
+           ext == ".html" || ext == ".css" || ext == ".sha256";
+}
+
+bool IsSafeConversationIdAscii(std::string_view cid) {
+    if (cid.size() < 8 || cid.size() > 64) return false;
+    for (char c : cid) {
+        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == '-' || c == '_';
+        if (!ok) return false;
+    }
+    return true;
 }
 
 bool IsAsciiWordChar(char c) {
@@ -6655,6 +6670,7 @@ AdminBoundaryResult EvaluateShellCmdAdminBoundary(
     const std::vector<std::string>& allowed_roots_norm,
     const AdminProtectedSet& prot_set,
     const std::string& first_ws_norm,
+    const std::string& artifact_dir_norm,
     sqlite3* state_db,
     const std::string& ace_db_utf8,
     const std::string& cid
@@ -6722,7 +6738,7 @@ AdminBoundaryResult EvaluateShellCmdAdminBoundary(
                 return {AdminBoundaryKind::Deny, "SEC-11B", "SEC-11B: Mutating command uses unsafe path syntax (" + bad_r + ")."};
             }
             if (IsDriveAbsPathUtf8(exp)) {
-                auto pchk = CheckSingleFilePathAdminBoundary(exp, allowed_roots_norm, prot_set, "");
+                auto pchk = CheckSingleFilePathAdminBoundary(exp, allowed_roots_norm, prot_set, artifact_dir_norm);
                 if (pchk.kind == AdminBoundaryKind::Deny || pchk.kind == AdminBoundaryKind::Delegate) {
                     return pchk;
                 }
@@ -6756,10 +6772,25 @@ AdminBoundaryResult EvaluateShellCmdAdminBoundary(
     }
 
     // 7. If workspacePaths[0] is known and lies outside authorized_roots while cmd is mutating without explicit safe cwd -> deny
+    //    (Exempt parent workspace folders when the command explicitly targets paths inside authorized_roots, e.g. Set-Location '<subrepo>')
     if (is_mut && cwd_raw.empty() && !first_ws_norm.empty()) {
         bool ws_in = false;
+        bool ws_is_ancestor = false;
         for (const auto& r : allowed_roots_norm) {
             if (IsPathUnderDirLower(first_ws_norm, r)) { ws_in = true; break; }
+            if (IsPathUnderDirLower(r, first_ws_norm)) { ws_is_ancestor = true; }
+        }
+        if (!ws_in && ws_is_ancestor && !path_toks.empty()) {
+            for (const auto& raw_tok : path_toks) {
+                std::string exp = ExpandKnownWinEnvPrefix(raw_tok);
+                if (!IsDriveAbsPathUtf8(exp)) continue;
+                std::string norm_e = CanonicalizeWinPathLowerUtf8(exp);
+                if (norm_e.empty()) continue;
+                for (const auto& r : allowed_roots_norm) {
+                    if (IsPathUnderDirLower(norm_e, r)) { ws_in = true; break; }
+                }
+                if (ws_in) break;
+            }
         }
         if (!ws_in) {
             return {
@@ -7778,8 +7809,24 @@ PreToolFastResult EvaluatePreToolAceFastPass(
     const bool is_vm = (tool_name == "mcp_ace_vm" || tool_name == "vm");
     const bool is_exec = (tool_name == "mcp_ace_exec" || tool_name == "exec");
     const bool is_read_file = (tool_name == "read_file");
-    const bool is_admin_tool = (tool_name == "mcp_ace_admin" || tool_name == "admin");
-    const bool is_admin_ui_action = (tool_name == "admin_ui_action" || tool_name == "mcp_ace_admin_ui_action");
+    bool is_admin_tool = (tool_name == "mcp_ace_admin" || tool_name == "admin");
+    bool is_admin_ui_action = (tool_name == "admin_ui_action" || tool_name == "mcp_ace_admin_ui_action");
+    const JsonValue* sec11e_args = args_v;
+    if (tool_name == "call_mcp_tool") {
+        std::string srv, sub_t;
+        if (const JsonValue* sv = args_v->Find("ServerName"); sv && sv->type == JsonValue::Type::String) srv = sv->str_val;
+        else if (const JsonValue* sv2 = args_v->Find("server_name"); sv2 && sv2->type == JsonValue::Type::String) srv = sv2->str_val;
+        if (const JsonValue* tv = args_v->Find("ToolName"); tv && tv->type == JsonValue::Type::String) sub_t = tv->str_val;
+        else if (const JsonValue* tv2 = args_v->Find("tool_name"); tv2 && tv2->type == JsonValue::Type::String) sub_t = tv2->str_val;
+        srv = ToLowerAsciiAndCyrillicUtf8(TrimAsciiWhitespace(srv));
+        sub_t = ToLowerAsciiAndCyrillicUtf8(TrimAsciiWhitespace(sub_t));
+        if (srv == "ace" && (sub_t == "admin" || sub_t == "admin_ui_action")) {
+            is_admin_tool = (sub_t == "admin");
+            is_admin_ui_action = (sub_t == "admin_ui_action");
+            if (const JsonValue* av = args_v->Find("Arguments"); av && av->type == JsonValue::Type::Object) sec11e_args = av;
+            else if (const JsonValue* av2 = args_v->Find("arguments"); av2 && av2->type == JsonValue::Type::Object) sec11e_args = av2;
+        }
+    }
 
     // SEC-11E: App-only UI actions MUST NEVER be invoked by model via PreToolUse (in ALL 5 modes)!
     if (is_admin_ui_action) {
@@ -7793,7 +7840,7 @@ PreToolFastResult EvaluatePreToolAceFastPass(
     // SEC-11E: Anti-Self-Elevation Gate (ALWAYS active in all 5 modes so model cannot silently self-elevate!)
     if (is_admin_tool) {
         std::string act;
-        if (const JsonValue* av = args_v->Find("action"); av && av->type == JsonValue::Type::String) {
+        if (const JsonValue* av = sec11e_args->Find("action"); av && av->type == JsonValue::Type::String) {
             act = ToLowerAsciiAndCyrillicUtf8(TrimAsciiWhitespace(av->str_val));
         }
         if (act == "set_scope") {
@@ -7805,10 +7852,10 @@ PreToolFastResult EvaluatePreToolAceFastPass(
         }
         if (act == "set_mode" || act == "mode") {
             std::string tgt_mode;
-            if (const JsonValue* mv = args_v->Find("mode"); mv && mv->type == JsonValue::Type::String) {
+            if (const JsonValue* mv = sec11e_args->Find("mode"); mv && mv->type == JsonValue::Type::String) {
                 tgt_mode = ToLowerAsciiAndCyrillicUtf8(TrimAsciiWhitespace(mv->str_val));
             }
-            const JsonValue* ar_v = args_v->Find("authorized_roots");
+            const JsonValue* ar_v = sec11e_args->Find("authorized_roots");
             const bool widens_roots =
                 (ar_v && ar_v->type == JsonValue::Type::Array && !ar_v->arr_val.empty()) ||
                 (ar_v && ar_v->type == JsonValue::Type::String && !TrimAsciiWhitespace(ar_v->str_val).empty());
@@ -7962,6 +8009,7 @@ PreToolFastResult EvaluatePreToolAceFastPass(
         if (!req_root_cid.empty()) admin_root_cid_eff = req_root_cid;
 
         std::vector<std::string> allowed_roots_norm = cfg.autonomy.authorized_roots_norm;
+        const bool auto_inherit_ws = allowed_roots_norm.empty();
         std::string first_ws_norm;
         if (const JsonValue* wsp = root.Find("workspacePaths"); wsp && wsp->type == JsonValue::Type::Array) {
             bool root_has_admin_session = false;
@@ -7975,7 +8023,8 @@ PreToolFastResult EvaluatePreToolAceFastPass(
                 std::string ws_norm;
                 if (IsValidAuthorizedRootCandidate(item.str_val, ws_norm)) {
                     if (first_ws_norm.empty()) first_ws_norm = ws_norm;
-                    if (root_has_admin_session) {
+                    if (auto_inherit_ws || root_has_admin_session) {
+                        if (admin_first_root.empty()) admin_first_root = item.str_val;
                         allowed_roots_norm.push_back(std::move(ws_norm));
                     }
                 } else if (first_ws_norm.empty()) {
@@ -7992,6 +8041,16 @@ PreToolFastResult EvaluatePreToolAceFastPass(
                 IsDriveAbsPathUtf8(adv->str_val) &&
                 !HasReparsePointOnPathOrAncestorsW(Utf8ToWide(adv->str_val))) {
                 artifact_dir_norm = CanonicalizeWinPathLowerUtf8(adv->str_val);
+            }
+        } else if (IsSafeConversationIdAscii(cid)) {
+            std::wstring up_w = GetEnvVarW(L"USERPROFILE");
+            if (!up_w.empty()) {
+                std::string brain_cid = WideToUtf8(up_w);
+                while (brain_cid.size() > 3 && (brain_cid.back() == '\\' || brain_cid.back() == '/')) brain_cid.pop_back();
+                brain_cid += "\\.gemini\\antigravity\\brain\\" + cid;
+                if (!HasReparsePointOnPathOrAncestorsW(Utf8ToWide(brain_cid))) {
+                    artifact_dir_norm = CanonicalizeWinPathLowerUtf8(brain_cid);
+                }
             }
         }
 
@@ -8018,7 +8077,7 @@ PreToolFastResult EvaluatePreToolAceFastPass(
             if (const JsonValue* cv = args_v->Find("CommandLine"); cv && cv->type == JsonValue::Type::String) cmd_s = cv->str_val;
             if (const JsonValue* cw = args_v->Find("Cwd"); cw && cw->type == JsonValue::Type::String) cwd_s = cw->str_val;
             else if (const JsonValue* cw2 = args_v->Find("cwd"); cw2 && cw2->type == JsonValue::Type::String) cwd_s = cw2->str_val;
-            ab = EvaluateShellCmdAdminBoundary(cmd_s, cwd_s, cfg.autonomy, allowed_roots_norm, prot_set, first_ws_norm, db, ace_db_utf8, cid);
+            ab = EvaluateShellCmdAdminBoundary(cmd_s, cwd_s, cfg.autonomy, allowed_roots_norm, prot_set, first_ws_norm, artifact_dir_norm, db, ace_db_utf8, cid);
         } else if (is_exec) {
             std::string ex_cmd, ex_vcmd, ex_cwd, ex_root;
             if (const JsonValue* cv = args_v->Find("cmd"); cv && cv->type == JsonValue::Type::String) ex_cmd = cv->str_val;
@@ -8040,12 +8099,12 @@ PreToolFastResult EvaluatePreToolAceFastPass(
             }
             if (ab.kind != AdminBoundaryKind::Deny && ab.kind != AdminBoundaryKind::ForceAsk && ab.kind != AdminBoundaryKind::Delegate) {
                 if (!ex_cmd.empty()) {
-                    ab = EvaluateShellCmdAdminBoundary(ex_cmd, eff_base, cfg.autonomy, allowed_roots_norm, prot_set, first_ws_norm, db, ace_db_utf8, cid);
+                    ab = EvaluateShellCmdAdminBoundary(ex_cmd, eff_base, cfg.autonomy, allowed_roots_norm, prot_set, first_ws_norm, artifact_dir_norm, db, ace_db_utf8, cid);
                 }
             }
             if (ab.kind != AdminBoundaryKind::Deny && ab.kind != AdminBoundaryKind::ForceAsk && ab.kind != AdminBoundaryKind::Delegate) {
                 if (!ex_vcmd.empty()) {
-                    ab = EvaluateShellCmdAdminBoundary(ex_vcmd, eff_base, cfg.autonomy, allowed_roots_norm, prot_set, first_ws_norm, db, ace_db_utf8, cid);
+                    ab = EvaluateShellCmdAdminBoundary(ex_vcmd, eff_base, cfg.autonomy, allowed_roots_norm, prot_set, first_ws_norm, artifact_dir_norm, db, ace_db_utf8, cid);
                 }
             }
             if (ab.kind != AdminBoundaryKind::Deny && ab.kind != AdminBoundaryKind::ForceAsk && ab.kind != AdminBoundaryKind::Delegate) {
@@ -8123,12 +8182,12 @@ PreToolFastResult EvaluatePreToolAceFastPass(
             }
             if (ab.kind != AdminBoundaryKind::Deny && ab.kind != AdminBoundaryKind::ForceAsk && ab.kind != AdminBoundaryKind::Delegate) {
                 if (!vm_vcmd.empty()) {
-                    ab = EvaluateShellCmdAdminBoundary(vm_vcmd, eff_root, cfg.autonomy, allowed_roots_norm, prot_set, first_ws_norm, db, ace_db_utf8, cid);
+                    ab = EvaluateShellCmdAdminBoundary(vm_vcmd, eff_root, cfg.autonomy, allowed_roots_norm, prot_set, first_ws_norm, artifact_dir_norm, db, ace_db_utf8, cid);
                 }
             }
             if (ab.kind != AdminBoundaryKind::Deny && ab.kind != AdminBoundaryKind::ForceAsk && ab.kind != AdminBoundaryKind::Delegate) {
                 if (!vm_cmd.empty()) {
-                    ab = EvaluateShellCmdAdminBoundary(vm_cmd, eff_root, cfg.autonomy, allowed_roots_norm, prot_set, first_ws_norm, db, ace_db_utf8, cid);
+                    ab = EvaluateShellCmdAdminBoundary(vm_cmd, eff_root, cfg.autonomy, allowed_roots_norm, prot_set, first_ws_norm, artifact_dir_norm, db, ace_db_utf8, cid);
                 }
             }
             if (ab.kind != AdminBoundaryKind::Deny && ab.kind != AdminBoundaryKind::ForceAsk && ab.kind != AdminBoundaryKind::Delegate) {

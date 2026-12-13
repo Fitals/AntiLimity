@@ -61,7 +61,12 @@ _MAX_SNAPSHOT_FILE_BYTES = 4 * 1024 * 1024
 _MAX_SNAPSHOT_TOTAL_BYTES = 16 * 1024 * 1024
 _FRESH_CHECKPOINT_MAX_AGE_SEC = 120
 _PRE_INV_MAX_BYTES = 600
-_SAFE_ARTIFACT_EXTS: frozenset[str] = frozenset({".md", ".txt", ".json", ".csv", ".svg"})
+_SAFE_ARTIFACT_EXTS: frozenset[str] = frozenset({
+    "", ".md", ".txt", ".json", ".csv", ".svg",
+    ".zip", ".tar", ".gz", ".7z",
+    ".png", ".jpg", ".jpeg", ".webp", ".gif", ".pdf", ".mp4", ".webm",
+    ".log", ".xml", ".yaml", ".yml", ".toml", ".html", ".css", ".sha256",
+})
 _EXEC_ARTIFACT_EXTS: frozenset[str] = frozenset({
     ".py", ".ps1", ".bat", ".cmd", ".exe", ".dll", ".js", ".vbs", ".hta", ".msi",
 })
@@ -2288,6 +2293,25 @@ def evaluate_recovery(
 # SEC-11A..11E Fail-Closed Boundary Validator
 # ---------------------------------------------------------------------------
 
+_SAFE_CID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+
+
+def _resolve_effective_artifact_dir(artifact_dir: str, cid: str) -> str:
+    """Resolve active conversation's own artifact/browser_sandbox dir (never .gemini/config or other cids)."""
+    if artifact_dir and artifact_dir.strip():
+        return artifact_dir.strip()
+    c = str(cid or "").strip()
+    if not c or not _SAFE_CID_RE.match(c):
+        return ""
+    up = os.environ.get("USERPROFILE") or os.path.expanduser("~")
+    if not up:
+        return ""
+    brain_cid = os.path.abspath(os.path.join(up, ".gemini", "antigravity", "brain", c))
+    if _has_reparse_in_chain(brain_cid):
+        return ""
+    return brain_cid
+
+
 def _is_safe_artifact_path(candidate_abs: str, artifact_dir: str) -> bool:
     if not artifact_dir or not candidate_abs:
         return False
@@ -2842,6 +2866,15 @@ def validate_admin_boundary(
     tname = str(tool_name or "").strip()
     args = tool_args if isinstance(tool_args, dict) else {}
 
+    # Unwrap lazy-routed call_mcp_tool(ServerName="ace", ToolName="admin"|"admin_ui_action")
+    if tname == "call_mcp_tool":
+        srv = str(args.get("ServerName") or args.get("server_name") or "").strip().lower()
+        sub_t = str(args.get("ToolName") or args.get("tool_name") or "").strip().lower()
+        if srv == "ace" and sub_t in ("admin", "admin_ui_action"):
+            tname = "mcp_ace_" + sub_t
+            sub_a = args.get("Arguments") if isinstance(args.get("Arguments"), dict) else args.get("arguments")
+            args = sub_a if isinstance(sub_a, dict) else {}
+
     def _finish(decision: str, rule_id: str, reason: str = "") -> dict[str, Any]:
         if cid and autonomy["mode"] == "admin":
             if decision == "deny":
@@ -2892,6 +2925,14 @@ def validate_admin_boundary(
         if ok_r:
             effective_roots.append(real_r)
 
+    # Auto-inherit validated active Antigravity workspacePaths when authorized_roots is empty
+    # (still strictly rejects drive roots, system dirs, home, .gemini, %TEMP%, and reparse points!)
+    if not effective_roots and workspace_paths:
+        for wp in workspace_paths:
+            ok_w, real_w, _ = _validate_authorized_root(str(wp or ""))
+            if ok_w and real_w not in effective_roots:
+                effective_roots.append(real_w)
+
     # Swarm worker / child worktree union (§3.3 & §4.5B) strictly for validated branch worktrees
     if workspace_paths and effective_roots and cid:
         sess = _read_session_from_db(_resolve_state_db_path(state_db), cid) or _read_session_from_db(
@@ -2909,6 +2950,9 @@ def validate_admin_boundary(
                 if wp_real not in effective_roots:
                     effective_roots.append(wp_real)
 
+    # Active conversation's own artifact & browser_sandbox directory (never .gemini/config or other cids)
+    eff_artifact_dir = _resolve_effective_artifact_dir(artifact_dir, cid)
+
     # Direct file edit/write tools (P1-3a: pass RAW target without .strip()!)
     if tname in ("edit_file", "write_file"):
         raw_t = args.get("Path") if args.get("Path") is not None else (
@@ -2916,7 +2960,7 @@ def validate_admin_boundary(
         )
         target = raw_t if isinstance(raw_t, str) else ""
         st, rid, rsn = _validate_target_path_sec11(
-            target, effective_roots, autonomy["protected_paths"], artifact_dir=artifact_dir
+            target, effective_roots, autonomy["protected_paths"], artifact_dir=eff_artifact_dir
         )
         if st != "ok":
             return _finish(st, rid, rsn)
@@ -2933,7 +2977,7 @@ def validate_admin_boundary(
             autonomy,
             base_cwd=cwd,
             cid=cid,
-            artifact_dir=artifact_dir,
+            artifact_dir=eff_artifact_dir,
             state_db=state_db,
             ace_db=ace_db,
         )
@@ -2970,7 +3014,7 @@ def validate_admin_boundary(
                     if ep:
                         st_e, rid_e, rsn_e = _validate_target_path_sec11(
                             ep, effective_roots, autonomy["protected_paths"],
-                            base_cwd=root_arg, artifact_dir=artifact_dir,
+                            base_cwd=root_arg, artifact_dir=eff_artifact_dir,
                         )
                         if st_e != "ok":
                             return _finish(st_e, rid_e, rsn_e)
@@ -2982,7 +3026,7 @@ def validate_admin_boundary(
                 autonomy,
                 base_cwd=root_arg,
                 cid=cid,
-                artifact_dir=artifact_dir,
+                artifact_dir=eff_artifact_dir,
                 state_db=state_db,
                 ace_db=ace_db,
             )
@@ -3026,7 +3070,7 @@ def validate_admin_boundary(
                     if ep:
                         st_e, rid_e, rsn_e = _validate_target_path_sec11(
                             ep, effective_roots, autonomy["protected_paths"],
-                            base_cwd=root_arg, artifact_dir=artifact_dir,
+                            base_cwd=root_arg, artifact_dir=eff_artifact_dir,
                         )
                         if st_e != "ok":
                             return _finish(st_e, rid_e, rsn_e)
@@ -3034,7 +3078,7 @@ def validate_admin_boundary(
         if vm_cmd:
             st_c, rid_c, rsn_c = _check_shell_command_sec11(
                 vm_cmd, effective_roots, autonomy, base_cwd=root_arg, cid=cid,
-                artifact_dir=artifact_dir, state_db=state_db, ace_db=ace_db,
+                artifact_dir=eff_artifact_dir, state_db=state_db, ace_db=ace_db,
             )
             if st_c != "ok":
                 return _finish(st_c, rid_c, rsn_c)

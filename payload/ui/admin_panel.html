@@ -182,9 +182,9 @@ details.drawer[open] .chev { transform: rotate(90deg); }
     <button id="toastClose" class="btn ghost sm" type="button" aria-label="Dismiss">&times;</button>
   </div>
 
-  <div id="emptyRootsWarn" class="banner warn hidden" role="alert">
-    <div><strong>Workspace Scope Lock Required:</strong> Admin Mode fails closed until at least one authorized workspace root is locked below.</div>
-    <button id="quickLockBtn" class="btn sm primary hidden" type="button">Lock Current Workspace</button>
+  <div id="emptyRootsWarn" class="banner info hidden" role="status">
+    <div><strong>Auto-Scoped to Active Workspace:</strong> Admin Mode automatically owns Antigravity's opened workspace(s) and this conversation's artifact/browser_sandbox directory. Optionally pin explicit root(s) below to narrow scope further.</div>
+    <button id="quickLockBtn" class="btn sm primary hidden" type="button">Pin Current Workspace</button>
   </div>
 
   <section class="card" aria-label="Local Permissions and Autonomy Tier">
@@ -465,8 +465,8 @@ details.drawer[open] .chev { transform: rotate(90deg); }
     $("verifyCmdChip").textContent = tc.cmd ? String(tc.cmd) : "(auto-detect)";
     $("verifyCmdChip").title = tc.cmd ? String(tc.cmd) + " [" + String(tc.source || "") + "]" : "No verify toolchain detected";
 
-    $("rootsCountPill").textContent = roots.length + (roots.length === 1 ? " root" : " roots");
-    $("rootsCountPill").className = "pill " + (roots.length > 0 ? "ok" : isAdmin ? "warn" : "");
+    $("rootsCountPill").textContent = roots.length > 0 ? (roots.length + (roots.length === 1 ? " root" : " roots")) : (isAdmin ? "auto-scope" : "0 roots");
+    $("rootsCountPill").className = "pill " + (roots.length > 0 ? "ok" : isAdmin ? "info" : "");
 
     const unlocked = wsPaths.filter(function (wp) { return roots.indexOf(wp) < 0; });
     $("suggestedRootsBar").classList.toggle("hidden", unlocked.length === 0);

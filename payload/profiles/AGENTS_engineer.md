@@ -17,7 +17,7 @@
 - **Concise Non-Duplicating Reporting**: Only append a brief verification summary after real file edits, builds, or test runs (listing modified files, exact verification commands with exit codes, and test outcomes). Do not emit boilerplate checklists or empty `not built` / `not run` placeholders on pure explanations or Q&A.
 
 <!-- ANTILIMITY_START -->
-## 4. AntiLimity v0.1.4 & Full Model Policy
+## 4. AntiLimity v0.1.4.1 & Full Model Policy
 - **Full Model Capability**: Always preserve `Model: "inherit"` (full reasoning model) for chat, coding, debugging, systems engineering, architecture, and code review. Restrict `Model: "flash"` to mechanical search, log scanning, and browser lookups.
 - **ACE Semantic Toolkit** (full playbook in skill `ace-context-engine`):
   - Explore via batched `mcp_ace_read(root, items, mode="contract"|"symbol"|"lines")` (AST-boundary-snapped truncation + `[remaining symbols]`; explicit `mode="contract"` + `rel:start-end` returns line-scoped guard-enriched contracts; use `rel:start-end@lines` for raw slices), `mcp_ace_grep(root, queries)` (`def:`/`call:`/`code:`/`comment:`/`path:`/`ext:` prefixes + `|` OR pushdown), and `mcp_ace_graph(manifest|ext_type|verify|bundle|dossier|impact|path)` (with `depth=1..3` dossier expansion and polyglot JVM/Python/TS `ext_type`; full `read_file` remains open for single files `<=800` lines).

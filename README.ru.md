@@ -3,7 +3,7 @@
   <br>
   <br>
 
-  [![Release: v0.1.4](https://img.shields.io/badge/release-v0.1.4-8B5CF6.svg)](https://github.com/Fitals/AntiLimity/releases/latest)
+  [![Release: v0.1.4.1](https://img.shields.io/badge/release-v0.1.4.1-8B5CF6.svg)](https://github.com/Fitals/AntiLimity/releases/latest)
   [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
   [![Platform: Windows x64](https://img.shields.io/badge/platform-Windows%20x64-lightgrey.svg)](docs/TROUBLESHOOTING.md)
   [![Stack: C++20 | Python 3.10+](https://img.shields.io/badge/stack-C%2B%2B20%20%7C%20Python%203.10%2B-informational.svg)](docs/ARCHITECTURE.md)
@@ -201,7 +201,7 @@ Request Review  ->  Default  ->  Auto  ->  Turbo  ->  Admin   [ + оверлей
 
 ### Готовый релизный архив (в 1 клик)
 
-1. Скачайте **`AntiLimity-v0.1.4-win64.zip`** и **`SHA256SUMS.txt`** со страницы [GitHub Releases](https://github.com/Fitals/AntiLimity/releases/latest).
+1. Скачайте **`AntiLimity-v0.1.4.1-win64.zip`** и **`SHA256SUMS.txt`** со страницы [GitHub Releases](https://github.com/Fitals/AntiLimity/releases/latest).
 2. Распакуйте в любую папку (поддерживаются кириллица, пробелы и скобки) и запустите **`install.bat`**.
 3. Выберите `[1] Clean Engine` (движок + единая панель и плагин Admin Mode / UltraCode) или `[2] Full Engineering Profile` (движок + инженерные правила), затем **перезапустите Antigravity IDE**.
 
@@ -237,7 +237,7 @@ cd AntiLimity
 
 ```powershell
 # Проверка целостности архива
-Get-FileHash .\AntiLimity-v0.1.4-win64.zip -Algorithm SHA256
+Get-FileHash .\AntiLimity-v0.1.4.1-win64.zip -Algorithm SHA256
 
 # Неинтерактивная установка или обновление (опционально -UltraCode и/или -AutonomyMode admin -AdminRoot <путь>)
 powershell -NoProfile -ExecutionPolicy Bypass -File .\installer\install.ps1 -Profile clean -NonInteractive -NoRestart
@@ -308,11 +308,11 @@ python -B -m pip install --only-binary=:all: --no-compile --target build/prebuil
 
 # 4. Сборка Release ZIP + SHA256SUMS.txt и запуск всех наборов верификации
 python -B scripts/build_release.py --prebuilt-dir build/prebuilt
-python -B tests/test_installer_e2e.py --zip dist/AntiLimity-v0.1.4-win64.zip
-python -B tests/test_v011_stress_and_gates.py --exe build/prebuilt/quota_guard_fast.exe --zip dist/AntiLimity-v0.1.4-win64.zip
-python -B tests/test_v012_endurance_and_gates.py --exe build/prebuilt/quota_guard_fast.exe --zip dist/AntiLimity-v0.1.4-win64.zip
-python -B tests/test_v013_admin_mode.py --exe build/prebuilt/quota_guard_fast.exe --zip dist/AntiLimity-v0.1.4-win64.zip
-python -B tests/test_v014_ultracode.py --exe build/prebuilt/quota_guard_fast.exe --zip dist/AntiLimity-v0.1.4-win64.zip
+python -B tests/test_installer_e2e.py --zip dist/AntiLimity-v0.1.4.1-win64.zip
+python -B tests/test_v011_stress_and_gates.py --exe build/prebuilt/quota_guard_fast.exe --zip dist/AntiLimity-v0.1.4.1-win64.zip
+python -B tests/test_v012_endurance_and_gates.py --exe build/prebuilt/quota_guard_fast.exe --zip dist/AntiLimity-v0.1.4.1-win64.zip
+python -B tests/test_v013_admin_mode.py --exe build/prebuilt/quota_guard_fast.exe --zip dist/AntiLimity-v0.1.4.1-win64.zip
+python -B tests/test_v014_ultracode.py --exe build/prebuilt/quota_guard_fast.exe --zip dist/AntiLimity-v0.1.4.1-win64.zip
 ```
 
 </details>

@@ -1,7 +1,7 @@
 ---
 name: ace-context-engine
 description: >-
-  AntiLimity v0.1.4 (ACE + QuotaGuard + Admin Mode + UltraCode) playbook for AST-boundary-snapped
+  AntiLimity v0.1.4.1 (ACE + QuotaGuard + Admin Mode + UltraCode) playbook for AST-boundary-snapped
   15-language batch reads (mcp_ace_read), watcher-driven O(k) structural FTS5 grep with
   def:/call:/comment:/code:/path:/ext: & a|b OR pushdown (mcp_ace_grep), semantic AST graph with
   path/field_access/dossier(depth=1..3)/manifest/polyglot ext_type/verify/bundle (mcp_ace_graph),
@@ -13,7 +13,7 @@ description: >-
   with 100% full reasoning intelligence preserved.
 ---
 
-# AntiLimity v0.1.4 — ACE, QuotaGuard, Admin Mode & UltraCode Playbook
+# AntiLimity v0.1.4.1 — ACE, QuotaGuard, Admin Mode & UltraCode Playbook
 
 ## 0. Four Core Operating Laws (100% Full Intelligence, Zero Quality Compromise)
 - **Law 1 — Batch & Declarative First, VM Escape Hatch Second**: Use `mcp_ace_read(root=..., items=[...], mode="contract"|"symbol"|"lines")`, `mcp_ace_grep(root=..., queries=[...])`, and `mcp_ace_graph(action="bundle"|"manifest"|"ext_type"|"dossier"|"impact"|"path"|"verify")` (or one-shot `mcp_ace_ultracode(action="context_pack")` when UltraCode is active) for 90%+ of exploration in 1–2 turns instead of dozens of single-file calls. Escalate to `mcp_ace_vm` ONLY for stateful multi-hop AST filtering, cross-file invariants, or complex multi-hunk branch patches.

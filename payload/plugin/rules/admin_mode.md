@@ -3,7 +3,7 @@ trigger: model_decision
 description: "Activate when AntiLimity Admin Mode is active for the workspace or when the user invokes /admin to govern autonomous execution, checkpoints, verification, recovery, and workspace boundaries."
 ---
 
-# AntiLimity v0.1.4 — Admin Mode Ownership Discipline
+# AntiLimity v0.1.4.1 — Admin Mode Ownership Discipline
 
 When `[AntiLimity Admin | ...]` or `[AntiLimity Admin+UltraCode | ...]` is active in the conversation context, operate with full autonomous ownership inside the locked `authorized_roots`:
 

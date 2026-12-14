@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""AntiLimity v0.1.4 — UltraCode Adaptive Intelligence & Orchestration Engine (`ace_ultracode.py`).
+"""AntiLimity v0.1.4.1 — UltraCode Adaptive Intelligence & Orchestration Engine (`ace_ultracode.py`).
 
 Pure Python 3.10-3.14 stdlib engine implementing:
   - Dual-store atomic persistence (quota_guard_config.json["ultracode"] sibling-safe merge +

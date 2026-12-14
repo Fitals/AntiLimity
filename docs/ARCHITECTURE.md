@@ -1,6 +1,6 @@
-# AntiLimity Architecture (`v0.1.4`)
+# AntiLimity Architecture (`v0.1.4.1`)
 
-AntiLimity (`v0.1.4`) is a 100% local context engine, hook runtime, **Admin Mode** autonomous workspace governance overlay, and **UltraCode** orthogonal adaptive intelligence & multi-agent orchestration layer for Antigravity IDE composed of four tightly coordinated subsystems:
+AntiLimity (`v0.1.4.1`) is a 100% local context engine, hook runtime, **Admin Mode** autonomous workspace governance overlay, and **UltraCode** orthogonal adaptive intelligence & multi-agent orchestration layer for Antigravity IDE composed of four tightly coordinated subsystems:
 
 1. **ACE (Antigravity Context Engine)** — a consolidated stdio MCP server (`ace_mcp.py`, exact `3,294 B <= 3,316 B` eager wire schema across 6 eager tools + 4 lazy tools + 1 hidden app-only UI bridge + MCP `resources` serving `ui://antilimity/admin-panel.html`) backed by a pure-stdlib Win32 `ReadDirectoryChangesW` repository watcher (`< 5 ms` warm SLA on 5,000+ file monorepos), 15-language AST-boundary-snapped Contracts 2.5 & generic Manifest 2.5, Graph 2.5 (`path`, `READS_FIELD`, `dossier(depth=1..3)`, `O(k)` delta sync), Structural FTS5 2.5 (`def:`/`call:`/`code:`/`comment:`/`path:`/`ext:` + `|` OR pushdown), Repo World Model 2.0, Polyglot External-Type Oracle 2.0, Verifier 2.5, pure-Python 3-way CoW merge + Gate 1.5 AST syntax check, a bounded 4-worker warm sandboxed Python VM, and PCSC v2.3 SHA-256 capsules.
 2. **QuotaGuard** — a portable static-CRT native C++20 hook dispatcher (`quota_guard_fast.exe`, strictly 3 OS DLLs, `/DEBUG:NONE`) paired with a fail-closed Python slow-path (`quota_guard.py`) enforcing loop breaking, branch path-jails, WAL `user_version = 12` three-tier `O(delta)` transcript cursor & predictive telemetry (`est_turns_to_200k`, `tool_waste_stats`), semantic anti-thrash advisories, 19 native `PreToolUse` tool matchers (incl. `mcp_ace_admin`, `mcp_ace_admin_ui_action`, `mcp_ace_ultracode`, `mcp_ace_ultracode_ui_action`, native PowerShell 5.1 `&&` rewriter, `define_subagent`, `mcp_ace_memory`), 4-format zero-spawn Tier-0 native C++20 syntax validators (`.json`, `.toml`, `.xml`/`.svg`, `.yaml`/`.yml`) + 14-language async AST diagnostics, and the unified official **`Stop`** hook.
@@ -143,7 +143,7 @@ Contract cards, declarative graph bundles, and `PCSC` handoff capsules eliminate
 | `exec` | Eager | `<= 636 B` | `run`, context-window inline-symbol `diagnose`, atomic `patch_verify(edits + cmd)` (incl. `cmd="dry_run"`, pre-destructive Admin auto-checkpoints, and 9 positive command families), disjoint `slice` (`stdout#<n> \|`), `grep`, `list` |
 | `memory` | Eager | `<= 658 B` | Repo World Model 2.0 (`brief`, `scope="repo"`, relevance-ranked task-scoped slices, per-symbol SHA-256 freshness, `0` false `[WORLD_DRIFT]`), multi-agent tree memory (`put`/`get`/`search`), non-spilling `PCSC` v2.3 SHA-256 (`<= 8,400 B`, incl. `<= 450 B` Admin & UltraCode anchors / `brief <= 9,200 B`, `0` spills) |
 | `vm` | Eager | `<= 382 B` | Bounded 4-worker warm Job-Object + PEP 578 sandboxed Python VM (`mode="query"\|"patch"`, `G.path()`, `G.field_access()`, `G.callees()`, `G.mixin_map()`, `G.guards()`, `G.overrides()`, `S.ast_slice()`, `S.diff()`, `S.read_raw()`) |
-| **Total Eager** | **6 tools** | **`<= 3,316 B`** | Exact `3,294 B` (`-22 B` vs `v0.1.1`, `-25 B` vs `v0.1.0`; `0 B` schema bloat in `v0.1.3` and `v0.1.4`) |
+| **Total Eager** | **6 tools** | **`<= 3,316 B`** | Exact `3,294 B` (`-22 B` vs `v0.1.1`, `-25 B` vs `v0.1.0`; `0 B` schema bloat in `v0.1.3` and `v0.1.4.1`) |
 | `media` | Lazy | `0 B` eager | High-density `video_sheet`, `folder_sheet`, and `crop` visual inspection |
 | `branch` | Lazy | `0 B` eager | Isolated `git worktree` / CoW branches with pure-Python 3-way line merge, Gate 1.5 AST syntax gate, pre-merge Admin auto-checkpoint, structured conflict hunks, `dry_run`, `verify_cmd`, and `auto_merge` |
 | `admin` | Lazy | `0 B` eager | Admin Mode control panel (`aux_pane` + `global` entrypoints, `0` required params), scope lock, Tier A/B checkpoints, rollback, decision ledger, recovery status, and audit telemetry (`structuredContent` + `<= 9,600 B` text fallback) |
@@ -233,7 +233,7 @@ Enabled for both `edit_file` and `write_file` (excluding `> 1 MiB`, binary, scra
 
 ---
 
-## 7. UltraCode Architecture (`v0.1.4`, Axis 2 — Adaptive Intelligence & Orchestration)
+## 7. UltraCode Architecture (`v0.1.4.1`, Axis 2 — Adaptive Intelligence & Orchestration)
 
 UltraCode operates as an **orthogonal 5-layer intelligence and multi-agent orchestration layer** strictly separated from Axis 1 Local Permissions (`SEC-12A`: immutable `never_elevate_permissions = true`; zero fake model knobs):
 

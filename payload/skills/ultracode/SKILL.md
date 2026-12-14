@@ -1,14 +1,14 @@
 ---
 name: ultracode
 description: >-
-  AntiLimity v0.1.4 UltraCode slash command (/ultracode) and orthogonal adaptive intelligence
+  AntiLimity v0.1.4.1 UltraCode slash command (/ultracode) and orthogonal adaptive intelligence
   and orchestration protocol. Opens the unified Admin & UltraCode MCP App UI panel, routes
   tasks across T0-T3 complexity tiers, builds grounded <=8,400 B context packs, maintains
   Mission Anchors, validates disjoint multi-agent workstreams and SEC-12C write locks,
   tracks competing hypotheses on anti-thrash pivots, and runs pre-completion blind-spot audits.
 ---
 
-# AntiLimity v0.1.4 — UltraCode (`/ultracode`)
+# AntiLimity v0.1.4.1 — UltraCode (`/ultracode`)
 
 ## 1. Command Dispatch
 Map user `/ultracode` arguments directly to `mcp_ace_ultracode` (lazy MCP tool; `0 B` Turn-0 eager bloat):

@@ -1,4 +1,6 @@
-# Benchmarks & Methodology (`AntiLimity v0.1.4`)
+# Benchmarks & Methodology (`AntiLimity v0.1.4.1`)
+
+> **Patch Release Note (`v0.1.4.1`):** Hotfix over `v0.1.4` delivering official Antigravity `PreToolUse "allow"` wire decisions, automatic active workspace inheritance (`strict_root_lock: false`), elimination of 4 real-world `SEC-11B` shell false positives (`112/112` C++20/Python parity), stronger zero-`ask_question` Admin directives, and a single unified **`AntiLimity`** sidebar panel — preserving identical `3,294 B` eager MCP wire schema (`+0 B` bloat), `55,898 B < 56 KiB` UI panel, and all verified `v0.1.4` benchmarks below.
 
 Every number in this document comes from raw local SQLite telemetry logs, isolated deterministic MCP and native C++20 benchmarks, and independent blind ground-truth quality audits executed on the **full unmodified model** (zero model downgrading, zero thinking caps, zero synthetic adjustments).
 

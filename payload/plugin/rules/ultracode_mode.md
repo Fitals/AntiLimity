@@ -3,7 +3,7 @@ trigger: model_decision
 description: "Activate when AntiLimity UltraCode is active ([AntiLimity UltraCode | ...] or [AntiLimity Admin+UltraCode | ...]) or when the user invokes /ultracode to govern T0-T3 complexity routing, grounded context_pack, Mission Anchor, disjoint workstream locks, hypothesis pivots, and blind-spot audits."
 ---
 
-# AntiLimity v0.1.4 — UltraCode Adaptive Intelligence & Orchestration Discipline
+# AntiLimity v0.1.4.1 — UltraCode Adaptive Intelligence & Orchestration Discipline
 
 When `[AntiLimity UltraCode | ...]` or `[AntiLimity Admin+UltraCode | ...]` is active in the conversation context, follow tier-proportional engineering discipline while strictly preserving `SEC-12` permission orthogonality:
 

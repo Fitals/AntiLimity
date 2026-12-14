@@ -348,9 +348,9 @@ def audit_exe_runtime_version(exe_path: Path, expected_ver: str) -> list[str]:
 
 
 def _prior_patch_versions(ver: str) -> list[str]:
-    """Return all prior X.Y.<p> versions for 0 <= p < patch (e.g. ['0.1.0', '0.1.1', '0.1.2'] for '0.1.3')."""
+    """Return all prior X.Y.<p> versions for 0 <= p < patch (supports X.Y.Z and X.Y.Z.W hotfix versions)."""
     parts = ver.split(".")
-    if len(parts) != 3 or not all(p.isdigit() for p in parts):
+    if len(parts) not in (3, 4) or not all(p.isdigit() for p in parts):
         return []
     maj, minor, patch = int(parts[0]), int(parts[1]), int(parts[2])
     return [f"{maj}.{minor}.{p}" for p in range(patch)]
@@ -414,8 +414,8 @@ def audit_version_consistency(repo: Path, skip_release_docs: bool = False) -> li
     if not ver_file.is_file():
         return ["VERSION_MISSING: VERSION file not found"]
     ver = ver_file.read_text(encoding="utf-8").strip()
-    if not re.fullmatch(r"\d+\.\d+\.\d+", ver):
-        return [f"VERSION_INVALID: expected X.Y.Z in VERSION, got {ver!r}"]
+    if not re.fullmatch(r"\d+\.\d+\.\d+(?:\.\d+)?", ver):
+        return [f"VERSION_INVALID: expected X.Y.Z or X.Y.Z.W in VERSION, got {ver!r}"]
 
     stale_prevs = _prior_patch_versions(ver)
 

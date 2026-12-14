@@ -1,5 +1,5 @@
 <!-- ANTILIMITY_START -->
-# AntiLimity v0.1.4 — Clean Engine Profile
+# AntiLimity v0.1.4.1 — Clean Engine Profile
 
 - **Full Model Capability Preserved**: Always keep the primary model (`Model: "inherit"` / full reasoning tier) for chat, coding, debugging, architecture, code review, and deep analysis. Reserve `Model: "flash"` strictly for mechanical file discovery, log scanning, and browser tasks.
 - **ACE Semantic Tools** (detailed playbook in skill `ace-context-engine`):

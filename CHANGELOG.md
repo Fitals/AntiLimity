@@ -4,6 +4,22 @@ All notable changes to **AntiLimity** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.4.1] - 2026-12-14
+
+**Admin Mode Frictionless Autonomy & Unified `AntiLimity` Sidebar Panel Patch** — fixes real-world `PreToolUse` protocol prompts, false-positive `SEC-11B` command blocks, multi-project workspace lockouts, and duplicate sidebar panels observed after `v0.1.4`, while preserving `100%` of `v0.1.4`'s `3,294 B` eager MCP budget, `SEC-11A..11E`, `SEC-12A..12C`, and strict 3-DLL PE32+ purity.
+
+### Fixed
+
+- **Official Antigravity `PreToolUse` Wire Decision (`quota_guard_fast.cpp`, `quota_guard.py`, `ace_admin.py`):** Replaced the non-standard `"decision":"auto_approve"` wire output with Antigravity's official documented `"decision":"allow"` enum on `pre_tool`, `pre_tool_edit`, and `PreToolUse` so Antigravity IDE no longer falls back to manual user prompts in Admin Mode (`admin_sessions.auto_approved_count` telemetry and `SEC-12A` non-Admin `0` guarantees remain 100% intact; diagnostic `pre_tool_ace` reports `"decision":"allow","admin_auto_approved":true`). Expanded `hooks.json` (`install.ps1`) native `PreToolUse` coverage to 34 IDE tools including `replace_file_content`, `multi_replace_file_content`, `list_dir`, `find_by_name`, `grep_search`, `view_file`, `command_status`, `send_command_input`, `read_terminal`, `list_resources`, `read_resource`, `manage_subagents`, and `schedule`.
+- **Automatic Active Workspace Inheritance (`quota_guard_config.json`, `ace_common.py`, `ace_admin.py`, `quota_guard_fast.cpp`):** Added `autonomy.strict_root_lock` (default `false`) so any valid workspace opened by the user in Antigravity IDE (`workspacePaths`) is automatically authorized alongside `authorized_roots` (while still strictly rejecting drive roots, system directories, `%USERPROFILE%`, `~\.gemini`, `%TEMP%`, and NTFS junctions/reparse points).
+- **Eliminated 4 Real-World `SEC-11B` Shell False Positives (`quota_guard_fast.cpp`, `ace_admin.py`, `112/112` C++20/Python parity):**
+  - Expanded `$env:TEMP` / `$env:TMP` / `%TEMP%` / `%TMP%` prefixes and allowed explicit temp-env scratch paths in `run_command` (still blocking `%TEMP%\agy_quota_guard` and non-env outside paths).
+  - Fixed multiline quoted script recursion (`node -e`, `python -c`) by skipping whole-script tokens after recursive extraction (eliminating false `control_char` denials on `\n`).
+  - Distinguished JS/Java/C++ `//` comments, URL schemes (`http://`, `https://`, `file://`), and PowerShell `::` static calls from real Win32 device/extended/UNC paths and NTFS ADS.
+  - Allowed git revision ranges (`a..b`, `v0.1.3..v0.1.4`) and in-workspace relative `../` paths whose canonicalized target stays strictly inside authorized roots without reparse/junction escapes.
+- **Zero Routine `ask_question` Prompts in Admin Mode (`quota_guard_fast.cpp`, `ace_admin.py`, `admin_mode.md`, `SKILL.md`):** Strengthened the live `PreInvocation` ownership directive and Admin Mode rules to prohibit routine `ask_question` calls and confirmation pauses for internal technical, license, library, style, or next-step decisions inside the workspace.
+- **Single Unified `AntiLimity` Sidebar Panel (`ace_mcp.py`, `plugin.json`, `admin_panel.html`, `test_v014_ultracode.py`):** Removed duplicate `com.google.antigravity/ui.entrypoints` from the `ultracode` tool (keeping `resourceUri: ui://antilimity/admin-panel.html` so `/ultracode` opens the same unified panel) and unified the sole sidebar/aux-pane entrypoint, plugin `displayName`, and HTML `<title>` to **`AntiLimity`** (verified by regression assertion `len(all_global_eps) == 1`).
+
 ## [0.1.4] - 2026-12-13
 
 **UltraCode** — Orthogonal Adaptive Intelligence & Multi-Agent Orchestration Layer built strictly on Antigravity's verified local extension surfaces (unified MCP App UI panel `55,920 B < 56 KiB` + Official Antigravity Plugin + `PreInvocation`/`PreToolUse`/`PostToolUse`/`Stop` hooks + native C++20 WAL `user_version = 12` engine `846,848 B` + Python UltraCode Engine + `PCSC v2.3` + `ultracode.bat` CLI) with **zero fake model knobs**, exact **`3,294 B <= 3,316 B`** eager MCP wire budget (`+0 B` Turn-0 bloat), exact 3 OS DLLs (`winsqlite3.dll`, `bcrypt.dll`, `KERNEL32.dll`), `0` `.pdb` leaks, **`0 B`** UltraCode-OFF / `T0` steering overhead, and absolute **`SEC-12`** Local Permissions orthogonality (`never_elevate_permissions = true`).

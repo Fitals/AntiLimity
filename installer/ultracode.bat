@@ -1,6 +1,6 @@
 @echo off
 chcp 65001 >nul
-title AntiLimity v0.1.4 - UltraCode Control
+title AntiLimity v0.1.4.1 - UltraCode Control
 set "PYTHONUTF8=1"
 set "PYTHONIOENCODING=utf-8"
 set "PYTHONDONTWRITEBYTECODE=1"

@@ -3,7 +3,7 @@
   <br>
   <br>
 
-  [![Release: v0.1.4](https://img.shields.io/badge/release-v0.1.4-8B5CF6.svg)](https://github.com/Fitals/AntiLimity/releases/latest)
+  [![Release: v0.1.4.1](https://img.shields.io/badge/release-v0.1.4.1-8B5CF6.svg)](https://github.com/Fitals/AntiLimity/releases/latest)
   [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
   [![Platform: Windows x64](https://img.shields.io/badge/platform-Windows%20x64-lightgrey.svg)](docs/TROUBLESHOOTING.md)
   [![Stack: C++20 | Python 3.10+](https://img.shields.io/badge/stack-C%2B%2B20%20%7C%20Python%203.10%2B-informational.svg)](docs/ARCHITECTURE.md)
@@ -201,7 +201,7 @@ Canonical formulas (`payload/scripts/agy_quota_audit.py`): `W1 = mult * (1.0*in 
 
 ### Prebuilt Release Archive (1-Click)
 
-1. Download **`AntiLimity-v0.1.4-win64.zip`** and **`SHA256SUMS.txt`** from [GitHub Releases](https://github.com/Fitals/AntiLimity/releases/latest).
+1. Download **`AntiLimity-v0.1.4.1-win64.zip`** and **`SHA256SUMS.txt`** from [GitHub Releases](https://github.com/Fitals/AntiLimity/releases/latest).
 2. Extract anywhere (Unicode/Cyrillic paths, spaces, and parentheses supported) and run **`install.bat`**.
 3. Pick `[1] Clean Engine` (tools + Admin Mode & UltraCode UI/plugin) or `[2] Full Engineering Profile` (tools + engineering rules), then **restart Antigravity IDE**.
 
@@ -237,7 +237,7 @@ Auto-compiles `quota_guard_fast.exe` if MSVC is present, or falls back cleanly t
 
 ```powershell
 # Verify archive integrity
-Get-FileHash .\AntiLimity-v0.1.4-win64.zip -Algorithm SHA256
+Get-FileHash .\AntiLimity-v0.1.4.1-win64.zip -Algorithm SHA256
 
 # Non-interactive install or upgrade (optional orthogonal -UltraCode and/or -AutonomyMode admin -AdminRoot <path>)
 powershell -NoProfile -ExecutionPolicy Bypass -File .\installer\install.ps1 -Profile clean -NonInteractive -NoRestart
@@ -308,11 +308,11 @@ python -B -m pip install --only-binary=:all: --no-compile --target build/prebuil
 
 # 4. Build Release ZIP + SHA256SUMS.txt & run all verification suites
 python -B scripts/build_release.py --prebuilt-dir build/prebuilt
-python -B tests/test_installer_e2e.py --zip dist/AntiLimity-v0.1.4-win64.zip
-python -B tests/test_v011_stress_and_gates.py --exe build/prebuilt/quota_guard_fast.exe --zip dist/AntiLimity-v0.1.4-win64.zip
-python -B tests/test_v012_endurance_and_gates.py --exe build/prebuilt/quota_guard_fast.exe --zip dist/AntiLimity-v0.1.4-win64.zip
-python -B tests/test_v013_admin_mode.py --exe build/prebuilt/quota_guard_fast.exe --zip dist/AntiLimity-v0.1.4-win64.zip
-python -B tests/test_v014_ultracode.py --exe build/prebuilt/quota_guard_fast.exe --zip dist/AntiLimity-v0.1.4-win64.zip
+python -B tests/test_installer_e2e.py --zip dist/AntiLimity-v0.1.4.1-win64.zip
+python -B tests/test_v011_stress_and_gates.py --exe build/prebuilt/quota_guard_fast.exe --zip dist/AntiLimity-v0.1.4.1-win64.zip
+python -B tests/test_v012_endurance_and_gates.py --exe build/prebuilt/quota_guard_fast.exe --zip dist/AntiLimity-v0.1.4.1-win64.zip
+python -B tests/test_v013_admin_mode.py --exe build/prebuilt/quota_guard_fast.exe --zip dist/AntiLimity-v0.1.4.1-win64.zip
+python -B tests/test_v014_ultracode.py --exe build/prebuilt/quota_guard_fast.exe --zip dist/AntiLimity-v0.1.4.1-win64.zip
 ```
 
 </details>

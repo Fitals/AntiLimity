@@ -16,7 +16,7 @@ $ErrorActionPreference = "Stop"
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $OutputEncoding = [System.Text.Encoding]::UTF8
 
-$AntiLimityVersion = "0.1.4"
+$AntiLimityVersion = "0.1.4.1"
 $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $PackRoot  = Split-Path -Parent $ScriptDir

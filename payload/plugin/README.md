@@ -1,6 +1,6 @@
-# AntiLimity Admin & UltraCode (v0.1.4)
+# AntiLimity Admin & UltraCode (v0.1.4.1)
 
-Official Antigravity Plugin and MCP App UI overlay for **AntiLimity v0.1.4 — Admin Mode & UltraCode**.
+Official Antigravity Plugin and MCP App UI overlay for **AntiLimity v0.1.4.1 — Admin Mode & UltraCode**.
 
 ## What It Provides
 - **Unified Interactive Control Panel (`ui://antilimity/admin-panel.html`)**: Single-file native dark/light themed MCP App accessible from the Antigravity side pane (`+` menu) and full-page left sidebar via both `/admin` and `/ultracode`.

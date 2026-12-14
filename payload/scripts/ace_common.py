@@ -42,7 +42,7 @@ if os.name == "nt":
 else:
     wintypes = None  # type: ignore[assignment]
 
-ACE_VERSION: str = "0.1.4"
+ACE_VERSION: str = "0.1.4.1"
 VALID_AUTONOMY_MODES: tuple[str, ...] = ("request_review", "default", "auto", "turbo", "admin")
 VALID_ULTRACODE_TIERS: tuple[str, ...] = ("T0", "T1", "T2", "T3")
 ULTRACODE_TABLES: frozenset[str] = frozenset({

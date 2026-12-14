@@ -70,7 +70,7 @@
 
 namespace {
 
-constexpr const char* kVersionStr = "0.1.4";
+constexpr const char* kVersionStr = "0.1.4.1";
 constexpr int kBusyTimeoutMs = 3000;
 constexpr int kTargetSchemaVersion = 12;
 constexpr size_t kMaxFastObjectKeys = 512;

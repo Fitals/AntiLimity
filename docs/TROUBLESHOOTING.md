@@ -10,7 +10,7 @@ After running `installer\install.bat` (or `installer\install.ps1`):
 
 1. **Restart Antigravity IDE once.**
    - **Hooks (`quota_guard_fast.exe` / `hooks.json`, incl. `Stop` and `mcp_ace_ultracode`)** take effect immediately on the next agent turn.
-   - **The MCP server (`ace_mcp.py`)** is spawned once per Antigravity IDE session and caches imported modules in `sys.modules`. A single IDE restart ensures Antigravity loads `ace_mcp.py` (`v0.1.4`) with all 6 eager (`3,294 B <= 3,316 B`) + 4 lazy (`media`, `branch`, `admin`, `ultracode`) + app-only `admin_ui_action` tools and `ui://antilimity/admin-panel.html`.
+   - **The MCP server (`ace_mcp.py`)** is spawned once per Antigravity IDE session and caches imported modules in `sys.modules`. A single IDE restart ensures Antigravity loads `ace_mcp.py` (`v0.1.4.1`) with all 6 eager (`3,294 B <= 3,316 B`) + 4 lazy (`media`, `branch`, `admin`, `ultracode`) + app-only `admin_ui_action` tools and `ui://antilimity/admin-panel.html`.
    - **Official Plugin (`%USERPROFILE%\.gemini\config\plugins\antilimity\`):** Auto-discovered by Antigravity without duplicate MCP servers or duplicate hooks (provides `/admin` and `/ultracode` skills plus `admin_mode` and `ultracode_mode` rules).
 2. **Run the local health doctor (12 fast / 17 `--deep` checks incl. WAL v12, Admin Mode & UltraCode) & cache GC:**
    ```bat
@@ -24,19 +24,19 @@ After running `installer\install.bat` (or `installer\install.ps1`):
    ```bat
    "%USERPROFILE%\.gemini\config\scripts\quota_guard_fast.exe" self_check --fast
    ```
-   Expected result: exit code `0` and JSON output reporting `"version":"0.1.4"`.
+   Expected result: exit code `0` and JSON output reporting `"version":"0.1.4.1"`.
 4. **Verify `ace_mcp.py` startup without mutating live caches:**
    ```powershell
    $env:ACE_CACHE_DIR = Join-Path $env:TEMP "antilimity_probe_cache"
-   $init = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"check","version":"0.1.4"}}}'
+   $init = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"check","version":"0.1.4.1"}}}'
    $init | python -u -B "$env:USERPROFILE\.gemini\config\scripts\ace_mcp.py"
    ```
-   Expected result: JSON-RPC response containing `"serverInfo":{"name":"ace","version":"0.1.4"}` and `"resources"` capability.
-5. **Verify config:** Open `%USERPROFILE%\.gemini\config\quota_guard_config.json` and confirm `"product": "AntiLimity"`, `"version": "0.1.4"`, `"autonomy": { "forbid_os_elevation": true, ... }`, and `"ultracode": { "never_elevate_permissions": true, ... }`.
+   Expected result: JSON-RPC response containing `"serverInfo":{"name":"ace","version":"0.1.4.1"}` and `"resources"` capability.
+5. **Verify config:** Open `%USERPROFILE%\.gemini\config\quota_guard_config.json` and confirm `"product": "AntiLimity"`, `"version": "0.1.4.1"`, `"autonomy": { "forbid_os_elevation": true, ... }`, and `"ultracode": { "never_elevate_permissions": true, ... }`.
 
-### Transactional Zero-Data-Loss Upgrades (`v0.1.0` / `v0.1.1` / `v0.1.2` / `v0.1.3` -> `v0.1.4`)
+### Transactional Zero-Data-Loss Upgrades (`v0.1.0` / `v0.1.1` / `v0.1.2` / `v0.1.3` -> `v0.1.4.1`)
 Re-running `installer\install.bat` over an existing installation upgrades safely without data loss:
-- Existing `quota_guard_config.json` customizations are **deep-merged** with new `0.1.4` `"autonomy"` and `"ultracode"` defaults (user overrides are preserved; `forbid_os_elevation` and `never_elevate_permissions` are always enforced `true`).
+- Existing `quota_guard_config.json` customizations are **deep-merged** with new `0.1.4.1` `"autonomy"` and `"ultracode"` defaults (user overrides are preserved; `forbid_os_elevation` and `never_elevate_permissions` are always enforced `true`).
 - Pass optional `-AutonomyMode <request_review|default|auto|turbo|admin>`, `-AdminRoot <path>`, and/or `-UltraCode` to `installer\install.ps1` to configure either axis independently during non-interactive deployment (`-UltraCode` never alters `autonomy.mode`).
 - Steps `[4/8]`–`[7/8]` run transactionally: any mid-install error or live self-test failure triggers **automatic rollback** to the pre-install snapshot without clobbering `_antilimity_preinstall_backup.txt` or `_antilimity_last_backup.txt`.
 - The original pre-install backup pointer (`_antilimity_preinstall_backup.txt`) is preserved across multi-hop upgrades so `uninstall.bat` restores your true pre-install baseline (use `uninstall.ps1 -RollbackLastUpgrade` to revert only the last upgrade).
@@ -81,7 +81,7 @@ Windows accounts whose `%USERPROFILE%` directory contains non-ASCII characters (
 
 ## 4. Windows SmartScreen / Unsigned `quota_guard_fast.exe`
 
-The Git repository commits only pure auditable source code (`payload\scripts\src\quota_guard_fast.cpp`), while GitHub Release ZIPs (`AntiLimity-v0.1.4-win64.zip`) include a CI-built `quota_guard_fast.exe` with `SHA256SUMS.txt` and `vendor_py312/MANIFEST.sha256`. Because AntiLimity is an open-source project without a paid commercial Authenticode certificate, Windows SmartScreen or Defender may display a standard *"Windows protected your PC / Unknown publisher"* warning for the prebuilt binary.
+The Git repository commits only pure auditable source code (`payload\scripts\src\quota_guard_fast.cpp`), while GitHub Release ZIPs (`AntiLimity-v0.1.4.1-win64.zip`) include a CI-built `quota_guard_fast.exe` with `SHA256SUMS.txt` and `vendor_py312/MANIFEST.sha256`. Because AntiLimity is an open-source project without a paid commercial Authenticode certificate, Windows SmartScreen or Defender may display a standard *"Windows protected your PC / Unknown publisher"* warning for the prebuilt binary.
 
 You have three transparent options:
 

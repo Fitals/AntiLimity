@@ -117,9 +117,9 @@ Verifies:
 ```bat
 python -B tests\test_core_and_security.py --exe build\prebuilt\quota_guard_fast.exe
 python -B tests\test_v011_stress_and_gates.py --exe build\prebuilt\quota_guard_fast.exe --no-strict-timing
-python -B tests\test_v012_endurance_and_gates.py --exe build\prebuilt\quota_guard_fast.exe --zip dist\AntiLimity-v0.1.4-win64.zip
-python -B tests\test_v013_admin_mode.py --exe build\prebuilt\quota_guard_fast.exe --zip dist\AntiLimity-v0.1.4-win64.zip
-python -B tests\test_v014_ultracode.py --exe build\prebuilt\quota_guard_fast.exe --zip dist\AntiLimity-v0.1.4-win64.zip
+python -B tests\test_v012_endurance_and_gates.py --exe build\prebuilt\quota_guard_fast.exe --zip dist\AntiLimity-v0.1.4.1-win64.zip
+python -B tests\test_v013_admin_mode.py --exe build\prebuilt\quota_guard_fast.exe --zip dist\AntiLimity-v0.1.4.1-win64.zip
+python -B tests\test_v014_ultracode.py --exe build\prebuilt\quota_guard_fast.exe --zip dist\AntiLimity-v0.1.4.1-win64.zip
 ```
 *(Omit `--exe` / `--zip` to run the pure-Python subset when MSVC Build Tools or a built archive are unavailable.)*
 
@@ -136,8 +136,8 @@ Verifies:
 First ensure `build\prebuilt\quota_guard_fast.exe` and `build\prebuilt\vendor_py312` are populated (see [payload/scripts/README_BINARIES.md](payload/scripts/README_BINARIES.md) for the exact MSVC compile and `pip install --only-binary=:all: --no-compile --target build\prebuilt\vendor_py312 ...` commands), then build and test the release archive:
 ```bat
 python -B scripts\build_release.py --prebuilt-dir build\prebuilt
-python -B scripts\check_repo_hygiene.py --check-zip dist\AntiLimity-v0.1.4-win64.zip
-python -B tests\test_installer_e2e.py --zip dist\AntiLimity-v0.1.4-win64.zip
+python -B scripts\check_repo_hygiene.py --check-zip dist\AntiLimity-v0.1.4.1-win64.zip
+python -B tests\test_installer_e2e.py --zip dist\AntiLimity-v0.1.4.1-win64.zip
 ```
 Verifies:
 - Clean Engine and Engineer Profile installations into isolated temporary home directories (including paths with spaces, parentheses, `&`, and Unicode/Cyrillic characters).
@@ -172,10 +172,10 @@ Before requesting review, confirm every item:
 - [ ] `python -B scripts\check_repo_hygiene.py` exits with code `0` (`0` leaked paths/secrets, `0` legacy labels, unified `0.1.4` version, `0` stray BOMs, valid `plugin.json` schema, `0` `.pyc` files, `0` `payload/scripts/ace_cache/` DBs, `0` committed `.exe`/`.dll`/`.pyd` binaries).
 - [ ] `python -B tests\test_core_and_security.py --exe build\prebuilt\quota_guard_fast.exe` exits with code `0` (`0` failures).
 - [ ] `python -B tests\test_v011_stress_and_gates.py --exe build\prebuilt\quota_guard_fast.exe --no-strict-timing` exits with code `0` (`0` failures).
-- [ ] `python -B tests\test_v012_endurance_and_gates.py --exe build\prebuilt\quota_guard_fast.exe --zip dist\AntiLimity-v0.1.4-win64.zip` exits with code `0` (`0` failures).
-- [ ] `python -B tests\test_v013_admin_mode.py --exe build\prebuilt\quota_guard_fast.exe --zip dist\AntiLimity-v0.1.4-win64.zip` exits with code `0` (`0` failures).
-- [ ] `python -B tests\test_v014_ultracode.py --exe build\prebuilt\quota_guard_fast.exe --zip dist\AntiLimity-v0.1.4-win64.zip` exits with code `0` (`0` failures).
-- [ ] `python -B tests\test_installer_e2e.py --zip dist\AntiLimity-v0.1.4-win64.zip` exits with code `0` (`0` failures).
+- [ ] `python -B tests\test_v012_endurance_and_gates.py --exe build\prebuilt\quota_guard_fast.exe --zip dist\AntiLimity-v0.1.4.1-win64.zip` exits with code `0` (`0` failures).
+- [ ] `python -B tests\test_v013_admin_mode.py --exe build\prebuilt\quota_guard_fast.exe --zip dist\AntiLimity-v0.1.4.1-win64.zip` exits with code `0` (`0` failures).
+- [ ] `python -B tests\test_v014_ultracode.py --exe build\prebuilt\quota_guard_fast.exe --zip dist\AntiLimity-v0.1.4.1-win64.zip` exits with code `0` (`0` failures).
+- [ ] `python -B tests\test_installer_e2e.py --zip dist\AntiLimity-v0.1.4.1-win64.zip` exits with code `0` (`0` failures).
 - [ ] If `quota_guard_fast.cpp` was modified, `quota_guard_fast.exe` builds cleanly via `payload\scripts\src\build_fast.bat`, passes `self_check`, and passes `scripts\check_repo_hygiene.py --check-exe` (imports **only** `winsqlite3.dll`, `bcrypt.dll`, and `KERNEL32.dll`, with zero `.pdb` path leaks).
 - [ ] Zero personal usernames, local download paths, private session UUIDs, proxy configs, or API keys appear anywhere in code, tests, docs, or commit messages.
 - [ ] Relevant documentation (`docs/ARCHITECTURE.md`, `docs/SECURITY_AND_PRIVACY.md`, `docs/TROUBLESHOOTING.md`, `CHANGELOG.md`) is updated to match behavioral changes.

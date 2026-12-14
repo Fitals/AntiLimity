@@ -1,12 +1,12 @@
 ---
 name: admin
 description: >-
-  AntiLimity v0.1.4 Admin Mode slash command (/admin) and autonomous workspace ownership protocol.
+  AntiLimity v0.1.4.1 Admin Mode slash command (/admin) and autonomous workspace ownership protocol.
   Opens the unified Admin & UltraCode MCP App UI panel, manages workspace scope locks, SHA-256/CoW
   checkpoints, 1-click rollback, decision ledger logging, and bounded recovery without routine approval pauses.
 ---
 
-# AntiLimity v0.1.4 — Admin Mode (`/admin`)
+# AntiLimity v0.1.4.1 — Admin Mode (`/admin`)
 
 ## 1. Command Dispatch
 Map user `/admin` arguments directly to `mcp_ace_admin` (lazy MCP tool; zero Turn-0 schema bloat):

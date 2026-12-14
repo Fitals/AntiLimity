@@ -1,6 +1,6 @@
 # Security & Privacy Architecture
 
-AntiLimity (`v0.1.4`) is designed under a **100% local, zero-telemetry, defense-in-depth** security model. Every claim in this document is verifiable directly in the repository source code and enforced by automated adversarial regression suites (`tests/test_core_and_security.py`, `tests/test_v011_stress_and_gates.py`, `tests/test_v012_endurance_and_gates.py`, `tests/test_v013_admin_mode.py`, and `tests/test_v014_ultracode.py`).
+AntiLimity (`v0.1.4.1`) is designed under a **100% local, zero-telemetry, defense-in-depth** security model. Every claim in this document is verifiable directly in the repository source code and enforced by automated adversarial regression suites (`tests/test_core_and_security.py`, `tests/test_v011_stress_and_gates.py`, `tests/test_v012_endurance_and_gates.py`, `tests/test_v013_admin_mode.py`, and `tests/test_v014_ultracode.py`).
 
 ---
 
@@ -22,7 +22,7 @@ AntiLimity (`v0.1.4`) is designed under a **100% local, zero-telemetry, defense-
 
 ## 2. Static-CRT Native Binary Transparency (`quota_guard_fast.exe`)
 
-The Git repository commits **100% pure, auditable source code** (zero `.exe`, `.pyd`, or `.dll` binaries in Git — see `payload/scripts/README_BINARIES.md`). The prebuilt native hook dispatcher `quota_guard_fast.exe` shipped inside GitHub Release archives (`AntiLimity-v0.1.4-win64.zip`, accompanied by `SHA256SUMS.txt` and `vendor_py312/MANIFEST.sha256`) is built transparently by GitHub Actions (`.github/workflows/ci.yml`) from `payload/scripts/src/quota_guard_fast.cpp` using `payload/scripts/src/build_fast.bat` with strict MSVC static-CRT and zero-PDB flags:
+The Git repository commits **100% pure, auditable source code** (zero `.exe`, `.pyd`, or `.dll` binaries in Git — see `payload/scripts/README_BINARIES.md`). The prebuilt native hook dispatcher `quota_guard_fast.exe` shipped inside GitHub Release archives (`AntiLimity-v0.1.4.1-win64.zip`, accompanied by `SHA256SUMS.txt` and `vendor_py312/MANIFEST.sha256`) is built transparently by GitHub Actions (`.github/workflows/ci.yml`) from `payload/scripts/src/quota_guard_fast.cpp` using `payload/scripts/src/build_fast.bat` with strict MSVC static-CRT and zero-PDB flags:
 
 ```bat
 cl /nologo /O2 /std:c++20 /MT /utf-8 /EHsc /W4 /Fo"%OBJ%" "%SRC%" /link /DEBUG:NONE /OPT:REF /OPT:ICF /OUT:"%OUT%" winsqlite3.lib bcrypt.lib

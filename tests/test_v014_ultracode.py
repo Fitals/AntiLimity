@@ -2203,8 +2203,17 @@ def main() -> int:
             uc_def = tmap["ultracode"]
             assert "required" not in uc_def.get("inputSchema", {}), uc_def
             assert uc_def["_meta"]["ui"]["resourceUri"] == "ui://antilimity/admin-panel.html", uc_def["_meta"]
-            uc_eps = {ep["type"] for ep in uc_def["_meta"]["com.google.antigravity/ui"]["entrypoints"]}
-            assert {"aux_pane", "global"}.issubset(uc_eps), uc_eps
+            assert "com.google.antigravity/ui" not in uc_def["_meta"], "ultracode must NOT create a duplicate sidebar entrypoint"
+            adm_eps = tmap["admin"]["_meta"]["com.google.antigravity/ui"]["entrypoints"]
+            assert {ep["type"] for ep in adm_eps} == {"aux_pane", "global"}, adm_eps
+            assert all(ep.get("title") == "AntiLimity" for ep in adm_eps), adm_eps
+            all_global_eps = [
+                ep
+                for t in tools
+                for ep in (t.get("_meta", {}).get("com.google.antigravity/ui", {}).get("entrypoints") or [])
+                if ep.get("type") == "global"
+            ]
+            assert len(all_global_eps) == 1 and all_global_eps[0].get("title") == "AntiLimity", all_global_eps
             ui_enum = set(tmap["admin_ui_action"]["inputSchema"]["properties"]["action"]["enum"])
             assert {"set_ultracode", "set_ultracode_policy", "ultracode_mission", "ultracode_reset_thrash"}.issubset(ui_enum), ui_enum
 

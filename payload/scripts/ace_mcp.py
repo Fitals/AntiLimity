@@ -3286,8 +3286,8 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             },
             "com.google.antigravity/ui": {
                 "entrypoints": [
-                    {"type": "aux_pane", "title": "Admin Mode"},
-                    {"type": "global", "title": "Admin Mode"},
+                    {"type": "aux_pane", "title": "AntiLimity"},
+                    {"type": "global", "title": "AntiLimity"},
                 ]
             },
         },
@@ -3334,12 +3334,6 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "ui": {
                 "resourceUri": ADMIN_PANEL_URI,
                 "visibility": ["model", "app"],
-            },
-            "com.google.antigravity/ui": {
-                "entrypoints": [
-                    {"type": "aux_pane", "title": "UltraCode"},
-                    {"type": "global", "title": "UltraCode"},
-                ]
             },
         },
         "inputSchema": {
